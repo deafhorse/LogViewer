@@ -1,0 +1,2 @@
+nicegui==4.1.0
+pytest==9.2.0

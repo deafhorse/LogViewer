@@ -1,0 +1,20 @@
+# never commit real logs, databases or exports
+*.log
+*.gz
+*.bz2
+*.xz
+*.zip
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.csv
+# exception: synthetic test data only (RFC 5737 addresses, invented names)
+!tests/data/**
+# python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# local Claude settings
+.claude/settings.local.json

@@ -1,0 +1,9 @@
+logp - log viewer
+
+This project is derived from logp.py,
+Copyright 2026 Adrian Erik Karadzehenemovic,
+licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0).
+
+Files derived from logp.py keep its licence header and this attribution.
+Modifications: split into modules and ported to a NiceGUI user interface.
