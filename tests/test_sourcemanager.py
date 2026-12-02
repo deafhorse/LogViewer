@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.dual
+
 
 class StubTree:
     def __init__(self):

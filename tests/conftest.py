@@ -147,7 +147,45 @@ def _build_new_namespace():
 
     LogPQueries.graph_query = staticmethod(queries.build_graph_query)
 
-    return types.SimpleNamespace(
+    from logview.services import ingest as _ingest
+
+    def source_manager(app):
+        """Stands in for logp.SourceManager(app): the same stub app (the
+        tests' stand-in for the Tk window) is mapped member by member onto
+        the callbacks of logview.services.ingest.Ingest.  Wiring only.
+        Lambdas read the stub's members at call time, like logp.py did."""
+        return _ingest.Ingest(
+            app.db,
+            app.parser_registry,
+            on_source_added=lambda source, parser_name: app.source_tree.insert(
+                "", "end", values=(source, parser_name)
+            ),
+            on_sources_cleared=lambda: [
+                app.source_tree.delete(item) for item in app.source_tree.get_children()
+            ],
+            on_status=lambda text: app.status.set(text),
+            on_error=lambda title, message: app.error(title, message),
+            on_loaded=lambda total: app.loaded(total),
+            on_refresh=lambda: app.refresh(),
+            schedule=lambda fn, *args: app.root.after(0, lambda: fn(*args)),
+            live_tail=lambda: app.live_tail,
+        )
+
+    class NewNamespace(types.SimpleNamespace):
+        """Same as a plain namespace, plus ``time``: tests patch ``logp.time``
+        (logp.py's ``import time``); here that must reach the ``time`` name
+        used inside logview.services.ingest.  Pass-through only."""
+
+        @property
+        def time(self):
+            return _ingest.time
+
+        @time.setter
+        def time(self, value):
+            _ingest.time = value
+
+    return NewNamespace(
+        SourceManager=source_manager,
         ChartData=ChartData,
         LineGraph=line_graph,
         HighlightManager=HighlightManagerShim,

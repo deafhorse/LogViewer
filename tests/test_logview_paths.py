@@ -72,11 +72,13 @@ def test_paths_match_logp_layout(tmp_path, monkeypatch, test_home):
 @pytest.mark.dual
 def test_new_side_does_not_fall_back_to_logp(logp, request):
     if request.node.callspec.params["logp"] == "reference":
-        assert logp.SourceManager  # still the real module
+        assert logp.ParserDialog  # still the real module
         return
     # names that have not been moved to logview yet must not resolve
     with pytest.raises(AttributeError):
-        logp.SourceManager
-    with pytest.raises(AttributeError):
         logp.ParserDialog
+    with pytest.raises(AttributeError):
+        logp.LineGraph.draw
+    with pytest.raises(AttributeError):
+        logp.LogP.export_csv
     assert not hasattr(logp, "main")
