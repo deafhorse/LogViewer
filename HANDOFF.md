@@ -140,7 +140,14 @@ UI: LineGraph 817, ParserDialog 2028, LogP 2129 (~1400-line god object), main 35
 - 2026-12-02: Licence changed from Apache-2.0 to MIT; the original author (coworker) agreed.
   The user keeps that agreement (email/chat) outside the repo. `LICENSE` = MIT, `NOTICE` = credit.
   New files carry `SPDX-License-Identifier: MIT`.
-- 2026-12-02: Core modules must not import nicegui or tkinter (to be enforced by a test).
+- 2026-12-02: Core modules must not import nicegui or tkinter (enforced by
+  `tests/test_architecture.py`).
+- 2026-12-02: Phase 2 rule "move first, then improve": logview copies logp.py behaviour
+  exactly; every improvement happens in Phase 3 as its own step with tests.
+- 2026-12-02: Package name `logview` (not `logp`, which would clash with logp.py).
+  `core/parsers/jsonlog.py` (not json.py, to avoid shadowing the stdlib).
+- 2026-12-02: Ingest talks to any UI only through callbacks; `schedule(fn, *args)` is the
+  "run on the UI thread" hook (Tk: root.after; NiceGUI: to be decided in Phase 4).
 
 ## 3. Target architecture (decided 2026-12-02)
 
@@ -155,7 +162,7 @@ logview/
   core/        Pure building blocks. No nicegui, no tkinter, no own threads,
                no side effects on import (folders are created by the app at start).
     paths.py     where database and plugin folder live (passed in, not global)
-    parsers/     base.py (contract), text.py, json.py, auto.py, registry.py (plugins)
+    parsers/     base.py (contract), text.py, jsonlog.py, auto.py, registry.py (plugins)
     readers.py   plain + compressed files
     storage.py   SQLite database
     filter/      syntax.py (expression -> tree), to_sql.py, match.py, wildcard.py (shared)
@@ -173,9 +180,3 @@ changes behaviour one step at a time.
 Licence header for every new file:
 `# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors`
 `# SPDX-License-Identifier: MIT`
-- 2026-12-02: Phase 2 rule "move first, then improve": logview copies logp.py behaviour
-  exactly; every improvement happens in Phase 3 as its own step with tests.
-- 2026-12-02: Package name `logview` (not `logp`, which would clash with logp.py).
-  `core/parsers/jsonlog.py` (not json.py, to avoid shadowing the stdlib).
-- 2026-12-02: Ingest talks to any UI only through callbacks; `schedule(fn, *args)` is the
-  "run on the UI thread" hook (Tk: root.after; NiceGUI: to be decided in Phase 4).
