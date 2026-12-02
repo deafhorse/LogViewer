@@ -78,6 +78,10 @@ def _build_new_namespace():
         LOG_RE,
     )
 
+    from logview.core import queries
+    from logview.core.filter import FilterEngine, FilterParser
+    from logview.core.storage import Database
+
     app_dir = paths.default_app_dir()  # Path.home() is the temp home here
     paths.ensure_dirs(app_dir)
     plugin_dir = paths.parser_dir(app_dir)
@@ -88,6 +92,16 @@ def _build_new_namespace():
 
         def __init__(self, plugin_dir_=plugin_dir):
             super().__init__(plugin_dir_)
+
+    class LogPQueries:
+        """Shim for the one LogP method the tests call without a window:
+        ``logp.LogP.build_sql_query(stub, expression)`` where stub has a
+        ``filters`` attribute.  Delegates to logview.core.queries.  The rest
+        of LogP (the Tk window) is not moved and not available here."""
+
+        @staticmethod
+        def build_sql_query(self, expression):
+            return queries.build_sql_query(self.filters, expression)
 
     return types.SimpleNamespace(
         APP_DIR=app_dir,
@@ -101,6 +115,10 @@ def _build_new_namespace():
         AutoParser=AutoParser,
         ParserRegistry=BoundParserRegistry,
         SourceReader=readers.SourceReader,
+        Database=Database,
+        FilterParser=FilterParser,
+        FilterEngine=FilterEngine,
+        LogP=LogPQueries,
     )
 
 

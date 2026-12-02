@@ -2,6 +2,8 @@
 
 import pytest
 
+pytestmark = pytest.mark.dual
+
 COLUMNS = ("timestamp", "level", "source", "message")
 BS = "\\"  # one backslash
 

@@ -4,6 +4,8 @@ import sqlite3
 
 import pytest
 
+pytestmark = pytest.mark.dual
+
 ROWS = [
     ("2026-12-02 10:15:03", "INFO", "a.log", "first message"),
     ("2026-12-02 10:15:04", "ERROR", "a.log", "second message"),
