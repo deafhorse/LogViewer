@@ -4,9 +4,12 @@ Read `HANDOFF.md` first - at least section 0 "Current state"
 (what works, how to verify, the open list in order, what is out of scope).
 The rest holds the design decisions and their reasons.
 
-Origin: `logp.py` (single file, Tkinter, Apache-2.0, by a coworker). Keep the
-licence header and author credit in every file derived from it; add a NOTICE file.
-`logp.py` stays untouched as the reference until the NiceGUI version replaces it.
+Origin: `logp.py` (single file, Tkinter, by a coworker). Licence: MIT (see `LICENSE`;
+relicensed from Apache-2.0 with the author's agreement, 2026-12-02). New source files start
+with `# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors` and
+`# SPDX-License-Identifier: MIT`. Credit stays in `NOTICE`.
+`logp.py` stays untouched (apart from its licence header) as the reference until the NiceGUI
+version replaces it.
 
 ## Project rules (safety - always apply, also for sub-agents)
 - Always ask before running commands, installing packages or changing files.

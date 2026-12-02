@@ -4,7 +4,7 @@
 
 **Version / state (2026-12-02):** Phase 1 done - characterisation tests (438) pin today's
 behaviour of `logp.py`, including known bugs (marked `bug Bn` in test comments).
-`logp.py` is the coworker's original single-file Tkinter app (3558 lines, Apache-2.0) and
+`logp.py` is the coworker's original single-file Tkinter app (about 3550 lines, now MIT) and
 stays untouched as the reference until the NiceGUI version replaces it.
 
 **How to verify:** `.venv\Scripts\python -m pytest -q` (about 15 s, all must pass).
@@ -18,10 +18,7 @@ real Tk threading (`SourceManager` load/tail only via a stub app).
 **Setup:** `py -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt`.
 
 **Open list (in order):**
-1. Licence: user wants MIT instead of Apache-2.0. Pending user choice: (a) coworker agrees in
-   writing -> whole project MIT, NOTICE = credit line; or (b) new code MIT, NOTICE keeps the
-   coworker's copyright + Apache notice for parts derived from `logp.py`.
-2. Phase 2 - Extract the core into `logp/core/` (parsers, readers, storage, filterlang,
+1. Phase 2 - Extract the core into `logp/core/` (parsers, readers, storage, filterlang,
    chartdata, highlight_model, ingest, csvio, queries), behaviour unchanged, tests green.
    Loader/tail talk back via callbacks, not the window. Architecture test: core imports
    neither nicegui nor tkinter.
@@ -116,5 +113,8 @@ UI: LineGraph 817, ParserDialog 2028, LogP 2129 (~1400-line god object), main 35
 
 ## 2. Design decisions
 - 2026-12-02: Opus orchestrates, Sonnet/Haiku implement (see CLAUDE.md).
-- 2026-12-02: `logp.py` stays as untouched reference; licence header + NOTICE kept.
+- 2026-12-02: `logp.py` stays as untouched reference (only its licence header changed).
+- 2026-12-02: Licence changed from Apache-2.0 to MIT; the original author (coworker) agreed.
+  The user keeps that agreement (email/chat) outside the repo. `LICENSE` = MIT, `NOTICE` = credit.
+  New files carry `SPDX-License-Identifier: MIT`.
 - 2026-12-02: Core modules must not import nicegui or tkinter (to be enforced by a test).
