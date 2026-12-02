@@ -103,7 +103,54 @@ def _build_new_namespace():
         def build_sql_query(self, expression):
             return queries.build_sql_query(self.filters, expression)
 
+    from logview.core import highlight as _highlight
+    from logview.core.chartdata import LEVEL_COLORS, ChartData
+
+    # logp.py reads the level colours as LineGraph.COLORS (a UI class).  The
+    # tests still use that name, so a one-attribute namespace points it at the
+    # moved constant.  No logic.
+    line_graph = types.SimpleNamespace(COLORS=LEVEL_COLORS)
+
+    class HighlightManagerShim:
+        """Stands in for logp.HighlightManager, which is a Tk class.
+
+        regex/contrast/conditions are the pure functions from
+        logview.core.highlight.  apply() calls the pure spans() and turns each
+        span into the same ``tag_add(tag, "<line>.0 + N chars", ...)`` call that
+        logp.py makes on the text widget.  rules/counter/remove/clear are the
+        trivial list handling of logp.py.  add() (colour picker) is not moved.
+        """
+
+        regex = staticmethod(_highlight.regex)
+        contrast = staticmethod(_highlight.contrast)
+        conditions = staticmethod(_highlight.conditions)
+
+        def __init__(self, app):
+            self.app = app
+            self.rules = []
+            self.counter = 0
+
+        def remove(self, rule):
+            if rule in self.rules:
+                self.rules.remove(rule)
+
+        def clear(self):
+            self.rules.clear()
+
+        def apply(self, line, text):
+            for start, end, rule in _highlight.spans(text, self.rules, self.app.filters):
+                self.app.log_text.tag_add(
+                    rule["tag"],
+                    f"{line}.0 + {start} chars",
+                    f"{line}.0 + {end} chars",
+                )
+
+    LogPQueries.graph_query = staticmethod(queries.build_graph_query)
+
     return types.SimpleNamespace(
+        ChartData=ChartData,
+        LineGraph=line_graph,
+        HighlightManager=HighlightManagerShim,
         APP_DIR=app_dir,
         DB_FILE=paths.db_file(app_dir),
         CLEAN_FILE=paths.clean_file(app_dir),

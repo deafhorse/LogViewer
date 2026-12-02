@@ -5,12 +5,16 @@ asterisk.log = 1-16, syslog.log = 17-26, iso_app.log = 27-48, app.jsonl = 49-61,
 """
 
 import gzip
+import inspect
+import re
 import zipfile
 from types import SimpleNamespace
 
 import pytest
 
 from conftest import read_rows
+
+pytestmark = pytest.mark.dual
 
 FILES = [
     ("asterisk.log", 16, 1),
@@ -162,12 +166,47 @@ def test_filter_result_is_limited_to_10000_rows(logp, db):
 def test_graph_query_takes_the_oldest_10000_rows(logp, db):
     # current behaviour, bug B4 in HANDOFF.md: the chart query ignores the filter and is capped
     db.insert([("2026-12-02 10:00:00", "INFO", "s", f"row {n}") for n in range(10050)])
-    _, rows = db.query(
-        "SELECT id, timestamp, level, source, message FROM logs ORDER BY timestamp ASC, id ASC LIMIT 10000"
-    )
+    _, rows = db.query(graph_query_of(logp))  # the implementation's own chart query
     assert len(rows) == 10000
     assert rows[0]["id"] == 1
     assert rows[-1]["id"] == 10000
+
+
+GRAPH_SQL = (
+    "SELECT id, timestamp, level, source, message FROM logs "
+    "ORDER BY timestamp ASC, id ASC LIMIT 10000"
+)
+
+
+def graph_query_of(logp):
+    """The chart query the implementation really uses, whitespace-normalised.
+
+    [new]: logview.core.queries.build_graph_query() (via the LogP shim).
+    [reference]: logp.py has no callable for it - the SQL is a string literal
+    inside LogP.refresh (needs a Tk window to run).  We read it from the source
+    of that method without running it: the triple-quoted string passed to
+    ``self.db.query`` right after the 'Graph uses all logs' comment.
+    """
+    if hasattr(logp.LogP, "graph_query"):
+        sql = logp.LogP.graph_query()
+    else:
+        source = inspect.getsource(logp.LogP.refresh)
+        found = re.search(r'Graph uses all logs.*?self\.db\.query\("""(.*?)"""', source, re.S)
+        assert found, "graph query literal not found in LogP.refresh"
+        sql = found.group(1)
+    return " ".join(sql.split())
+
+
+def test_graph_query_text_is_the_expected_literal(logp):
+    assert graph_query_of(logp) == GRAPH_SQL
+
+
+def test_graph_query_of_the_implementation_runs_on_a_sample_database(logp, all_db):
+    _, rows = all_db.query(graph_query_of(logp))
+    assert len(rows) == 69
+    assert rows[0]["timestamp"] is None  # NULLs sort first when ascending
+    stamped = [row["timestamp"] for row in rows if row["timestamp"] is not None]
+    assert stamped == sorted(stamped)
 
 
 def test_chart_data_from_loaded_rows(logp, all_db):

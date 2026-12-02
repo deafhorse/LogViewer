@@ -2,6 +2,8 @@
 
 import pytest
 
+pytestmark = pytest.mark.dual
+
 COLOR_INFO = "#2ecc71"
 COLOR_ERROR = "#e74c3c"
 COLOR_WARNING = "#f39c12"
