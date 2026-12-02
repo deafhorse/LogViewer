@@ -2,35 +2,36 @@
 
 ## 0. Current state (update after every finished task)
 
-**Version / state (2026-12-02):** Phase 1 done - characterisation tests (438) pin today's
-behaviour of `logp.py`, including known bugs (marked `bug Bn` in test comments).
+**Version / state (2026-12-02):** Phase 2 done - all non-UI logic of `logp.py` now lives in
+`logview/` (layout: section 3) with **identical behaviour, bugs included**. Proved by the
+dual-run harness: every characterisation test module (`pytestmark = pytest.mark.dual`) runs
+against `logp.py` ("[reference]") and `logview` ("[new]"); the new side is a hand-built
+namespace in `tests/conftest.py` that never falls back to logp.py (shims there are wiring
+only). Steps 2.2 and 2.4 had independent reviews: no behavioural differences.
 `logp.py` is the coworker's original single-file Tkinter app (about 3550 lines, now MIT) and
-stays untouched as the reference until the NiceGUI version replaces it.
+stays untouched as the reference until the NiceGUI version replaces it. It does not use
+`logview`; the Tk app still runs on its own code.
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (about 15 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (906 tests, about 15 s, all must pass).
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
 the plain sample logs in `tests/data/` (synthetic, RFC 5737 addresses).
+`tests/test_architecture.py` enforces the layering (core <- services <- ui; no tkinter/logp
+anywhere in `logview/`), static imports only.
 Not covered by tests: LogP UI methods (except `build_sql_query`), LineGraph, ParserDialog,
 `HighlightManager.add`, CSV import/export, SQL tab, reload/clean-shutdown, damaged zip member,
-real Tk threading (`SourceManager` load/tail only via a stub app).
+real Tk threading (`Ingest` load/tail only via a stub app), loads over 5000 rows (several
+batches), `LogSession` with a running load.
+
+**How Phase 3 changes behaviour:** a fix makes the "[new]" side intentionally differ from
+"[reference]". For the affected test, stop dual-running it (or split it) and assert the new
+behaviour on logview only; keep the old expectation for logp.py. Never edit expectations
+silently - each changed expectation is named in the commit message.
 
 **Setup:** `py -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt`.
 
 **Open list (in order):** (target architecture: section 3)
-1. Phase 2 - Move, don't change: build `logview/` in the target structure, behaviour identical
-   to `logp.py` (bugs included). Every characterisation test runs twice ("reference" =
-   logp.py, "new" = logview); both must pass. Steps, one commit each:
-   2.1 package skeleton + dual-run harness + `core/paths`, `core/parsers/`, `core/readers`
-   2.2 `core/storage`, `core/filter/` (syntax, to_sql, match + shared wildcard helper),
-       `core/queries` - independent review
-   2.3 `core/chartdata` (incl. level colours), `core/highlight` (rule model, no Tk)
-   2.4 `services/ingest` (load + tail jobs, callbacks, cancel slot) + `services/session`
-       shell - independent review
-   2.5 architecture test (core imports no nicegui/tkinter; core imports nothing from
-       services/ui), HANDOFF update
-   Out of Phase 2: CSV import/export (moves in Phase 5 with its screen), bug fixes.
-2. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
+1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
    3.1 Asterisk + syslog parsers, VERBOSE, bracketed/syslog timestamps, one sortable
        timestamp format (B2, B9, B13)
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10)
@@ -39,14 +40,18 @@ real Tk threading (`SourceManager` load/tail only via a stub app).
    3.4 storage: paging + total count (B4), chart counts via SQL GROUP BY, read-only
        connection for SQL console (B3), stale DB / per-session DB (B7)
    3.5 ingest: no duplicates (B1, B14), working cancel, rotation detection, partial-line
-       buffer, BOM/encoding (B10, B11)
+       buffer, BOM/encoding (B10, B11). From the 2.4 review: cancel mid-file still inserts
+       the last batch and saves the full file position (tail then skips unloaded rows);
+       the cancel flag is never cleared (object unusable after one cancel); flag checked
+       per row (cost); `LogSession.close` closes the DB without waiting for threads;
+       toggling tail off/on within 1 s starts a second tail thread.
    3.6 saved settings (highlight rules, recent folders)
    3.7 export module: CSV with formula guard, JSON
    3.8 optional: SQLite FTS5 full-text search, `--debug` diagnostics
-3. Phase 4 - NiceGUI shell on 127.0.0.1: layout, virtualised log grid, server-side path picker.
-4. Phase 5 - Port features: highlights, chart (ECharts), SQL tab (read-only, row cap),
+2. Phase 4 - NiceGUI shell on 127.0.0.1: layout, virtualised log grid, server-side path picker.
+3. Phase 5 - Port features: highlights, chart (ECharts), SQL tab (read-only, row cap),
    CSV (formula guard), live tail (push only new lines).
-5. Phase 6 (optional) - packaging (native window or .exe).
+4. Phase 6 (optional) - packaging (native window or .exe).
 
 **Open decisions for the user:**
 - Browser tab or own desktop window (NiceGUI native mode)?
@@ -168,3 +173,9 @@ changes behaviour one step at a time.
 Licence header for every new file:
 `# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors`
 `# SPDX-License-Identifier: MIT`
+- 2026-12-02: Phase 2 rule "move first, then improve": logview copies logp.py behaviour
+  exactly; every improvement happens in Phase 3 as its own step with tests.
+- 2026-12-02: Package name `logview` (not `logp`, which would clash with logp.py).
+  `core/parsers/jsonlog.py` (not json.py, to avoid shadowing the stdlib).
+- 2026-12-02: Ingest talks to any UI only through callbacks; `schedule(fn, *args)` is the
+  "run on the UI thread" hook (Tk: root.after; NiceGUI: to be decided in Phase 4).

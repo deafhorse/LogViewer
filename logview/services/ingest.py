@@ -4,7 +4,8 @@
 
 Moved from logp.py's ``SourceManager`` with identical behaviour, bugs included
 (B1 duplicate rows, B14 re-load of an already listed source, load/tail race,
-partial last line in tail, bare ``except`` in tail).  Where logp.py reached
+partial last line in tail, a blanket ``except Exception`` in tail that
+silently skips a failing source).  Where logp.py reached
 into the window (``app.source_tree``, ``app.status``, ``app.root.after`` ...)
 this class calls a callback that its owner passes in.
 
@@ -48,21 +49,21 @@ class Ingest:
     parser_registry  a ``ParserRegistry`` (``get(name)`` returns a parser)
     reader           a SourceReader; default: a new ``SourceReader()``
     on_source_added  ``(source, parser_name)`` - a source was listed
-                     (logp.py 1862: ``app.source_tree.insert``)
+                     (logp.py 1855: ``app.source_tree.insert``)
     on_sources_cleared ``()`` - the source list was emptied
-                     (logp.py 1876: ``app.source_tree.delete`` loop)
-    on_status        ``(text)`` - status line text (1950: ``app.status.set``)
+                     (logp.py 1869-1870: ``app.source_tree.delete`` loop)
+    on_status        ``(text)`` - status line text (1932: ``app.status.set``)
     on_error         ``(title, message)`` - a source failed to load
-                     (1936: ``app.error``); called on the worker thread
-    on_loaded        ``(total)`` - load finished (1943: ``app.loaded``);
+                     (1919: ``app.error``); called on the worker thread
+    on_loaded        ``(total)`` - load finished (1929: ``app.loaded``);
                      handed to ``schedule``
-    on_refresh       ``()`` - tail added rows (2020: ``app.refresh``);
+    on_refresh       ``()`` - tail added rows (2008: ``app.refresh``);
                      handed to ``schedule``
     schedule         ``(fn, *args)`` - run fn on the UI thread
-                     (1942/2019: ``app.root.after(0, ...)``);
+                     (1927/2006: ``app.root.after(0, ...)``);
                      default: call it directly
     live_tail        ``() -> bool`` - keep tailing while true
-                     (1976: ``app.live_tail``); default: always false
+                     (1951: ``app.live_tail``); default: always false
 
     Cancel slot: ``cancel_event`` (a ``threading.Event``) and ``cancel()``.
     The load loop checks it before every row and between sources, the tail
