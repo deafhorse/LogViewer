@@ -2,21 +2,25 @@
 
 ## 0. Current state (update after every finished task)
 
-**Version / state (2026-12-02):** Phase 0 done - repo set up, no code changed yet.
+**Version / state (2026-12-02):** Phase 1 done - characterisation tests (438) pin today's
+behaviour of `logp.py`, including known bugs (marked `bug Bn` in test comments).
 `logp.py` is the coworker's original single-file Tkinter app (3558 lines, Apache-2.0) and
 stays untouched as the reference until the NiceGUI version replaces it.
 
-**How to verify:** nothing to test yet. Phase 1 adds `tests/`; then
-`.venv\Scripts\python -m pytest -q`.
+**How to verify:** `.venv\Scripts\python -m pytest -q` (about 15 s, all must pass).
+`tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
+(import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
+the plain sample logs in `tests/data/` (synthetic, RFC 5737 addresses).
+Not covered by tests: LogP UI methods (except `build_sql_query`), LineGraph, ParserDialog,
+`HighlightManager.add`, CSV import/export, SQL tab, reload/clean-shutdown, damaged zip member,
+real Tk threading (`SourceManager` load/tail only via a stub app).
 
 **Setup:** `py -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt`.
 
 **Open list (in order):**
-1. Phase 1 - Safety net: synthetic sample logs (Asterisk-style, syslog, ISO, JSON, gz/zip) in
-   `tests/data/`, plus characterisation tests that pin today's behaviour of the pure parts of
-   `logp.py` (parsers, SourceReader, FilterParser/FilterEngine incl. SQL output, ChartData,
-   HighlightManager.regex/contrast). Note: importing `logp.py` creates `~/.local/share/logp` -
-   tests must redirect HOME/paths or patch the constants.
+1. Licence: user wants MIT instead of Apache-2.0. Pending user choice: (a) coworker agrees in
+   writing -> whole project MIT, NOTICE = credit line; or (b) new code MIT, NOTICE keeps the
+   coworker's copyright + Apache notice for parts derived from `logp.py`.
 2. Phase 2 - Extract the core into `logp/core/` (parsers, readers, storage, filterlang,
    chartdata, highlight_model, ingest, csvio, queries), behaviour unchanged, tests green.
    Loader/tail talk back via callbacks, not the window. Architecture test: core imports
@@ -80,6 +84,28 @@ UI: LineGraph 817, ParserDialog 2028, LogP 2129 (~1400-line god object), main 35
   parsed as two rows; possible regex backtracking (LOG_RE on long lines, tokenizer 405).
 - Highlight toggle column check (`highlight_click` 3126) may target the wrong column - unverified.
 - Safe: filter-to-SQL uses bound parameters and whitelisted columns.
+
+### Further findings from Phase 1 tests (confirmed by running, pinned in tests)
+- B9 Parsing (`LOG_RE` 56-62): `VERBOSE` is not a level (most Asterisk lines become INFO);
+  level words match anywhere and in any case ("connection error" -> ERROR, first wins);
+  indented or bracketed timestamps (`[2026-12-02 10:15:07]`) are lost; `10:15:03,456` is cut
+  to `10:15:03`.
+- B10 JSON (103-121): BOM on first line breaks detection (raw line becomes message);
+  numeric timestamps stored as text; level `0`/"" falls through to severity; empty message
+  falls back to the raw line; `warn` stays WARN.
+- B11 Reader (309-343): compression chosen by extension only (plain `x.gz` -> OSError,
+  gzip named `x.log` -> garbage).
+- B12 Filter: values with `:` must be quoted (`192.0.2.10:5060`, `10:15:03`, `sip:*@` fail
+  or misparse); unterminated quote silently searches for the quote char; lone `AND`/`)`
+  become search words; `NOT` unsupported; SQL LIKE is ASCII-only case-insensitive while
+  `matches()` is Unicode (`MÜLLER`).
+- B13 Sorting: `ORDER BY timestamp` is text order, so `T` vs space separators and mixed
+  formats misorder.
+- B14 `SourceManager.add` (1858-1872) re-loads a source that is already listed -> doubled rows
+  (concrete case of B1).
+- B15 Chart highlight index counts invalid rules too (`ChartData` 788);
+  `HighlightManager.apply` ignores field names and `!=`.
+- Minor: AUTOINCREMENT ids keep counting after `clear()`.
 
 ### Porting notes (Tk -> NiceGUI)
 - File dialogs: use a server-side path picker (no browser upload of multi-GB logs).

@@ -1,0 +1,240 @@
+"""Protects the whole non-UI chain: read file -> parse -> store in SQLite -> filter -> rows.
+
+The five sample files are loaded in a fixed order into one database, so row ids are stable:
+asterisk.log = 1-16, syslog.log = 17-26, iso_app.log = 27-48, app.jsonl = 49-61, mixed.txt = 62-69.
+"""
+
+import gzip
+import zipfile
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import read_rows
+
+FILES = [
+    ("asterisk.log", 16, 1),
+    ("syslog.log", 10, 17),
+    ("iso_app.log", 22, 27),
+    ("app.jsonl", 13, 49),
+    ("mixed.txt", 8, 62),
+]
+
+
+@pytest.fixture
+def all_db(logp, data_dir, db):
+    for name, _, _ in FILES:
+        db.insert(read_rows(logp, data_dir / name))
+    return db
+
+
+def run_filter(logp, db, expression):
+    """Same SQL as the log window: LogP.build_sql_query (filter + ORDER BY + LIMIT 10000)."""
+    stub = SimpleNamespace(filters=logp.FilterEngine())
+    sql, params = logp.LogP.build_sql_query(stub, expression)
+    return db.query(sql, params)[1]
+
+
+def ids(rows):
+    return [row["id"] for row in rows]
+
+
+def test_row_counts_per_file(logp, data_dir, db):
+    for name, expected_count, first_id in FILES:
+        before = db.query("SELECT COUNT(*) FROM logs")[1][0][0]
+        db.insert(read_rows(logp, data_dir / name))
+        after = db.query("SELECT COUNT(*) FROM logs")[1][0][0]
+        assert after - before == expected_count, name
+        first = db.query("SELECT MIN(id) FROM logs WHERE id > ?", (before,))[1][0][0]
+        assert first == first_id, name
+
+
+def test_total_rows(all_db):
+    assert all_db.query("SELECT COUNT(*) FROM logs")[1][0][0] == 69
+
+
+def test_source_column_holds_the_path_as_given(logp, data_dir, db):
+    path = data_dir / "syslog.log"
+    db.insert(read_rows(logp, path))
+    sources = {row["source"] for row in db.query("SELECT DISTINCT source FROM logs")[1]}
+    assert sources == {str(path)}
+
+
+def test_level_distribution(all_db):
+    _, rows = all_db.query("SELECT level, COUNT(*) AS n FROM logs GROUP BY level ORDER BY level")
+    assert [(r["level"], r["n"]) for r in rows] == [
+        ("CRITICAL", 2),
+        ("DEBUG", 5),
+        ("ERROR", 11),
+        ("FATAL", 3),
+        ("INFO", 34),
+        ("NOTICE", 5),
+        ("TRACE", 1),
+        ("WARN", 2),
+        ("WARNING", 6),
+    ]
+
+
+def test_null_timestamps_come_from_asterisk_syslog_and_unlabelled_lines(all_db):
+    # current behaviour, bug B2 in HANDOFF.md - will change in Phase 3
+    def null_count(first_id, last_id):
+        sql = "SELECT COUNT(*) FROM logs WHERE timestamp IS NULL AND id BETWEEN ? AND ?"
+        return all_db.query(sql, (first_id, last_id))[1][0][0]
+
+    assert null_count(1, 16) == 16    # asterisk.log: all 16 rows
+    assert null_count(17, 26) == 10   # syslog.log: all 10 rows
+    assert null_count(27, 48) == 10   # iso_app.log: 2 lines with time but no level + 6 trace lines + 2 plain
+    assert null_count(49, 61) == 4    # app.jsonl: no time key, 2 broken JSON lines, 1 non-JSON line
+    assert null_count(62, 69) == 4    # mixed.txt
+    _, rows = all_db.query("SELECT id FROM logs WHERE timestamp IS NULL AND id BETWEEN 27 AND 48 ORDER BY id")
+    assert [r["id"] for r in rows] == [32, 33, 35, 36, 37, 38, 39, 40, 47, 48]
+
+
+def test_json_numeric_timestamp_is_stored_as_text(all_db):
+    _, rows = all_db.query("SELECT timestamp, typeof(timestamp) AS t FROM logs WHERE id = 55")
+    assert (rows[0]["timestamp"], rows[0]["t"]) == ("1764670508", "text")
+
+
+# expression -> ids in display order (ORDER BY timestamp DESC, id DESC)
+FILTER_CASES = [
+    ("error", [34, 54, 64, 51, 28, 65, 58, 48, 40, 39, 17, 16, 8, 4]),
+    ("level=ERROR", [34, 54, 64, 51, 28, 65, 58, 17, 16, 8, 4]),
+    ("level=error", [34, 54, 64, 51, 28, 65, 58, 17, 16, 8, 4]),
+    ("level=WARN", [50, 43, 29, 63, 66, 18, 6, 2]),
+    ("level=fatal", [45, 57, 26]),
+    ("level!=INFO", [69, 31, 30, 50, 46, 45, 44, 43, 34, 57, 54, 64, 51, 29, 63, 28, 67, 66, 65, 58,
+                     53, 26, 25, 24, 18, 17, 16, 15, 8, 7, 6, 5, 4, 2, 1]),
+    ("192.0.2.10", [50, 27, 62, 19, 17, 11, 9, 2, 1]),
+    ("source=*asterisk*", [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]),
+    ("msg=*sip*", [19, 15, 14, 12, 11, 10, 9, 6, 5, 4, 3, 2, 1]),
+    ("(error OR warning) AND source=*iso_app*", [43, 34, 28, 48, 40, 39]),
+    ("timeout", [46, 2]),
+    ("time=2026-12-02", [69, 31, 30, 50, 49, 27, 46, 45, 44, 43, 42, 41, 34, 61, 57, 56, 54, 52,
+                         64, 51, 29, 63, 62, 28]),
+    ("level=INFO AND time=2026", [49, 27, 42, 41, 61, 56, 52, 62]),
+    ("msg=*Müller*", [42]),
+    ("msg=*umlaut*", [42]),
+    ('"Dec  2"', [65, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 4, 3, 2, 1]),
+    # AND binds tighter than OR: (syslog AND CRITICAL) OR FATAL
+    ("source=*syslog* AND level=CRITICAL OR level=FATAL", [45, 57, 26, 24]),
+    ("nosuchwordanywhere", []),
+]
+
+
+@pytest.mark.parametrize("expression, expected", FILTER_CASES)
+def test_filter_results_ids_in_display_order(logp, all_db, expression, expected):
+    assert ids(run_filter(logp, all_db, expression)) == expected
+
+
+def test_empty_filter_returns_everything_newest_timestamp_first(logp, all_db):
+    rows = run_filter(logp, all_db, "")
+    assert len(rows) == 69
+    assert ids(rows)[:12] == [69, 31, 30, 50, 49, 27, 46, 45, 44, 43, 42, 41]
+    # NULL timestamps sort last; within them the highest id comes first
+    assert ids(rows)[-26:] == sorted(ids(rows)[-26:], reverse=True)
+    assert all(row["timestamp"] is None for row in rows[-26:])
+
+
+def test_display_order_mixes_timestamp_formats(logp, all_db):
+    # timestamps are sorted as TEXT: 'T' sorts after ' ', so ISO-with-T rows float above
+    # space-separated rows of the same minute. Pinned as current behaviour.
+    rows = run_filter(logp, all_db, "time=2026-12-02")
+    first_three = [row["timestamp"] for row in rows[:3]]
+    assert first_three == ["2026-12-02T10:15:10.500Z", "2026-12-02T10:15:06.250+0100", "2026-12-02T10:15:05+01:00"]
+
+
+def test_first_row_content(logp, all_db):
+    row = run_filter(logp, all_db, "level=FATAL")[0]
+    assert (row["id"], row["timestamp"], row["level"]) == (45, "2026-12-02 10:17:01", "FATAL")
+    assert row["message"] == "2026-12-02 10:17:01 FATAL shutting down service-a"
+    assert row["source"].endswith("iso_app.log")
+
+
+def test_filter_result_is_limited_to_10000_rows(logp, db):
+    # current behaviour, bug B4 in HANDOFF.md (silent cap) - will change in Phase 3
+    db.insert([("2026-12-02 10:00:00", "INFO", "s", f"row {n}") for n in range(10050)])
+    rows = run_filter(logp, db, "")
+    assert len(rows) == 10000
+    assert rows[0]["id"] == 10050
+    assert rows[-1]["id"] == 51
+
+
+def test_graph_query_takes_the_oldest_10000_rows(logp, db):
+    # current behaviour, bug B4 in HANDOFF.md: the chart query ignores the filter and is capped
+    db.insert([("2026-12-02 10:00:00", "INFO", "s", f"row {n}") for n in range(10050)])
+    _, rows = db.query(
+        "SELECT id, timestamp, level, source, message FROM logs ORDER BY timestamp ASC, id ASC LIMIT 10000"
+    )
+    assert len(rows) == 10000
+    assert rows[0]["id"] == 1
+    assert rows[-1]["id"] == 10000
+
+
+def test_chart_data_from_loaded_rows(logp, all_db):
+    _, rows = all_db.query("SELECT id, timestamp, level, source, message FROM logs ORDER BY id")
+    result = logp.ChartData(rows, [], logp.FilterEngine()).build()
+    # rows with a timestamp starting with an ISO date are bucketed per minute; the numeric
+    # JSON timestamp (1764670508) and all 44 NULL-timestamp rows are not charted
+    assert list(result) == ["2026-12-02 10:15", "2026-12-02 10:16", "2026-12-02 10:17"]
+    assert sum(result["2026-12-02 10:15"].values()) == 17
+    assert sum(result["2026-12-02 10:16"].values()) == 4
+    assert sum(result["2026-12-02 10:17"].values()) == 3
+    assert result["2026-12-02 10:17"] == {
+        ("level", "CRITICAL", "CRITICAL", "#c0392b"): 1,
+        ("level", "FATAL", "FATAL", "#8e0000"): 1,
+        ("level", "NOTICE", "NOTICE", "#1abc9c"): 1,
+    }
+    assert result["2026-12-02 10:16"] == {
+        ("level", "ERROR", "ERROR", "#e74c3c"): 1,
+        ("level", "INFO", "INFO", "#2ecc71"): 2,
+        ("level", "WARNING", "WARNING", "#f39c12"): 1,
+    }
+
+
+def test_compressed_copy_of_a_log_gives_identical_rows(logp, data_dir, tmp_path):
+    gz_path = tmp_path / "iso_app.log.gz"
+    with gzip.open(gz_path, "wb") as handle:
+        handle.write((data_dir / "iso_app.log").read_bytes())
+    plain = read_rows(logp, data_dir / "iso_app.log")
+    packed = read_rows(logp, gz_path)
+    assert [row[:2] + row[3:] for row in packed] == [row[:2] + row[3:] for row in plain]
+    assert {row[2] for row in packed} == {str(gz_path)}
+
+
+def test_zip_bundle_pipeline(logp, data_dir, tmp_path, db):
+    zip_path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        archive.write(data_dir / "syslog.log", "syslog.log")
+        archive.write(data_dir / "app.jsonl", "app.json")  # renamed so the .json rule applies
+        archive.write(data_dir / "mixed.txt", "mixed.txt")
+        archive.writestr("notes.csv", "ERROR,should,be,ignored\n")
+    rows = read_rows(logp, zip_path)
+    assert len(rows) == 10 + 13 + 8
+    db.insert(rows)
+    # syslog rows are ids 1-10, app.json rows 11-23, mixed.txt rows 24-31
+    assert ids(run_filter(logp, db, "level=FATAL")) == [19, 10]
+    assert run_filter(logp, db, "ERROR,should")[0:] == []  # notes.csv inside the zip is not read
+    # every row of a zip carries the zip path as source
+    assert {row["source"] for row in db.query("SELECT DISTINCT source FROM logs")[1]} == {str(zip_path)}
+
+
+def test_custom_parser_through_the_pipeline(logp, data_dir, tmp_path, db):
+    parser_path = logp.PARSER_DIR / "pipeline_plugin.py"
+    parser_path.write_text(
+        "class Pipe:\n"
+        "    name = 'Pipe'\n"
+        "    def parse(self, line, source):\n"
+        "        line = line.strip()\n"
+        "        if not line:\n"
+        "            return None\n"
+        "        return ('2026-12-02 00:00:00', 'NOTICE', source, 'PIPE ' + line)\n",
+        encoding="utf-8",
+    )
+    try:
+        registry = logp.ParserRegistry()
+        parser = registry.get("Pipe")
+        db.insert(read_rows(logp, data_dir / "syslog.log", parser))
+    finally:
+        parser_path.unlink()
+    assert len(run_filter(logp, db, "level=NOTICE")) == 10
+    assert len(run_filter(logp, db, "msg=PIPE*")) == 10

@@ -1,0 +1,17 @@
+[Dec  2 10:15:03] NOTICE[1234][C-00000001] chan_sip.c: Registration from '"Alice" <sip:1001@192.0.2.10>' failed for '198.51.100.7:5060' - Wrong password
+[Dec  2 10:15:04] WARNING[1234][C-00000001] chan_sip.c: Retransmission timeout reached on transmission 1a2b3c4d@192.0.2.10 for seqno 102
+[Dec  2 10:15:05] VERBOSE[1240][C-00000002] pbx.c: Executing [1002@from-internal:1] Dial("SIP/1001-00000001", "SIP/1002,30") in new stack
+[Dec  2 10:15:06] ERROR[1240][C-00000002] res_pjsip.c: Unable to reach 203.0.113.25:5060 for endpoint 1002
+[2026-12-02 10:15:07] NOTICE[1234][C-00000003] chan_sip.c: Peer '1003' is now Reachable. Time: 12ms
+[2026-12-02 10:15:08] WARNING[1234][C-00000003] chan_sip.c: Host 192.0.2.44 failed to authenticate as 'bob'
+[2026-12-02 10:15:09] DEBUG[1250][C-00000004] res_rtp_asterisk.c: Sent RTP packet to 198.51.100.20:10000 (type 00, seq 001234, ts 000160, len 000160)
+[2026-12-02 10:15:10] ERROR[1250][C-00000004] app_dial.c: Everyone is busy/congested at this time (1:0/0/1)
+<--- SIP read from UDP:192.0.2.10:5060 --->
+INVITE sip:1002@example.com SIP/2.0
+Via: SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK1234
+From: "Alice" <sip:1001@example.com>;tag=abcd
+<------------->
+[2026-12-02 10:15:11] VERBOSE[1260][C-00000005] pbx.c: Spawn extension (from-internal, 1002, 1) exited non-zero on 'SIP/1001-00000001'
+[2026-12-02 10:16:02] NOTICE[1234] chan_sip.c: Registration from '"Carol" <sip:1004@192.0.2.55>' accepted
+
+[2026-12-02 10:16:30] ERROR[1270] manager.c: Manager 'admin' failed authentication from 203.0.113.9

@@ -1,0 +1,9 @@
+2026-12-02 10:15:03 INFO plain text line from 192.0.2.10
+{"timestamp": "2026-12-02 10:15:04", "level": "warn", "message": "json line in the middle"}
+   {"time": "2026-12-02 10:15:05", "severity": "error", "msg": "indented json line"}
+Dec  2 10:15:06 host1 app[1]: ERROR: syslog style line
+{not valid json but starts with a brace, has WARNING in it}
+
+[2026-12-02 10:15:08] NOTICE[1] pbx.c: asterisk style
+just some free text without anything special
+2026-12-02T10:15:10.500Z DEBUG iso with fraction

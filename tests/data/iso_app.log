@@ -1,0 +1,22 @@
+2026-12-02T10:15:03.123Z INFO service-a starting up on 192.0.2.10
+2026-12-02 10:15:03,456 ERROR service-b failed to connect to db.example.com
+2026-12-02 10:15:04.500 WARN service-a slow response from 198.51.100.7 (1200 ms)
+2026-12-02T10:15:05+01:00 DEBUG service-c cache refresh done
+2026-12-02T10:15:06.250+0100 TRACE service-c tick
+2026-12-02 10:15:07 service-a heartbeat ok
+2026-12-02T10:15:08Z service-b connection pool size=10
+2026-12-02 10:16:01 ERROR Unhandled exception in worker 7
+Traceback (most recent call last):
+  File "/opt/example/worker.py", line 42, in run
+    result = handler(job)
+  File "/opt/example/handlers.py", line 17, in handler
+    raise ValueError("bad job")
+ValueError: bad job
+2026-12-02 10:16:02 INFO worker 7 restarted
+2026-12-02 10:16:03 INFO message with umlaut and euro: Grüße für Müller, Preis 5 € (ä ö ü)
+2026-12-02 10:16:04 WARNING long line follows: padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-end-of-line
+2026-12-02 10:17:00 CRITICAL disk almost full on /var/example
+2026-12-02 10:17:01 FATAL shutting down service-a
+2026-12-02 10:17:02 NOTICE timeout waiting for 203.0.113.9
+the word information here is not a level
+INFORMATION about errors: the errors are not levels either

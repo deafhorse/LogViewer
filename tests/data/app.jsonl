@@ -1,0 +1,13 @@
+{"timestamp": "2026-12-02T10:15:03.123Z", "level": "info", "message": "service started", "host": "host1"}
+{"@timestamp": "2026-12-02T10:15:04Z", "severity": "warning", "msg": "slow query from 192.0.2.10"}
+{"time": "2026-12-02 10:15:05", "level": "error", "message": "connection refused by 198.51.100.7"}
+{"timestamp": "2026-12-02 10:15:06", "message": "no level key here"}
+{"level": "debug", "message": "no timestamp key here"}
+{"timestamp": "2026-12-02 10:15:07", "level": "ERROR"}
+{"timestamp": 1764670508, "level": "info", "message": "numeric timestamp"}
+{"timestamp": "2026-12-02 10:15:09", "level": "info", "message": "Grüße ä € from example.net"}
+{"timestamp": "2026-12-02 10:15:10", "level": "", "severity": "fatal", "message": ""}
+this line is not json at all but says ERROR once
+["a", "list", "not", "an", "object"]
+{"broken": json
+{"timestamp": "2026-12-02 10:15:11", "level": "info", "message": "last line"}
