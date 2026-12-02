@@ -13,7 +13,9 @@ LEVEL_COLORS = {
     "TRACE": "#9b59b6",
     "DEBUG": "#3498db",
     "INFO": "#2ecc71",
+    "VERBOSE": "#95a5a6",  # Phase 3.1 (Asterisk)
     "NOTICE": "#1abc9c",
+    "SECURITY": "#d35400",  # Phase 3.1 (Asterisk)
     "WARN": "#f39c12",
     "WARNING": "#f39c12",
     "ERROR": "#e74c3c",

@@ -1,9 +1,33 @@
 # Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
 # SPDX-License-Identifier: MIT
-"""Plain-text log parser and the regex it uses."""
+"""Plain-text log parser.
+
+A line is read as:  [whitespace] [ "[" ] [time stamp] [ "]" ] words...
+Level rule: the level is the first known level word among the first 4 words
+after the time stamp (or the first 4 words of the line when there is no time
+stamp).  The first word may be in any case; words 2-4 count only when fully
+UPPER-case (so "connection error from peer" stays INFO, while
+"2026-12-02 10:15:03,123 [main] ERROR com.x" is ERROR).  A word may be wrapped
+in "[ ]" or end with ":"; separators like "-" and "|" are not words.  A level
+word further right does not count (B9).  The time stamp is kept even when
+there is no level (B2).  The message is always the whole raw line.
+
+The scan is a bounded token loop (at most 4 words are looked at), so very long
+lines cost linear time.
+"""
 
 import re
 
+from . import timestamps
+
+LEVEL_WORDS = (
+    "TRACE", "DEBUG", "VERBOSE", "INFO", "NOTICE",
+    "WARNING", "WARN", "ERROR", "CRITICAL", "FATAL",
+)
+
+# Kept for plugin compatibility, not used by the built-in parsers.
+# Old logp.py regex with its old semantics: use LOG_RE.search(line); the level
+# is any level word anywhere in the line.
 LOG_RE = re.compile(
     r"(?P<timestamp>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d"
     r"(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)?"
@@ -12,9 +36,49 @@ LOG_RE = re.compile(
     re.I,
 )
 
+# Use as _LEAD_RE.match(line, pos) with pos = index of the first non-blank
+# character (the parser skips the leading whitespace itself: a "\s*" here
+# could backtrack quadratically on very long blank lines).
+_LEAD_RE = re.compile(
+    r"(?:\[[ \t]*)?"
+    r"(?P<timestamp>" + timestamps.TIMESTAMP_PATTERN + r")(?:[ \t]*\])?",
+    re.I,
+)
+
+_WORD_RE = re.compile(r"[^\s|]+")
+# The word inside a token: "[ERROR]", "ERROR:", "WARNING[1]" -> the name part.
+_NAME_RE = re.compile(r"\w+")
+_LEVEL_SET = frozenset(LEVEL_WORDS)
+_MAX_WORDS = 4
+
+
+def find_level(text):
+    """The level word (upper-case) among the first 4 words of ``text``, or None."""
+    count = 0
+
+    for token in _WORD_RE.finditer(text):
+        found = _NAME_RE.search(token.group())
+
+        if not found:
+            continue                      # separators ("-", "[", "|") are no words
+
+        word = found.group()
+        count += 1
+
+        if (count == 1 or word.isupper()) and word.upper() in _LEVEL_SET:
+            return word.upper()
+
+        if count >= _MAX_WORDS:
+            break
+
+    return None
+
 
 class TextLogParser:
     name = "Text"
+
+    def __init__(self, now=None):
+        self.now = now
 
     def parse(self, line, source):
         line = line.rstrip("\r\n")
@@ -22,9 +86,15 @@ class TextLogParser:
         if not line:
             return None
 
-        match = LOG_RE.search(line)
+        pos = len(line) - len(line.lstrip())
+        match = _LEAD_RE.match(line, pos)
 
-        timestamp = match.group("timestamp") if match else None
-        level = match.group("level").upper() if match else "INFO"
+        timestamp = None
 
-        return timestamp, level, source, line
+        if match:
+            timestamp = timestamps.from_match(match, self.now)
+            rest = line[match.end():]
+        else:
+            rest = line[pos:]
+
+        return timestamp, find_level(rest) or "INFO", source, line

@@ -94,8 +94,55 @@ TEXT_CASES = [
 ]
 
 
+def _row(line, timestamp, level):
+    return (timestamp, level, SRC, line)
+
+
+# Phase 3.1 (B2, B9, B13): where the logview parser deliberately differs from
+# logp.py.  Key = line, value = the new expectation; the reference side keeps
+# the expectation in TEXT_CASES.  Times are in the canonical format.
+TEXT_CASES_NEW = {
+    "2026-12-02 10:15:03 ERROR boom":
+        _row("2026-12-02 10:15:03 ERROR boom", "2026-12-02 10:15:03.000", "ERROR"),
+    "2026-12-02T10:15:03.123Z INFO x":
+        _row("2026-12-02T10:15:03.123Z INFO x", "2026-12-02 10:15:03.123", "INFO"),
+    "2026-12-02T10:15:05+01:00 DEBUG x":
+        _row("2026-12-02T10:15:05+01:00 DEBUG x", "2026-12-02 10:15:05.000", "DEBUG"),
+    "2026-12-02T10:15:06.250+0100 TRACE x":
+        _row("2026-12-02T10:15:06.250+0100 TRACE x", "2026-12-02 10:15:06.250", "TRACE"),
+    "2026-12-02 10:15:03,456 ERROR x":
+        _row("2026-12-02 10:15:03,456 ERROR x", "2026-12-02 10:15:03.456", "ERROR"),
+    "2026-12-02 10:15:03 warning low":
+        _row("2026-12-02 10:15:03 warning low", "2026-12-02 10:15:03.000", "WARNING"),
+    "2026-12-02 10:15:03 INFO then ERROR later":
+        _row("2026-12-02 10:15:03 INFO then ERROR later", "2026-12-02 10:15:03.000", "INFO"),
+    # a level word later in the sentence no longer counts
+    "connection error from peer": _row("connection error from peer", None, "INFO"),
+    # VERBOSE is a level
+    "VERBOSE something": _row("VERBOSE something", None, "VERBOSE"),
+    # B2: the timestamp is kept when there is no level word
+    "2026-12-02 10:15:07 heartbeat ok":
+        _row("2026-12-02 10:15:07 heartbeat ok", "2026-12-02 10:15:07.000", "INFO"),
+    # bracketed and indented timestamps are read
+    "[2026-12-02 10:15:07] NOTICE x":
+        _row("[2026-12-02 10:15:07] NOTICE x", "2026-12-02 10:15:07.000", "NOTICE"),
+    "  2026-12-02 10:15:03 INFO x":
+        _row("  2026-12-02 10:15:03 INFO x", "2026-12-02 10:15:03.000", "INFO"),
+    # syslog time is read; "ERROR:" is the 3rd word after it (UPPER-case, within
+    # the first 4 words), so the Text parser finds ERROR too
+    "Dec  2 10:15:03 host1 kamailio[123]: ERROR: x":
+        _row("Dec  2 10:15:03 host1 kamailio[123]: ERROR: x", "2026-12-02 10:15:03.000", "ERROR"),
+    "[Dec  2 10:15:03] WARNING[1] x":
+        _row("[Dec  2 10:15:03] WARNING[1] x", "2026-12-02 10:15:03.000", "WARNING"),
+    "2026-12-02 10:16:03 INFO Grüße 5 €":
+        _row("2026-12-02 10:16:03 INFO Grüße 5 €", "2026-12-02 10:16:03.000", "INFO"),
+}
+
+
 @pytest.mark.parametrize("line, expected", TEXT_CASES)
-def test_text_parser_cases(logp, line, expected):
+def test_text_parser_cases(logp, is_new, line, expected):
+    if is_new:
+        expected = TEXT_CASES_NEW.get(line, expected)
     assert logp.TextLogParser().parse(line, SRC) == expected
 
 
@@ -104,10 +151,11 @@ def test_text_parser_skips_empty_lines(logp, line):
     assert logp.TextLogParser().parse(line, SRC) is None
 
 
-def test_text_parser_very_long_line_is_kept_whole(logp):
+def test_text_parser_very_long_line_is_kept_whole(logp, is_new):
     line = "2026-12-02 10:16:04 WARNING " + "padding-" * 5000 + "end\n"
     result = logp.TextLogParser().parse(line, SRC)
-    assert result[0] == "2026-12-02 10:16:04"
+    # new: canonical time format (Phase 3.1)
+    assert result[0] == ("2026-12-02 10:16:04.000" if is_new else "2026-12-02 10:16:04")
     assert result[1] == "WARNING"
     assert result[3] == line.rstrip("\r\n")
     assert len(result[3]) == 40031
@@ -207,8 +255,22 @@ AUTO_CASES = [
 ]
 
 
+AUTO_CASES_NEW = {
+    # the level word must be the first word: "WARNING" inside the braces no longer counts
+    "{not valid json but WARNING here}":
+        (None, "INFO", SRC, "{not valid json but WARNING here}"),
+    "2026-12-02 10:15:03 INFO x":
+        ("2026-12-02 10:15:03.000", "INFO", SRC, "2026-12-02 10:15:03 INFO x"),
+    # BOM line is still parsed as text (BOM handling is step 3.5); "error" is not the first word
+    '\ufeff{"timestamp": "T", "level": "error", "message": "m"}':
+        (None, "INFO", SRC, '\ufeff{"timestamp": "T", "level": "error", "message": "m"}'),
+}
+
+
 @pytest.mark.parametrize("line, expected", AUTO_CASES)
-def test_auto_parser_cases(logp, line, expected):
+def test_auto_parser_cases(logp, is_new, line, expected):
+    if is_new:
+        expected = AUTO_CASES_NEW.get(line, expected)
     assert logp.AutoParser().parse(line, SRC) == expected
 
 
@@ -260,6 +322,44 @@ ISO_EXPECTED = [
 ]
 
 
+def _t(clock, level):
+    return ("2026-12-02 " + clock, level)
+
+
+# Phase 3.1: the same sample files through the new AutoParser (canonical times).
+# Lines of the SIP dump and stack traces stay time-less INFO rows (out of scope).
+SAMPLE_EXPECTED_NEW = {
+    "asterisk.log": [
+        _t("10:15:03.000", "NOTICE"), _t("10:15:04.000", "WARNING"),
+        _t("10:15:05.000", "VERBOSE"), _t("10:15:06.000", "ERROR"),
+        _t("10:15:07.000", "NOTICE"), _t("10:15:08.000", "WARNING"),
+        _t("10:15:09.000", "DEBUG"), _t("10:15:10.000", "ERROR"),
+        (None, "INFO"), (None, "INFO"), (None, "INFO"), (None, "INFO"), (None, "INFO"),
+        _t("10:15:11.000", "VERBOSE"), _t("10:16:02.000", "NOTICE"),
+        _t("10:16:30.000", "ERROR"),
+    ],
+    "syslog.log": [
+        _t("10:15:03.000", "ERROR"), _t("10:15:04.000", "WARNING"),
+        _t("10:15:05.000", "INFO"), _t("10:15:06.000", "INFO"),
+        _t("10:15:07.000", "INFO"), _t("10:15:08.000", "INFO"),
+        _t("10:15:09.000", "INFO"), _t("10:15:10.000", "CRITICAL"),
+        _t("10:15:11.000", "DEBUG"), _t("10:15:12.000", "FATAL"),
+    ],
+    "iso_app.log": [
+        _t("10:15:03.123", "INFO"), _t("10:15:03.456", "ERROR"),
+        _t("10:15:04.500", "WARN"), _t("10:15:05.000", "DEBUG"),
+        _t("10:15:06.250", "TRACE"), _t("10:15:07.000", "INFO"),
+        _t("10:15:08.000", "INFO"), _t("10:16:01.000", "ERROR"),
+        (None, "INFO"), (None, "INFO"), (None, "INFO"),  # stack trace lines
+        (None, "INFO"), (None, "INFO"), (None, "INFO"),
+        _t("10:16:02.000", "INFO"), _t("10:16:03.000", "INFO"),
+        _t("10:16:04.000", "WARNING"), _t("10:17:00.000", "CRITICAL"),
+        _t("10:17:01.000", "FATAL"), _t("10:17:02.000", "NOTICE"),
+        (None, "INFO"), (None, "INFO"),
+    ],
+}
+
+
 @pytest.mark.parametrize(
     "name, expected",
     [
@@ -268,10 +368,12 @@ ISO_EXPECTED = [
         ("iso_app.log", ISO_EXPECTED),
     ],
 )
-def test_sample_text_files_timestamp_and_level(logp, data_dir, name, expected):
+def test_sample_text_files_timestamp_and_level(logp, is_new, data_dir, name, expected):
     parser = logp.AutoParser()
     rows = [parser.parse(line, SRC) for line in lines_of(data_dir / name)]
     rows = [row for row in rows if row]
+    if is_new:
+        expected = SAMPLE_EXPECTED_NEW[name]
     assert [(row[0], row[1]) for row in rows] == expected
     # text rows: the message is always the whole raw line
     raw = [line.rstrip("\r\n") for line in lines_of(data_dir / name) if line.rstrip("\r\n")]
@@ -279,16 +381,24 @@ def test_sample_text_files_timestamp_and_level(logp, data_dir, name, expected):
     assert {row[2] for row in rows} == {SRC}
 
 
-def test_sample_asterisk_all_timestamps_lost(logp, data_dir):
-    # current behaviour, bug B2 in HANDOFF.md - will change in Phase 3
+def test_sample_asterisk_timestamps(logp, is_new, data_dir):
+    # reference: current behaviour, bug B2 in HANDOFF.md: every row has no time.
+    # new (Phase 3.1): only the 5 lines of the SIP dump have no time.
     parser = logp.AutoParser()
     rows = [parser.parse(line, SRC) for line in lines_of(data_dir / "asterisk.log")]
-    assert all(row is None or row[0] is None for row in rows)
+    rows = [row for row in rows if row]
+    if is_new:
+        assert sum(1 for row in rows if row[0] is None) == 5
+    else:
+        assert all(row[0] is None for row in rows)
 
 
-def test_sample_jsonl_full_rows(logp, data_dir):
+def test_sample_jsonl_full_rows(logp, is_new, data_dir):
     parser = logp.AutoParser()
     rows = [parser.parse(line, SRC) for line in lines_of(data_dir / "app.jsonl")]
+    if is_new:
+        assert rows == JSONL_ROWS_NEW
+        return
     assert rows == [
         ("2026-12-02T10:15:03.123Z", "INFO", SRC, "service started"),
         ("2026-12-02T10:15:04Z", "WARNING", SRC, "slow query from 192.0.2.10"),
@@ -308,10 +418,43 @@ def test_sample_jsonl_full_rows(logp, data_dir):
     ]
 
 
-def test_sample_mixed_full_rows(logp, data_dir):
+JSONL_ROWS_NEW = [
+    ("2026-12-02 10:15:03.123", "INFO", SRC, "service started"),
+    ("2026-12-02 10:15:04.000", "WARNING", SRC, "slow query from 192.0.2.10"),
+    ("2026-12-02 10:15:05.000", "ERROR", SRC, "connection refused by 198.51.100.7"),
+    ("2026-12-02 10:15:06.000", "INFO", SRC, "no level key here"),
+    (None, "DEBUG", SRC, "no timestamp key here"),
+    ("2026-12-02 10:15:07.000", "ERROR", SRC, '{"timestamp": "2026-12-02 10:15:07", "level": "ERROR"}'),
+    (1764670508, "INFO", SRC, "numeric timestamp"),  # epoch handling: step 3.2
+    ("2026-12-02 10:15:09.000", "INFO", SRC, "Grüße ä € from example.net"),
+    ("2026-12-02 10:15:10.000", "FATAL", SRC,
+     '{"timestamp": "2026-12-02 10:15:10", "level": "", "severity": "fatal", "message": ""}'),
+    # non-JSON line: text parser; "ERROR" is not the first word any more
+    (None, "INFO", SRC, "this line is not json at all but says ERROR once"),
+    (None, "INFO", SRC, '["a", "list", "not", "an", "object"]'),
+    (None, "INFO", SRC, '{"broken": json'),
+    ("2026-12-02 10:15:11.000", "INFO", SRC, "last line"),
+]
+
+MIXED_ROWS_NEW = [
+    ("2026-12-02 10:15:03.000", "INFO", SRC, "2026-12-02 10:15:03 INFO plain text line from 192.0.2.10"),
+    ("2026-12-02 10:15:04.000", "WARN", SRC, "json line in the middle"),
+    ("2026-12-02 10:15:05.000", "ERROR", SRC, "indented json line"),
+    ("2026-12-02 10:15:06.000", "ERROR", SRC, "Dec  2 10:15:06 host1 app[1]: ERROR: syslog style line"),
+    (None, "INFO", SRC, "{not valid json but starts with a brace, has WARNING in it}"),
+    ("2026-12-02 10:15:08.000", "NOTICE", SRC, "[2026-12-02 10:15:08] NOTICE[1] pbx.c: asterisk style"),
+    (None, "INFO", SRC, "just some free text without anything special"),
+    ("2026-12-02 10:15:10.500", "DEBUG", SRC, "2026-12-02T10:15:10.500Z DEBUG iso with fraction"),
+]
+
+
+def test_sample_mixed_full_rows(logp, is_new, data_dir):
     parser = logp.AutoParser()
     rows = [parser.parse(line, SRC) for line in lines_of(data_dir / "mixed.txt")]
     rows = [row for row in rows if row]  # the blank line is skipped
+    if is_new:
+        assert rows == MIXED_ROWS_NEW
+        return
     assert rows == [
         ("2026-12-02 10:15:03", "INFO", SRC, "2026-12-02 10:15:03 INFO plain text line from 192.0.2.10"),
         ("2026-12-02 10:15:04", "WARN", SRC, "json line in the middle"),
@@ -351,9 +494,16 @@ def parser_dir(logp):
     wipe()
 
 
-def test_registry_builtin_names_and_order(logp, parser_dir):
+@pytest.fixture
+def builtins(is_new):
+    """Names of the built-in parsers in registry order (Phase 3.1 added two)."""
+    names = ["Auto Detect", "Text", "JSON"]
+    return names + ["Asterisk", "Syslog"] if is_new else names
+
+
+def test_registry_builtin_names_and_order(logp, builtins, parser_dir):
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON"]
+    assert registry.names() == builtins
 
 
 def test_registry_get_returns_instances(logp, parser_dir):
@@ -390,11 +540,11 @@ def test_registry_register_uses_class_name_when_no_name_attribute(logp, parser_d
     assert "Unnamed" in registry.names()
 
 
-def test_registry_register_same_name_replaces(logp, parser_dir):
+def test_registry_register_same_name_replaces(logp, builtins, parser_dir):
     registry = logp.ParserRegistry()
     replacement = logp.TextLogParser()
     registry.register(replacement)
-    assert registry.names() == ["Auto Detect", "Text", "JSON"]
+    assert registry.names() == builtins
     assert registry.get("Text") is replacement
 
 
@@ -410,10 +560,10 @@ class ShoutParser:
 '''
 
 
-def test_registry_loads_custom_plugin(logp, parser_dir):
+def test_registry_loads_custom_plugin(logp, builtins, parser_dir):
     (parser_dir / "shout.py").write_text(PLUGIN_OK, encoding="utf-8")
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON", "Shout"]
+    assert registry.names() == builtins + ["Shout"]
     assert registry.get("Shout").parse("hello\n", "s") == ("T0", "INFO", "s", "HELLO")
 
 
@@ -428,11 +578,11 @@ def test_registry_reload_picks_up_new_and_removed_plugins(logp, parser_dir):
     assert "Shout" not in registry.names()
 
 
-def test_registry_plugins_loaded_in_filename_order(logp, parser_dir):
+def test_registry_plugins_loaded_in_filename_order(logp, builtins, parser_dir):
     (parser_dir / "b_plugin.py").write_text(PLUGIN_OK.replace("Shout", "BParser"), encoding="utf-8")
     (parser_dir / "a_plugin.py").write_text(PLUGIN_OK.replace("Shout", "AParser"), encoding="utf-8")
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON", "AParser", "BParser"]
+    assert registry.names() == builtins + ["AParser", "BParser"]
 
 
 def test_registry_skips_plugin_files_starting_with_underscore(logp, parser_dir):
@@ -447,40 +597,40 @@ def test_registry_ignores_non_py_files(logp, parser_dir):
     assert "Shout" not in registry.names()
 
 
-def test_registry_plugin_can_override_builtin_name(logp, parser_dir):
+def test_registry_plugin_can_override_builtin_name(logp, builtins, parser_dir):
     (parser_dir / "text2.py").write_text(
         PLUGIN_OK.replace('name = "Shout"', 'name = "Text"'), encoding="utf-8"
     )
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON"]
+    assert registry.names() == builtins
     assert registry.get("Text").parse("abc", "s") == ("T0", "INFO", "s", "ABC")
 
 
-def test_registry_broken_plugin_is_reported_on_stderr_not_raised(logp, parser_dir, capsys):
+def test_registry_broken_plugin_is_reported_on_stderr_not_raised(logp, builtins, parser_dir, capsys):
     (parser_dir / "broken.py").write_text("this is not python (\n", encoding="utf-8")
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON"]
+    assert registry.names() == builtins
     err = capsys.readouterr().err
     assert "LogP: failed to load parser" in err
     assert "broken.py" in err
 
 
-def test_registry_plugin_without_parser_class_is_reported(logp, parser_dir, capsys):
+def test_registry_plugin_without_parser_class_is_reported(logp, builtins, parser_dir, capsys):
     (parser_dir / "empty.py").write_text("X = 1\n", encoding="utf-8")
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON"]
+    assert registry.names() == builtins
     assert "LogP: no parser classes found in" in capsys.readouterr().err
 
 
-def test_registry_ignores_imported_classes_with_parse_method(logp, parser_dir, capsys):
+def test_registry_ignores_imported_classes_with_parse_method(logp, builtins, parser_dir, capsys):
     # email.parser.Parser has a parse() method but lives in another module
     (parser_dir / "imp.py").write_text("from email.parser import Parser\n", encoding="utf-8")
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON"]
+    assert registry.names() == builtins
     assert "no parser classes found" in capsys.readouterr().err
 
 
-def test_registry_plugin_class_that_cannot_be_constructed(logp, parser_dir, capsys):
+def test_registry_plugin_class_that_cannot_be_constructed(logp, builtins, parser_dir, capsys):
     code = (
         "class NeedsArg:\n"
         "    name = 'NeedsArg'\n"
@@ -491,16 +641,16 @@ def test_registry_plugin_class_that_cannot_be_constructed(logp, parser_dir, caps
     )
     (parser_dir / "needs_arg.py").write_text(code, encoding="utf-8")
     registry = logp.ParserRegistry()
-    assert registry.names() == ["Auto Detect", "Text", "JSON"]
+    assert registry.names() == builtins
     assert "LogP: failed to load parser" in capsys.readouterr().err
 
 
-def test_registry_plugin_with_several_classes_registers_all(logp, parser_dir):
+def test_registry_plugin_with_several_classes_registers_all(logp, builtins, parser_dir):
     code = PLUGIN_OK + PLUGIN_OK.replace("Shout", "Second")
     (parser_dir / "two.py").write_text(code, encoding="utf-8")
     registry = logp.ParserRegistry()
     # inspect.getmembers returns classes sorted by class name
-    assert registry.names() == ["Auto Detect", "Text", "JSON", "Second", "Shout"]
+    assert registry.names() == builtins + ["Second", "Shout"]
 
 
 def test_registry_plugin_with_parse_lines_is_kept_as_is(logp, parser_dir):

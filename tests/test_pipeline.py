@@ -64,8 +64,26 @@ def test_source_column_holds_the_path_as_given(logp, data_dir, db):
     assert sources == {str(path)}
 
 
-def test_level_distribution(all_db):
+LEVELS_NEW = [
+    ("CRITICAL", 2),
+    ("DEBUG", 5),
+    ("ERROR", 10),
+    ("FATAL", 3),
+    ("INFO", 34),
+    ("NOTICE", 5),
+    ("TRACE", 1),
+    ("VERBOSE", 2),
+    ("WARN", 2),
+    ("WARNING", 5),
+]
+
+
+def test_level_distribution(all_db, is_new):
     _, rows = all_db.query("SELECT level, COUNT(*) AS n FROM logs GROUP BY level ORDER BY level")
+    if is_new:
+        # Phase 3.1: VERBOSE is a level; only the first word after the time counts
+        assert [(r["level"], r["n"]) for r in rows] == LEVELS_NEW
+        return
     assert [(r["level"], r["n"]) for r in rows] == [
         ("CRITICAL", 2),
         ("DEBUG", 5),
@@ -79,11 +97,24 @@ def test_level_distribution(all_db):
     ]
 
 
-def test_null_timestamps_come_from_asterisk_syslog_and_unlabelled_lines(all_db):
-    # current behaviour, bug B2 in HANDOFF.md - will change in Phase 3
+def test_null_timestamps_come_from_asterisk_syslog_and_unlabelled_lines(all_db, is_new):
+    # reference: current behaviour, bug B2 in HANDOFF.md.
+    # new (Phase 3.1): only SIP dump lines, stack-trace lines, JSON without time
+    # and free text have no time.
     def null_count(first_id, last_id):
         sql = "SELECT COUNT(*) FROM logs WHERE timestamp IS NULL AND id BETWEEN ? AND ?"
         return all_db.query(sql, (first_id, last_id))[1][0][0]
+
+    if is_new:
+        assert null_count(1, 16) == 5     # asterisk.log: the 5 SIP dump lines
+        assert null_count(17, 26) == 0    # syslog.log
+        assert null_count(27, 48) == 8    # iso_app.log: 6 stack-trace lines + 2 plain
+        assert null_count(49, 61) == 4    # app.jsonl: unchanged
+        assert null_count(62, 69) == 2    # mixed.txt: brace line + free text
+        _, rows = all_db.query("SELECT id FROM logs WHERE timestamp IS NULL ORDER BY id")
+        assert [r["id"] for r in rows] == [9, 10, 11, 12, 13, 35, 36, 37, 38, 39, 40, 47, 48,
+                                           53, 58, 59, 60, 66, 68]
+        return
 
     assert null_count(1, 16) == 16    # asterisk.log: all 16 rows
     assert null_count(17, 26) == 10   # syslog.log: all 10 rows
@@ -125,31 +156,75 @@ FILTER_CASES = [
 ]
 
 
+# Phase 3.1: same expressions on the new side.  Different ids because of the new
+# levels (VERBOSE, first-word rule) and because every row now has a canonical time,
+# so ORDER BY timestamp DESC interleaves the files by time.
+FILTER_CASES_NEW = {
+    "error": [16, 34, 8, 54, 65, 4, 64, 51, 28, 17, 58, 48, 40, 39],
+    "level=ERROR": [16, 34, 8, 54, 65, 4, 64, 51, 28, 17],
+    "level=error": [16, 34, 8, 54, 65, 4, 64, 51, 28, 17],
+    "level=WARN": [43, 6, 29, 63, 50, 18, 2],
+    "level=fatal": [45, 26, 57],
+    "level!=INFO": [46, 45, 44, 16, 43, 15, 34, 26, 25, 14, 69, 57, 24, 8, 7, 67, 6, 54, 5, 31,
+                    65, 4, 64, 51, 30, 3, 29, 63, 50, 18, 2, 28, 17, 1, 53],
+    "192.0.2.10": [19, 50, 2, 27, 62, 17, 1, 11, 9],
+    "source=*asterisk*": [16, 15, 14, 8, 7, 6, 5, 4, 3, 2, 1, 13, 12, 11, 10, 9],
+    "msg=*sip*": [15, 14, 6, 5, 4, 19, 3, 2, 1, 12, 11, 10, 9],
+    "time=2026-12-02": [46, 45, 44, 16, 43, 42, 41, 15, 34, 26, 61, 25, 14, 69, 57, 24, 8, 56, 23,
+                        7, 67, 33, 22, 6, 54, 32, 21, 5, 31, 65, 52, 20, 4, 64, 51, 30, 19, 3, 29,
+                        63, 50, 18, 2, 28, 49, 27, 62, 17, 1],
+    "level=INFO AND time=2026": [42, 41, 61, 56, 23, 33, 22, 32, 21, 52, 20, 19, 49, 27, 62],
+    '"Dec  2"': [26, 25, 24, 23, 22, 21, 65, 20, 4, 19, 3, 18, 2, 17, 1],
+    "source=*syslog* AND level=CRITICAL OR level=FATAL": [45, 26, 57, 24],
+}
+
+
 @pytest.mark.parametrize("expression, expected", FILTER_CASES)
-def test_filter_results_ids_in_display_order(logp, all_db, expression, expected):
+def test_filter_results_ids_in_display_order(logp, is_new, all_db, expression, expected):
+    if is_new:
+        expected = FILTER_CASES_NEW.get(expression, expected)
     assert ids(run_filter(logp, all_db, expression)) == expected
 
 
-def test_empty_filter_returns_everything_newest_timestamp_first(logp, all_db):
+def test_empty_filter_returns_everything_newest_timestamp_first(logp, is_new, all_db):
     rows = run_filter(logp, all_db, "")
     assert len(rows) == 69
+    if is_new:
+        # Phase 3.1: 19 rows without time (sorted last, highest id first), 1 numeric epoch
+        # text ('1764670508') sorts after all canonical '2026-...' strings
+        assert ids(rows)[:12] == [46, 45, 44, 16, 43, 42, 41, 15, 34, 26, 61, 25]
+        stamped = [row["timestamp"] for row in rows if row["timestamp"] is not None]
+        assert stamped[:-1] == sorted(stamped[:-1], reverse=True)  # text order = time order
+        assert stamped[-1] == "1764670508"
+        assert all(row["timestamp"] is None for row in rows[-19:])
+        assert ids(rows)[-19:] == sorted(ids(rows)[-19:], reverse=True)
+        return
     assert ids(rows)[:12] == [69, 31, 30, 50, 49, 27, 46, 45, 44, 43, 42, 41]
     # NULL timestamps sort last; within them the highest id comes first
     assert ids(rows)[-26:] == sorted(ids(rows)[-26:], reverse=True)
     assert all(row["timestamp"] is None for row in rows[-26:])
 
 
-def test_display_order_mixes_timestamp_formats(logp, all_db):
-    # timestamps are sorted as TEXT: 'T' sorts after ' ', so ISO-with-T rows float above
-    # space-separated rows of the same minute. Pinned as current behaviour.
+def test_display_order_mixes_timestamp_formats(logp, is_new, all_db):
+    # reference: timestamps are sorted as TEXT: 'T' sorts after ' ', so ISO-with-T rows float
+    # above space-separated rows of the same minute (B13).
+    # new (Phase 3.1): one canonical format, so text order is time order.
     rows = run_filter(logp, all_db, "time=2026-12-02")
+    if is_new:
+        stamps = [row["timestamp"] for row in rows]
+        assert stamps[:3] == ["2026-12-02 10:17:02.000", "2026-12-02 10:17:01.000",
+                              "2026-12-02 10:17:00.000"]
+        assert all(len(stamp) == 23 for stamp in stamps)
+        assert stamps == sorted(stamps, reverse=True)
+        return
     first_three = [row["timestamp"] for row in rows[:3]]
     assert first_three == ["2026-12-02T10:15:10.500Z", "2026-12-02T10:15:06.250+0100", "2026-12-02T10:15:05+01:00"]
 
 
-def test_first_row_content(logp, all_db):
+def test_first_row_content(logp, is_new, all_db):
     row = run_filter(logp, all_db, "level=FATAL")[0]
-    assert (row["id"], row["timestamp"], row["level"]) == (45, "2026-12-02 10:17:01", "FATAL")
+    expected_time = "2026-12-02 10:17:01.000" if is_new else "2026-12-02 10:17:01"
+    assert (row["id"], row["timestamp"], row["level"]) == (45, expected_time, "FATAL")
     assert row["message"] == "2026-12-02 10:17:01 FATAL shutting down service-a"
     assert row["source"].endswith("iso_app.log")
 
@@ -209,9 +284,27 @@ def test_graph_query_of_the_implementation_runs_on_a_sample_database(logp, all_d
     assert stamped == sorted(stamped)
 
 
-def test_chart_data_from_loaded_rows(logp, all_db):
+def test_chart_data_from_loaded_rows(logp, is_new, all_db):
     _, rows = all_db.query("SELECT id, timestamp, level, source, message FROM logs ORDER BY id")
     result = logp.ChartData(rows, [], logp.FilterEngine()).build()
+    if is_new:
+        # Phase 3.1: 49 rows have a canonical time (19 NULL + 1 epoch are not charted)
+        assert list(result) == ["2026-12-02 10:15", "2026-12-02 10:16", "2026-12-02 10:17"]
+        assert sum(result["2026-12-02 10:15"].values()) == 40
+        assert sum(result["2026-12-02 10:16"].values()) == 6
+        assert sum(result["2026-12-02 10:17"].values()) == 3
+        assert result["2026-12-02 10:17"] == {
+            ("level", "CRITICAL", "CRITICAL", "#c0392b"): 1,
+            ("level", "FATAL", "FATAL", "#8e0000"): 1,
+            ("level", "NOTICE", "NOTICE", "#1abc9c"): 1,
+        }
+        assert result["2026-12-02 10:16"] == {
+            ("level", "ERROR", "ERROR", "#e74c3c"): 2,
+            ("level", "INFO", "INFO", "#2ecc71"): 2,
+            ("level", "NOTICE", "NOTICE", "#1abc9c"): 1,
+            ("level", "WARNING", "WARNING", "#f39c12"): 1,
+        }
+        return
     # rows with a timestamp starting with an ISO date are bucketed per minute; the numeric
     # JSON timestamp (1764670508) and all 44 NULL-timestamp rows are not charted
     assert list(result) == ["2026-12-02 10:15", "2026-12-02 10:16", "2026-12-02 10:17"]
@@ -240,7 +333,7 @@ def test_compressed_copy_of_a_log_gives_identical_rows(logp, data_dir, tmp_path)
     assert {row[2] for row in packed} == {str(gz_path)}
 
 
-def test_zip_bundle_pipeline(logp, data_dir, tmp_path, db):
+def test_zip_bundle_pipeline(logp, is_new, data_dir, tmp_path, db):
     zip_path = tmp_path / "bundle.zip"
     with zipfile.ZipFile(zip_path, "w") as archive:
         archive.write(data_dir / "syslog.log", "syslog.log")
@@ -251,7 +344,8 @@ def test_zip_bundle_pipeline(logp, data_dir, tmp_path, db):
     assert len(rows) == 10 + 13 + 8
     db.insert(rows)
     # syslog rows are ids 1-10, app.json rows 11-23, mixed.txt rows 24-31
-    assert ids(run_filter(logp, db, "level=FATAL")) == [19, 10]
+    # new (Phase 3.1): the syslog row has a time (10:15:12) and sorts above the JSON row
+    assert ids(run_filter(logp, db, "level=FATAL")) == ([10, 19] if is_new else [19, 10])
     assert run_filter(logp, db, "ERROR,should")[0:] == []  # notes.csv inside the zip is not read
     # every row of a zip carries the zip path as source
     assert {row["source"] for row in db.query("SELECT DISTINCT source FROM logs")[1]} == {str(zip_path)}

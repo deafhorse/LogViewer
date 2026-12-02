@@ -11,8 +11,10 @@ import inspect
 import sys
 from pathlib import Path
 
+from .asterisk import AsteriskParser
 from .auto import AutoParser
 from .jsonlog import JSONLogParser
+from .syslog import SyslogParser
 from .text import TextLogParser
 
 
@@ -21,6 +23,8 @@ class ParserRegistry:
         AutoParser,
         TextLogParser,
         JSONLogParser,
+        AsteriskParser,
+        SyslogParser,
     )
 
     def __init__(self, plugin_dir):

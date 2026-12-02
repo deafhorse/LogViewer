@@ -68,12 +68,29 @@ def pytest_generate_tests(metafunc):
         metafunc.parametrize("logp", IMPLEMENTATIONS, indirect=True)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _pinned_clock():
+    """Year-less syslog/Asterisk times ("Dec  2 10:15:03") get the year of the
+    reference date.  Pin "now" for the test session so the expected canonical
+    times (year 2026) do not depend on the day the tests run; undo at the end."""
+    from datetime import datetime
+
+    from logview.core.parsers import timestamps
+
+    original = timestamps.current_time
+    timestamps.current_time = lambda: datetime(2026, 12, 2, 12, 0, 0)
+    yield
+    timestamps.current_time = original
+
+
 def _build_new_namespace():
     from logview.core import paths, readers
     from logview.core.parsers import (
+        AsteriskParser,
         AutoParser,
         JSONLogParser,
         ParserRegistry,
+        SyslogParser,
         TextLogParser,
         LOG_RE,
     )
@@ -198,6 +215,8 @@ def _build_new_namespace():
         TextLogParser=TextLogParser,
         JSONLogParser=JSONLogParser,
         AutoParser=AutoParser,
+        AsteriskParser=AsteriskParser,
+        SyslogParser=SyslogParser,
         ParserRegistry=BoundParserRegistry,
         SourceReader=readers.SourceReader,
         Database=Database,
@@ -219,6 +238,12 @@ def logp(request):
             _new_namespace = _build_new_namespace()
         return _new_namespace
     return _logp
+
+
+@pytest.fixture
+def is_new(logp):
+    """True when the dual-run is on the logview side (Phase 3 behaviour)."""
+    return logp is not _logp
 
 
 @pytest.fixture(scope="session")

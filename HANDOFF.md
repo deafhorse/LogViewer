@@ -12,7 +12,30 @@ only). Steps 2.2 and 2.4 had independent reviews: no behavioural differences.
 stays untouched as the reference until the NiceGUI version replaces it. It does not use
 `logview`; the Tk app still runs on its own code.
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (906 tests, about 15 s, all must pass).
+**Phase 3.1 done (2026-12-02):** new parsers in `logview/core/parsers/`: `timestamps.py`
+(shared time recognition), `asterisk.py`, `syslog.py`; `text.py` rewritten. Results:
+- Stored time is always `YYYY-MM-DD HH:MM:SS.mmm` (23 chars, sortable as text; fixes B13).
+  Zones (`Z`, `+01:00`, `+05`) are dropped, wall-clock kept as written. `,mmm` accepted.
+  Bracketed/indented ISO times and `Mon dd HH:MM:SS` are recognised. JSON string times that
+  are recognised are normalised; epoch numbers unchanged (3.2).
+- Year rule (syslog/Asterisk have no year): year of "now", minus one if that would be more
+  than 1 day in the future; Feb 29 searches back up to 8 years. "now" is injectable
+  (`now=` on every parser, `timestamps.current_time()` default; tests pin 2026-12-02 12:00).
+  Later (3.5) ingest could pass the file mtime instead of today.
+- Levels: VERBOSE is a level (Asterisk also SECURITY/DTMF). Asterisk: word after `]` before
+  `[`. Syslog: `LEVEL:` at start of the message, else INFO; host may not be a level word.
+  Text: first level word among the first 4 words after the time; word 1 any case, words 2-4
+  UPPER-case only ("connection error" = INFO; log4j/Python `[main] ERROR` = ERROR).
+- Auto Detect per line: JSON -> Asterisk -> Syslog -> Text. Registry order: Auto Detect,
+  Text, JSON, Asterisk, Syslog.
+- `text.LOG_RE` is still the OLD logp.py regex, kept only for plugins; built-ins don't use it.
+- Needs Python 3.11+ (atomic regex groups); `.venv` has 3.15.
+- Still open (not in 3.1): stack-trace / SIP-dump continuation lines stay separate INFO rows
+  without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
+  levels; WARN vs WARNING not unified (3.3).
+
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1067 tests, about 12 s, all must pass).
+`tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
 the plain sample logs in `tests/data/` (synthetic, RFC 5737 addresses).
@@ -32,8 +55,7 @@ silently - each changed expectation is named in the commit message.
 
 **Open list (in order):** (target architecture: section 3)
 1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
-   3.1 Asterisk + syslog parsers, VERBOSE, bracketed/syslog timestamps, one sortable
-       timestamp format (B2, B9, B13)
+   3.1 DONE (see above)
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10)
    3.3 one wildcard/match rule for SQL and Python; NOT, implicit AND, unquoted IP:port and
        times; clear errors (B6, B12)
@@ -146,6 +168,11 @@ UI: LineGraph 817, ParserDialog 2028, LogP 2129 (~1400-line god object), main 35
   exactly; every improvement happens in Phase 3 as its own step with tests.
 - 2026-12-02: Package name `logview` (not `logp`, which would clash with logp.py).
   `core/parsers/jsonlog.py` (not json.py, to avoid shadowing the stdlib).
+- 2026-12-02 (3.1): one stored time format `YYYY-MM-DD HH:MM:SS.mmm`, zone dropped (Asterisk
+  and syslog on the Debian VMs are local time without zone; converting zoned lines to UTC
+  would misalign them). Year rule as in section 0. Level read from its position, widened to
+  the first 4 words (UPPER-case after word 1) so log4j/Python formats keep their level -
+  user's choice after review.
 - 2026-12-02: Ingest talks to any UI only through callbacks; `schedule(fn, *args)` is the
   "run on the UI thread" hook (Tk: root.after; NiceGUI: to be decided in Phase 4).
 

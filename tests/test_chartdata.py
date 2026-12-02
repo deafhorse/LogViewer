@@ -62,9 +62,14 @@ def test_result_structure(logp):
             assert isinstance(count, int)
 
 
-def test_level_colors_come_from_linegraph_constant(logp):
+def test_level_colors_come_from_linegraph_constant(logp, is_new):
     # ChartData reads LineGraph.COLORS (a UI class) - to be moved out in Phase 2
-    assert logp.LineGraph.COLORS == {
+    colors = dict(logp.LineGraph.COLORS)
+    if is_new:
+        # Phase 3.1: two Asterisk levels got a colour; the rest is unchanged
+        assert colors.pop("VERBOSE") == "#95a5a6"
+        assert colors.pop("SECURITY") == "#d35400"
+    assert colors == {
         "TRACE": "#9b59b6",
         "DEBUG": "#3498db",
         "INFO": "#2ecc71",

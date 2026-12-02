@@ -1,0 +1,145 @@
+# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
+# SPDX-License-Identifier: MIT
+"""Time stamps: recognise the common log formats, store ONE canonical format.
+
+Canonical stored format: ``YYYY-MM-DD HH:MM:SS.mmm`` (always 23 characters).
+Text order is then time order, so ``ORDER BY timestamp`` is correct (B13).
+
+Recognised:
+  * ISO:    ``2026-12-02T10:15:03.123Z``, ``2026-12-02 10:15:03,456``,
+            ``2026-12-02T10:15:03+01:00`` (also ``+0100``).  A time zone is
+            dropped; the wall-clock time stays as written (no UTC conversion).
+  * Syslog / Asterisk: ``Dec  2 10:15:03`` (month name in any case, day may
+            be space padded, optional fraction).  There is no year in the
+            line.  Year rule: take the newest year, searching back from the
+            year of "now" over at most 8 earlier years (9 candidates), in which
+            the date exists and the moment is not later than "now" + 1 day.
+            So a December line read in January gets the previous year, and
+            one day of clock skew is tolerated.  The search back is what finds
+            Feb 29 (the newest leap year, at most 8 years back, also over
+            2100); an impossible date (Feb 30) gives None.
+  * A time must not be followed by a digit or a letter (``10:15:0312``,
+            ``10:15:03xyz`` are no time stamps).  Zones: ``Z``, ``+hh``,
+            ``+hhmm``, ``+hh:mm``.
+
+The reference date is injectable (``now`` argument: a datetime, a callable that
+returns one, or None for the current time) so tests are deterministic.  A
+time-zone-aware "now" is accepted: its tzinfo is dropped (wall-clock time).
+Patterns are anchored by the caller (``match``) and have no nested
+quantifiers, so very long lines cannot cause catastrophic backtracking.
+"""
+
+import re
+from datetime import datetime, timedelta
+
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_MONTH_NUMBER = {name.lower(): number for number, name in enumerate(MONTHS, 1)}
+
+# Regex fragments shared with the parsers.  Use each fragment at most once per
+# compiled regex (named groups).  Compile with re.I (month names).
+ISO_PATTERN = (
+    r"(?P<y>\d{4})-(?P<mo>\d\d)-(?P<d>\d\d)[T ]"
+    r"(?P<h>\d\d):(?P<mi>\d\d):(?P<s>\d\d)"
+    # atomic group: no backtracking into a shorter fraction/zone, so the
+    # right edge below cannot be satisfied by a partial match
+    r"(?>(?:[.,](?P<f>\d+))?(?:Z|[+-]\d\d(?::?\d\d)?)?)"
+    r"(?![0-9A-Za-z])"
+)
+SYSLOG_PATTERN = (
+    r"(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) {1,2}"
+    r"(?P<sd>\d{1,2}) "
+    r"(?P<sh>\d\d):(?P<smi>\d\d):(?P<ss>\d\d)"
+    r"(?>(?:[.,](?P<sf>\d+))?)"
+    r"(?![0-9A-Za-z])"
+)
+TIMESTAMP_PATTERN = f"(?:{ISO_PATTERN}|{SYSLOG_PATTERN})"
+
+_FULL_RE = re.compile(TIMESTAMP_PATTERN + r"\Z", re.I)
+
+
+def current_time():
+    """The default reference date.  Tests may replace this function."""
+    return datetime.now()
+
+
+def _reference(now):
+    if now is None:
+        now = current_time()
+    elif callable(now):
+        now = now()
+    if now.tzinfo is not None:
+        now = now.replace(tzinfo=None)
+    return now
+
+
+def _fraction(text):
+    return (text or "")[:3].ljust(3, "0")
+
+
+def _canonical(dt, fraction):
+    return dt.strftime("%Y-%m-%d %H:%M:%S") + "." + fraction
+
+
+def from_match(match, now=None):
+    """Canonical string for a regex match that used TIMESTAMP_PATTERN,
+    ISO_PATTERN or SYSLOG_PATTERN; None if the date or time does not exist."""
+    groups = match.groupdict()
+
+    try:
+        if groups.get("y") is not None:
+            dt = datetime(
+                int(groups["y"]), int(groups["mo"]), int(groups["d"]),
+                int(groups["h"]), int(groups["mi"]), int(groups["s"]),
+            )
+            return _canonical(dt, _fraction(groups.get("f")))
+
+        if groups.get("mon") is None:
+            return None
+
+        return _syslog_canonical(
+            _MONTH_NUMBER[groups["mon"].lower()], int(groups["sd"]),
+            int(groups["sh"]), int(groups["smi"]), int(groups["ss"]),
+            _fraction(groups.get("sf")), now,
+        )
+    except ValueError:
+        return None
+
+
+def _syslog_canonical(month, day, hour, minute, second, fraction, now):
+    reference = _reference(now)
+    limit = reference + timedelta(days=1)
+
+    # Newest year that gives a valid date not after "now + 1 day".  Looking back
+    # a few years also finds Feb 29 when the reference year is no leap year.
+    for year in range(reference.year, reference.year - 9, -1):
+        try:
+            dt = datetime(year, month, day, hour, minute, second)
+        except ValueError:
+            if month == 2 and day == 29:
+                continue
+            raise
+        if dt <= limit:
+            return _canonical(dt, fraction)
+
+    return None
+
+
+def normalize(text, now=None):
+    """Canonical form of a standalone time stamp string, or None if ``text``
+    is not (completely) a recognised time stamp."""
+    if not isinstance(text, str):
+        return None
+
+    match = _FULL_RE.match(text.strip())
+    if not match:
+        return None
+
+    return from_match(match, now)
+
+
+def normalize_or_keep(value, now=None):
+    """Like normalize(), but returns ``value`` unchanged when it is not a
+    recognised string (numbers, other formats)."""
+    canonical = normalize(value, now)
+    return value if canonical is None else canonical

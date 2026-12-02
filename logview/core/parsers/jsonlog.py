@@ -4,9 +4,14 @@
 
 import json
 
+from . import timestamps
+
 
 class JSONLogParser:
     name = "JSON"
+
+    def __init__(self, now=None):
+        self.now = now
 
     def parse(self, line, source):
         line = line.rstrip("\r\n")
@@ -27,6 +32,10 @@ class JSONLogParser:
             or obj.get("@timestamp")
             or obj.get("time")
         )
+
+        # A recognised time string is stored in the canonical format; anything
+        # else (numbers, unknown formats) is kept unchanged (epoch: step 3.2).
+        timestamp = timestamps.normalize_or_keep(timestamp, self.now)
 
         level = str(
             obj.get("level")
