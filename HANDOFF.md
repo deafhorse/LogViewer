@@ -17,18 +17,36 @@ real Tk threading (`SourceManager` load/tail only via a stub app).
 
 **Setup:** `py -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt`.
 
-**Open list (in order):**
-1. Phase 2 - Extract the core into `logp/core/` (parsers, readers, storage, filterlang,
-   chartdata, highlight_model, ingest, csvio, queries), behaviour unchanged, tests green.
-   Loader/tail talk back via callbacks, not the window. Architecture test: core imports
-   neither nicegui nor tkinter.
-3. Phase 3 - Core bug fixes, one per step (suggested order): duplicate rows on reload/tail
-   race (B1), Asterisk/syslog timestamps (B2), filter errors (B6), stale DB after crash (B7),
-   read-only SQL (B3).
-4. Phase 4 - NiceGUI shell on 127.0.0.1: layout, virtualised log grid, server-side path picker.
-5. Phase 5 - Port features: highlights, chart (ECharts), SQL tab (read-only, row cap),
+**Open list (in order):** (target architecture: section 3)
+1. Phase 2 - Move, don't change: build `logview/` in the target structure, behaviour identical
+   to `logp.py` (bugs included). Every characterisation test runs twice ("reference" =
+   logp.py, "new" = logview); both must pass. Steps, one commit each:
+   2.1 package skeleton + dual-run harness + `core/paths`, `core/parsers/`, `core/readers`
+   2.2 `core/storage`, `core/filter/` (syntax, to_sql, match + shared wildcard helper),
+       `core/queries` - independent review
+   2.3 `core/chartdata` (incl. level colours), `core/highlight` (rule model, no Tk)
+   2.4 `services/ingest` (load + tail jobs, callbacks, cancel slot) + `services/session`
+       shell - independent review
+   2.5 architecture test (core imports no nicegui/tkinter; core imports nothing from
+       services/ui), HANDOFF update
+   Out of Phase 2: CSV import/export (moves in Phase 5 with its screen), bug fixes.
+2. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
+   3.1 Asterisk + syslog parsers, VERBOSE, bracketed/syslog timestamps, one sortable
+       timestamp format (B2, B9, B13)
+   3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10)
+   3.3 one wildcard/match rule for SQL and Python; NOT, implicit AND, unquoted IP:port and
+       times; clear errors (B6, B12)
+   3.4 storage: paging + total count (B4), chart counts via SQL GROUP BY, read-only
+       connection for SQL console (B3), stale DB / per-session DB (B7)
+   3.5 ingest: no duplicates (B1, B14), working cancel, rotation detection, partial-line
+       buffer, BOM/encoding (B10, B11)
+   3.6 saved settings (highlight rules, recent folders)
+   3.7 export module: CSV with formula guard, JSON
+   3.8 optional: SQLite FTS5 full-text search, `--debug` diagnostics
+3. Phase 4 - NiceGUI shell on 127.0.0.1: layout, virtualised log grid, server-side path picker.
+4. Phase 5 - Port features: highlights, chart (ECharts), SQL tab (read-only, row cap),
    CSV (formula guard), live tail (push only new lines).
-6. Phase 6 (optional) - packaging (native window or .exe).
+5. Phase 6 (optional) - packaging (native window or .exe).
 
 **Open decisions for the user:**
 - Browser tab or own desktop window (NiceGUI native mode)?
@@ -118,3 +136,35 @@ UI: LineGraph 817, ParserDialog 2028, LogP 2129 (~1400-line god object), main 35
   The user keeps that agreement (email/chat) outside the repo. `LICENSE` = MIT, `NOTICE` = credit.
   New files carry `SPDX-License-Identifier: MIT`.
 - 2026-12-02: Core modules must not import nicegui or tkinter (to be enforced by a test).
+
+## 3. Target architecture (decided 2026-12-02)
+
+Three layers; each may only import from the layers below it (enforced by a test from 2.5):
+
+```
+logview/
+  ui/          NiceGUI screens only (Phase 4+). Shows data, forwards clicks. No logic.
+  services/    The app's brain, usable without any screen (tests, later a CLI):
+    session.py   LogSession: owns sources, database, filters, highlights, settings
+    ingest.py    load + tail jobs (background, progress/error/done callbacks, cancel)
+  core/        Pure building blocks. No nicegui, no tkinter, no own threads,
+               no side effects on import (folders are created by the app at start).
+    paths.py     where database and plugin folder live (passed in, not global)
+    parsers/     base.py (contract), text.py, json.py, auto.py, registry.py (plugins)
+    readers.py   plain + compressed files
+    storage.py   SQLite database
+    filter/      syntax.py (expression -> tree), to_sql.py, match.py, wildcard.py (shared)
+    queries.py   final query (order, limit; paging in Phase 3)
+    chartdata.py chart numbers + level colours
+    highlight.py highlight rule model + spans (no colour picker, no widget ids)
+```
+
+Why: in logp.py the logic lives in the window class (1400 lines, untestable). With
+`services/`, the NiceGUI screens are a thin remote control and everything is testable
+without a browser. "Move first, then improve": Phase 2 moves with identical behaviour
+(proved by running every characterisation test against logp.py and logview), Phase 3
+changes behaviour one step at a time.
+
+Licence header for every new file:
+`# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors`
+`# SPDX-License-Identifier: MIT`

@@ -7,6 +7,8 @@ import json
 
 import pytest
 
+pytestmark = pytest.mark.dual  # run against logp.py and logview
+
 SRC = "src.log"
 
 

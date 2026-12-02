@@ -34,9 +34,87 @@ def pytest_sessionfinish(session, exitstatus):
     shutil.rmtree(TEST_HOME, ignore_errors=True)
 
 
+import types  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Dual-run harness
+#
+# A test module opts in with one line at module level:
+#
+#     pytestmark = pytest.mark.dual
+#
+# Every test in that module that uses the ``logp`` fixture then runs twice:
+# ids ``[reference]`` (the real logp.py) and ``[new]`` (the ``logview``
+# package, through the adapter below).  Modules without the marker run once,
+# against logp.py only.
+#
+# The "new" adapter is a plain namespace that lists, by hand, every name moved
+# to logview so far.  It never falls back to logp.py: a name that is not
+# listed raises AttributeError.  Extend it when a step moves more code.
+# ---------------------------------------------------------------------------
+
+IMPLEMENTATIONS = ["reference", "new"]
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "dual: run the module's tests against both logp.py (reference) and logview (new)",
+    )
+
+
+def pytest_generate_tests(metafunc):
+    if "logp" in metafunc.fixturenames and metafunc.definition.get_closest_marker("dual"):
+        metafunc.parametrize("logp", IMPLEMENTATIONS, indirect=True)
+
+
+def _build_new_namespace():
+    from logview.core import paths, readers
+    from logview.core.parsers import (
+        AutoParser,
+        JSONLogParser,
+        ParserRegistry,
+        TextLogParser,
+        LOG_RE,
+    )
+
+    app_dir = paths.default_app_dir()  # Path.home() is the temp home here
+    paths.ensure_dirs(app_dir)
+    plugin_dir = paths.parser_dir(app_dir)
+
+    class BoundParserRegistry(ParserRegistry):
+        """logview's registry takes the plugin folder as an argument; the
+        tests (written for logp.py's global PARSER_DIR) call it without one."""
+
+        def __init__(self, plugin_dir_=plugin_dir):
+            super().__init__(plugin_dir_)
+
+    return types.SimpleNamespace(
+        APP_DIR=app_dir,
+        DB_FILE=paths.db_file(app_dir),
+        CLEAN_FILE=paths.clean_file(app_dir),
+        PARSER_DIR=plugin_dir,
+        COMPRESSED=paths.COMPRESSED,
+        LOG_RE=LOG_RE,
+        TextLogParser=TextLogParser,
+        JSONLogParser=JSONLogParser,
+        AutoParser=AutoParser,
+        ParserRegistry=BoundParserRegistry,
+        SourceReader=readers.SourceReader,
+    )
+
+
+_new_namespace = None
+
+
 @pytest.fixture(scope="session")
-def logp():
-    """The imported logp.py module (reference implementation)."""
+def logp(request):
+    """The implementation under test: logp.py ("reference") or logview ("new")."""
+    global _new_namespace
+    if getattr(request, "param", "reference") == "new":
+        if _new_namespace is None:
+            _new_namespace = _build_new_namespace()
+        return _new_namespace
     return _logp
 
 

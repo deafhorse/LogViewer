@@ -10,6 +10,8 @@ import zipfile
 
 import pytest
 
+pytestmark = pytest.mark.dual  # run against logp.py and logview
+
 BOM = b"\xef\xbb\xbf"
 
 
