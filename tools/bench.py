@@ -1,12 +1,16 @@
 # Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
 # SPDX-License-Identifier: MIT
-"""Benchmark for big logs (step 3.4).  Not a test: it prints numbers.
+"""Benchmark for big logs (steps 3.4, 3.8b).  Not a test: it prints numbers.
 
-    .venv\\Scripts\\python tools\\bench.py [--lines 1000000] [--keep]
+    .venv\\Scripts\\python tools\\bench.py [--profile default|long-lines] [--lines N] [--keep]
+    .venv\\Scripts\\python tools\\bench.py --profile long-lines --cprofile
 
 What it does (all in fresh temp folders, never the real app folder):
-  1. writes a synthetic text log (``--lines`` lines) and a smaller syslog-style
-     file (RFC 5737 addresses only, deterministic);
+  1. writes a synthetic main log (``--lines`` lines) and a smaller syslog-style
+     file (RFC 5737 addresses only, deterministic); ``--profile long-lines``
+     generates a ~150 MB / 200k-line realistic IT support workload mixing
+     normal lines, multi-KB JSON/XML/SIP payloads, stack-trace continuations
+     and occasional 50 KB - 200 KB single lines;
   2. loads both through ``LogSession.for_app`` with Auto Detect and measures
      load time, lines/s, database size and Python peak memory (tracemalloc
      counts Python allocations only, not SQLite's own memory);
@@ -15,7 +19,10 @@ What it does (all in fresh temp folders, never the real app folder):
 """
 
 import argparse
+import cProfile
+import io
 import platform
+import pstats
 import random
 import shutil
 import sqlite3
@@ -68,6 +75,35 @@ SYSLOG_HOSTS = ("edge01", "edge02", "core01")
 SYSLOG_PROCS = ("sshd", "cron", "kernel", "ntpd", "postfix")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+PROFILES = ("default", "long-lines")
+DEFAULT_LINES = {
+    "default": 1_000_000,
+    "long-lines": 200_000,
+}
+
+# Reusable synthetic payload fragments (RFC 5737 addresses & invented names only)
+_XML_ITEM = (
+    '<event host="svc-alpha.example.test" peer="192.0.2.42" '
+    'code="200" region="eu-west-demo" detail="upstream-sync-ok"/>'
+)
+_SIP_HEADER = (
+    "Via: SIP/2.0/UDP 198.51.100.23:5060;branch=z9hG4bK-demo-01;rport | "
+    "From: <sip:agent01@pbx-node01.example.test>;tag=demo42 | "
+    "To: <sip:trunk02@203.0.113.77:5060> | "
+    "Route: <sip:edge01.example.test;lr> | "
+)
+_JSON_BLOB_UNIT = (
+    "node=worker-07.example.test,peer=203.0.113.101,status=ok,"
+    "latency_ms=14,retries=0,shard=demo-3;"
+)
+_TRACE_FRAMES = (
+    "com.example.support.GatewayException: upstream timeout on 192.0.2.77",
+    "\tat com.example.support.Router.dispatch(Router.java:142)",
+    "\tat com.example.support.PoolClient.send(PoolClient.java:88)",
+    "\tat com.example.support.Worker.handle(Worker.java:219)",
+    "Caused by: java.io.IOException: connection reset by 198.51.100.150",
+)
 
 
 class Sink:
@@ -125,6 +161,98 @@ def write_syslog(path, lines, seed=2):
             )
 
 
+def write_long_lines_log(path, lines, seed=3):
+    """Realistic IT support log with mixed line lengths (~150 MB at 200k lines):
+    normal lines, multi-KB XML/SIP/JSON payloads, multi-line stack traces, and
+    occasional very long single lines (55 KB - 195 KB).  Synthetic RFC 5737
+    addresses and invented names only."""
+    rnd = random.Random(seed)
+    names = [n for n, _ in LEVELS]
+    weights = [w for _, w in LEVELS]
+    now = datetime(2026, 1, 1, 0, 0, 0)
+
+    xml_payloads = tuple(
+        "<batch>" + _XML_ITEM * reps + "</batch>"
+        for reps in (14, 18, 22, 26)
+    )
+    sip_payloads = tuple(_SIP_HEADER * reps for reps in (9, 12, 15))
+    json_payloads = tuple(_JSON_BLOB_UNIT * reps for reps in (22, 28, 34))
+    huge_xml = tuple(
+        "<soap-dump>" + _XML_ITEM * reps + "</soap-dump>"
+        for reps in (500, 850, 1250, 1750)  # ~56 KB, ~96 KB, ~141 KB, ~198 KB
+    )
+    huge_json = tuple(
+        _JSON_BLOB_UNIT * reps
+        for reps in (640, 1080, 1580, 2200)  # ~56 KB, ~95 KB, ~139 KB, ~194 KB
+    )
+
+    trace_left = 0
+
+    with open(path, "w", encoding="utf-8", newline="\n") as out:
+        for i in range(lines):
+            if trace_left > 0:
+                frame = _TRACE_FRAMES[len(_TRACE_FRAMES) - trace_left]
+                trace_left -= 1
+                out.write(f"{frame}\n")
+                continue
+
+            now += timedelta(milliseconds=rnd.randint(1, 40))
+            ts = f"{now:%Y-%m-%d %H:%M:%S}.{now.microsecond // 1000:03d}"
+            level = rnd.choices(names, weights)[0]
+            comp = rnd.choice(COMPONENTS)
+            ip = rnd.choice(ADDRESSES)
+            rare = (" " + RARE_WORD) if (i % RARE_EVERY == RARE_EVERY // 7) else ""
+
+            if i % 1000 == 50:
+                # Very long single line: 55 KB - 200 KB
+                slot = (i // 1000) % 4
+                if (i // 1000) % 2 == 0:
+                    out.write(
+                        f"{ts} {level} [{comp}] soap response from {ip} "
+                        f"payload={huge_xml[slot]}{rare}\n"
+                    )
+                else:
+                    out.write(
+                        f'{{"timestamp":"{ts}","level":"{level}",'
+                        f'"service":"{comp}","peer":"{ip}",'
+                        f'"message":"diagnostic snapshot{rare}",'
+                        f'"blob":"{huge_json[slot]}"}}\n'
+                    )
+                continue
+
+            if i % 250 == 190 and i + len(_TRACE_FRAMES) < lines:
+                out.write(
+                    f"{ts} ERROR [{comp}] request timeout from {ip} "
+                    f"while syncing session {i}{rare}\n"
+                )
+                trace_left = len(_TRACE_FRAMES)
+                continue
+
+            roll = i % 100
+            if roll < 10:
+                out.write(
+                    f"{ts} {level} [{comp}] xml payload from {ip} "
+                    f"{xml_payloads[i % len(xml_payloads)]}{rare}\n"
+                )
+            elif roll < 18:
+                out.write(
+                    f"{ts} {level} [{comp}] sip invite from {ip} "
+                    f"{sip_payloads[i % len(sip_payloads)]}{rare}\n"
+                )
+            elif roll < 25:
+                out.write(
+                    f'{{"timestamp":"{ts}","level":"{level}",'
+                    f'"service":"{comp}","peer":"{ip}","req_id":{i},'
+                    f'"message":"api call completed for {ip}{rare}",'
+                    f'"payload":"{json_payloads[i % len(json_payloads)]}"}}\n'
+                )
+            else:
+                message = rnd.choice(MESSAGES).format(
+                    n=rnd.randint(1, 99999), ip=ip
+                )
+                out.write(f"{ts} {level} [{comp}] {message}{rare}\n")
+
+
 def timed(fn, runs=3):
     """Median seconds of ``runs`` calls and the last result."""
     times = []
@@ -159,9 +287,15 @@ def human_size(size):
         size /= 1024
 
 
-def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True,
-        fts=True):
+def run(lines=None, keep=False, out=print, timeout=3600, trace_memory=True,
+        fts=True, profile="default"):
     """Run the benchmark; returns a dict of the measurements."""
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown profile {profile!r}; expected one of {PROFILES}")
+
+    if lines is None:
+        lines = DEFAULT_LINES[profile]
+
     data_dir = Path(tempfile.mkdtemp(prefix="logp_bench_data_"))
     app_dir = Path(tempfile.mkdtemp(prefix="logp_bench_app_"))
     result = {}
@@ -169,17 +303,27 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True,
 
     try:
         sys_lines = max(10, lines // 20)
-        text_path = data_dir / "app_service.log"
+        if profile == "long-lines":
+            text_path = data_dir / "app_long_lines.log"
+        else:
+            text_path = data_dir / "app_service.log"
         sys_path = data_dir / "edge_syslog.log"
 
         start = time.perf_counter()
-        write_text_log(text_path, lines)
+        if profile == "long-lines":
+            write_long_lines_log(text_path, lines)
+        else:
+            write_text_log(text_path, lines)
         write_syslog(sys_path, sys_lines)
+        text_bytes = text_path.stat().st_size
+        sys_bytes = sys_path.stat().st_size
+        input_bytes = text_bytes + sys_bytes
+        out(f"Profile: {profile}")
         out(f"Generated in {time.perf_counter() - start:.1f} s")
         out(f"  {text_path.name}: {lines} lines, "
-            f"{human_size(text_path.stat().st_size)}")
+            f"{human_size(text_bytes)}")
         out(f"  {sys_path.name}: {sys_lines} lines, "
-            f"{human_size(sys_path.stat().st_size)}")
+            f"{human_size(sys_bytes)}")
 
         sink = Sink()
         if trace_memory:
@@ -232,10 +376,13 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True,
         db_size = sum(p.stat().st_size for p in db_files)
 
         result.update(
+            profile=profile,
+            input_bytes=input_bytes,
             lines=lines + sys_lines,
             rows=total_rows,
             load_seconds=load_time,
             lines_per_second=(lines + sys_lines) / load_time,
+            mb_per_second=(input_bytes / (1024 * 1024)) / load_time,
             db_bytes=db_size,
             peak_bytes=peak,
             during_search=during,
@@ -318,9 +465,11 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True,
 
         out("")
         out("=== Load ===")
+        out(f"input size       : {human_size(input_bytes)}")
         out(f"rows in database : {total_rows}")
         out(f"load time        : {load_time:.2f} s")
         out(f"lines/s          : {result['lines_per_second']:,.0f}")
+        out(f"throughput       : {result['mb_per_second']:.1f} MB/s")
         out(f"database size    : {human_size(db_size)}")
         if peak is None:
             out("Python peak mem  : not measured (--no-trace)")
@@ -399,10 +548,109 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True,
             shutil.rmtree(app_dir, ignore_errors=True)
 
 
+def profile_ingest(profile="default", lines=None, top=25, keep=False, out=print):
+    """Load the same synthetic files synchronously under cProfile and print
+    the hottest functions (own time and cumulative time).
+
+    The normal benchmark loads in a worker thread, which cProfile does not
+    see; this mode calls the loader's per-file path in the main thread, so
+    the numbers are for finding hotspots, not for comparing wall time."""
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown profile {profile!r}; expected one of {PROFILES}")
+
+    if lines is None:
+        lines = DEFAULT_LINES[profile]
+
+    data_dir = Path(tempfile.mkdtemp(prefix="logp_bench_data_"))
+    app_dir = Path(tempfile.mkdtemp(prefix="logp_bench_app_"))
+    session = None
+
+    try:
+        sys_lines = max(10, lines // 20)
+        if profile == "long-lines":
+            text_path = data_dir / "app_long_lines.log"
+        else:
+            text_path = data_dir / "app_service.log"
+        sys_path = data_dir / "edge_syslog.log"
+
+        start = time.perf_counter()
+        if profile == "long-lines":
+            write_long_lines_log(text_path, lines)
+        else:
+            write_text_log(text_path, lines)
+        write_syslog(sys_path, sys_lines)
+        out(f"Profile: {profile} (cProfile)")
+        out(f"Generated in {time.perf_counter() - start:.1f} s")
+        out(f"  {text_path.name}: {lines} lines, "
+            f"{human_size(text_path.stat().st_size)}")
+        out(f"  {sys_path.name}: {sys_lines} lines, "
+            f"{human_size(sys_path.stat().st_size)}")
+
+        session = LogSession.for_app(
+            app_dir=app_dir, **ingest_callbacks(Sink())
+        )
+        session.db.use_fts = False
+
+        written = [0, 0, 0]
+        profiler = cProfile.Profile()
+        start = time.perf_counter()
+        profiler.enable()
+
+        try:
+            for path in (text_path, sys_path):
+                session.ingest._load_file(str(path), written)
+        finally:
+            profiler.disable()
+
+        seconds = time.perf_counter() - start
+        rows = count_rows(session)
+        out("")
+        out("=== cProfile: load (main thread, no search during the load) ===")
+        out(f"load time        : {seconds:.2f} s")
+        out(f"rows in database : {rows}")
+
+        # Two views: where the time is spent inside a function, and which
+        # function (with everything it calls) costs the most.
+        for sort, title in (
+            ("tottime", "own time"),
+            ("cumtime", "cumulative time"),
+        ):
+            stream = io.StringIO()
+            stats = pstats.Stats(profiler, stream=stream)
+            stats.sort_stats(sort).print_stats(top)
+            out("")
+            out(f"--- top {top} by {title} ---")
+            out(stream.getvalue().rstrip())
+
+        return {
+            "profile": profile,
+            "lines": lines + sys_lines,
+            "rows": rows,
+            "load_seconds": seconds,
+        }
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+        if keep:
+            out(f"Kept: {data_dir} and {app_dir}")
+        else:
+            shutil.rmtree(data_dir, ignore_errors=True)
+            shutil.rmtree(app_dir, ignore_errors=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="logview big-log benchmark")
-    parser.add_argument("--lines", type=int, default=1_000_000,
-                        help="lines in the main synthetic log")
+    parser.add_argument("--profile", choices=PROFILES, default=None,
+                        help="synthetic workload profile (default or long-lines)")
+    parser.add_argument("--long-lines", action="store_true",
+                        help="shorthand for --profile long-lines (~150 MB / 200k lines)")
+    parser.add_argument("--lines", type=int, default=None,
+                        help="lines in the main synthetic log "
+                        "(default: 1,000,000 for default; 200,000 for long-lines)")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temp folders")
     parser.add_argument("--no-fts", action="store_true",
@@ -410,13 +658,25 @@ def main(argv=None):
     parser.add_argument("--no-trace", action="store_true",
                         help="do not trace Python memory (tracemalloc "
                         "slows the load about 3x; this gives the real speed)")
+    parser.add_argument("--cprofile", action="store_true",
+                        help="profile the load in the main thread and print "
+                        "the top hotspots (no search / index measurements)")
     args = parser.parse_args(argv)
 
-    if args.lines < 100:
+    profile = args.profile or ("long-lines" if args.long_lines else "default")
+    if args.profile and args.long_lines and args.profile != "long-lines":
+        parser.error("--long-lines cannot be combined with --profile default")
+
+    lines = args.lines if args.lines is not None else DEFAULT_LINES[profile]
+
+    if lines < 100:
         parser.error("--lines must be at least 100")
 
-    run(args.lines, args.keep, trace_memory=not args.no_trace,
-        fts=not args.no_fts)
+    if args.cprofile:
+        profile_ingest(profile=profile, lines=lines, keep=args.keep)
+    else:
+        run(lines, args.keep, trace_memory=not args.no_trace,
+            fts=not args.no_fts, profile=profile)
 
     return 0
 

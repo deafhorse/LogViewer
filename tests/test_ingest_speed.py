@@ -29,6 +29,7 @@ from logview.core.parsers import syslog as syslog_mod
 from logview.core.parsers import text as text_mod
 from logview.core.parsers import timestamps as ts
 from logview.core.readers import SourceReader
+from logview.services import ingest as ingest_mod
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(__file__).resolve().parent / "data"
@@ -246,6 +247,8 @@ EDGE_LINES = [
     "Dec  2 10:15:03 host kernel[12]: ERROR: x\n",
     "dec  2 10:15:03 host kernel: debug: lower case\n",
     "DEC  2 10:15:03 host kernel: msg\n",
+    "sep  2 10:15:03 host kernel: lower case month\n",
+    "May  2 10:15:03 host kernel: may\n",
     "Feb 29 12:00:00 host prog: leap\n",
     "Feb 30 12:00:00 host prog: impossible\n",
     "Dec  2 10:15:03 ERROR something: x\n",
@@ -441,6 +444,133 @@ def test_find_level_start_argument_equals_slicing():
 
     for start in (0, 5, 19, 20, 27, len(text), len(text) + 3):
         assert text_mod.find_level(text, start) == ref_find_level(text[start:])
+
+
+FAST_PATH_LINES = [
+    "2026-12-02 10:15:03 INFO plain\n",
+    "2026-12-02T10:15:03.123+01:00 ERROR zone\n",
+    "2026-12-02 10:15:03,456 [main] WARN something\n",
+    "2026-12-02 10:15:03 error lower case\n",
+    "2026-12-02 10:15:03 ERROR\n",
+    "2026-12-02 10:15:03\n",
+    "2026-12-02 10:15:03 ",
+    "2026-12-02 10:15:03  INFO two spaces\n",
+    "2026-12-02 10:15:03\tINFO tab\n",
+    "2026-12-02 10:15:03] INFO bracket\n",
+    "2026-12-02 10:15:03Z INFO zulu\n",
+    "2026-12-02t10:15:03 INFO lower t\n",
+    "2026-02-29 10:15:03 INFO impossible date\n",
+    "2024-02-29 10:15:03 INFO leap day\n",
+    "2100-02-29 10:15:03 INFO no leap day\n",
+    "0999-12-31 23:59:59.5 WARN old year\n",
+    "1000-01-01 00:00:00 INFO year 1000\n",
+    "\u0662\u0660\u0662\u0666-\u0661\u0662-\u0660\u0662 \u0661\u0660:\u0661\u0665:\u0660\u0663 ERROR arabic digits\n",
+    "2026-12-02 10:15:03.\u0661\u0662\u0663 ERROR arabic fraction\n",
+    "2026-12-02 10:15:03,999999 ERROR plenty of fraction\n",
+    "2026-12-02 10:15:03|ERROR pipe\n",
+    "2026-12-02 10:15:03 [ERROR] bracket level\n",
+    "2026-12-02 10:15:03 WARNING\n",
+    "  2026-12-02 10:15:03 INFO indented\n",
+    "2026-12-02 10:15:03 INFO " + "x" * 100_000 + "\n",
+]
+
+
+def test_text_fast_iso_path_gives_the_same_rows_as_the_full_regex(
+    all_lines, monkeypatch
+):
+    """Step 3.8b: the hand-written leading-ISO check is only a shortcut; it
+    must never change a row (fall back to the regex for every odd case)."""
+    lines = all_lines + FAST_PATH_LINES
+    expected = [TextLogParser(NOW).parse(line, SOURCE) for line in lines]
+
+    monkeypatch.setattr(ts, "fast_iso_prefix", lambda line: None)
+    full_regex = [TextLogParser(NOW).parse(line, SOURCE) for line in lines]
+
+    assert full_regex == expected
+
+
+def test_from_match_keeps_the_datetime_path_for_an_unusual_plugin_year():
+    """A plugin regex may use all ISO group names with a longer year; the
+    integer-group fast path must not rewrite it differently from datetime."""
+    import re
+
+    pattern = re.compile(
+        r"(?P<y>\d{5})-(?P<mo>\d\d)-(?P<d>\d\d) "
+        r"(?P<h>\d\d):(?P<mi>\d\d):(?P<s>\d\d)"
+    )
+
+    assert ts.from_match(pattern.match("02026-12-02 10:15:03"), NOW) == (
+        "2026-12-02 10:15:03.000"
+    )
+
+    letters = re.compile(
+        r"(?P<y>\w{4})-(?P<mo>\d\d)-(?P<d>\d\d) "
+        r"(?P<h>\d\d):(?P<mi>\d\d):(?P<s>\d\d)"
+    )
+    assert ts.from_match(letters.match("abcd-12-02 10:15:03"), NOW) is None
+
+    short = re.compile(
+        r"(?P<y>\d{4})-(?P<mo>\d{1,2})-(?P<d>\d{1,2}) "
+        r"(?P<h>\d{1,2}):(?P<mi>\d{1,2}):(?P<s>\d{1,2})"
+    )
+    assert ts.from_match(short.match("2026-2-9 1:2:3"), NOW) == (
+        "2026-02-09 01:02:03.000"
+    )
+
+
+def test_syslog_gate_is_exactly_the_case_insensitive_month_initials():
+    """The Auto Detect shortcut may only skip the syslog regex for first
+    characters that can never match a month, under re.I and Unicode rules."""
+    import re
+
+    from logview.core.parsers import auto as auto_mod
+
+    month_initial = re.compile("[JFMASOND]", re.I)
+    possible = {
+        chr(code)
+        for code in range(0x110000)
+        if month_initial.fullmatch(chr(code))
+    }
+
+    assert possible == auto_mod._SYSLOG_FIRST
+
+
+def test_records_loop_canonicalises_exactly_like_the_old_wrapper():
+    """Step 3.8b inlines ``_canonical_row`` into ``_record_rows``: the rows
+    (including short level names and NUL replacement) must stay identical."""
+    parser = AutoParser(NOW)
+    lines = [
+        '{"timestamp": "2026-12-02T10:15:03.123Z", "level": "warn", "msg": "a"}\n',
+        '{"level": "Err", "msg": "b"}\n',
+        '{"level": "crit", "msg": "c"}\n',
+        '{"level": null, "msg": "nul \\u0000 here"}\n',
+        "2026-12-02 10:15:04 INFO text\n",
+        "  continuation line\n",
+        "Dec  2 10:15:05 host prog[1]: err: short level\n",
+        "no time at all\n",
+    ]
+
+    def rows(parse_record, canonicalise):
+        return list(
+            ingest_mod._record_rows(
+                parse_record,
+                [list(lines)],
+                SOURCE,
+                lambda: None,
+                [0],
+                canonicalise=canonicalise,
+            )
+        )
+
+    wrapped = rows(ingest_mod._record_parser(parser), False)
+    inlined = rows(ingest_mod._raw_record_parser(parser), True)
+
+    assert inlined == wrapped
+    assert [row[1] for row in inlined[:4]] == [
+        "WARNING", "ERROR", "CRITICAL", "INFO"
+    ]
+    assert "\ufffd" in inlined[3][3]
+    assert "ERROR" in [row[1] for row in inlined]
 
 
 def test_a_plugin_regex_without_every_iso_group_still_works():

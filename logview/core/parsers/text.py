@@ -72,8 +72,13 @@ def find_level(text, start=0):
 
         count += 1
 
-        if (count == 1 or word.isupper()) and word.upper() in _LEVEL_SET:
-            return word.upper()
+        if word in _LEVEL_SET:
+            return word
+
+        if count == 1:
+            upper = word.upper()
+            if upper in _LEVEL_SET:
+                return upper
 
         if count >= _MAX_WORDS:
             break
@@ -92,6 +97,23 @@ class TextLogParser:
 
         if not line:
             return None
+
+        fast = timestamps.fast_iso_prefix(line)
+
+        if fast is not None:
+            timestamp, pos = fast
+            # line[pos] is guaranteed to be ' '; check for an immediate level token
+            start = pos + 1
+            end = line.find(" ", start, start + 10)
+            if end != -1:
+                word = line[start:end]
+                if word in _LEVEL_SET:
+                    return timestamp, word, source, line
+            elif len(line) - start <= 8:
+                word = line[start:]
+                if word in _LEVEL_SET:
+                    return timestamp, word, source, line
+            return timestamp, find_level(line, pos) or "INFO", source, line
 
         # most lines start with a non-blank: no stripped copy of the line
         pos = len(line) - len(line.lstrip()) if line[0].isspace() else 0

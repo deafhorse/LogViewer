@@ -58,6 +58,9 @@ def _extra_json(obj):
     except Exception:
         return None
 
+    if text.isascii():
+        return text
+
     from logview.core.storage import sanitize_text
 
     return sanitize_text(text)

@@ -109,11 +109,99 @@ def _canonical(dt, fraction):
 
 _ISO_GROUPS = ("y", "mo", "d", "h", "mi", "s", "f")
 
+_VALID_12 = frozenset(f"{i:02d}" for i in range(1, 13))
+_VALID_28 = frozenset(f"{i:02d}" for i in range(1, 29))
+_VALID_24 = frozenset(f"{i:02d}" for i in range(24))
+_VALID_60 = frozenset(f"{i:02d}" for i in range(60))
+_DAYS_30 = frozenset(("04", "06", "09", "11"))
+
 _FAST = {}
-"""Per compiled pattern: does it have all the ISO groups, so the quick path
-below may read them in one call?  (``match.re.groupindex`` builds a new
-mapping on every access, which is too slow for every line.)  Patterns that
-have only some of the groups (a plugin's own regex) use the general path."""
+"""Per compiled pattern: tuple of integer group indices for ``_ISO_GROUPS``
+when the pattern has all ISO groups, else ``False``.  (``match.re.groupindex``
+builds a new mapping on every access, and integer group lookups are faster
+than named lookups.)  Patterns that have only some of the groups (a plugin's
+own regex) use the general path."""
+
+
+def _is_valid_ascii_date(year, month, day):
+    """True if ``(year, month, day)`` is a valid Gregorian calendar date
+    (assumes ``year`` is 4 ASCII digits >= '1000' and ``month`` is in
+    ``_VALID_12``)."""
+    if day in _VALID_28:
+        return True
+    if day == "29":
+        if month != "02":
+            return True
+        y = int(year)
+        return (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+    if day == "30":
+        return month != "02"
+    if day == "31":
+        return month != "02" and month not in _DAYS_30
+    return False
+
+
+def fast_iso_prefix(line):
+    """Fast path for a leading ASCII ISO timestamp at index 0 followed by a
+    single space and a non-bracket/non-whitespace character: returns
+    ``(canonical, end)`` or ``None`` (caller falls back to the full regex)."""
+    n = len(line)
+    if (
+        n < 21
+        or line[4] != "-"
+        or line[7] != "-"
+        or (line[10] != " " and line[10] != "T")
+        or line[13] != ":"
+        or line[16] != ":"
+    ):
+        return None
+
+    c19 = line[19]
+    if c19 == "." or c19 == ",":
+        if n < 25 or line[23] != " ":
+            return None
+        c_next = line[24]
+        if c_next == " " or c_next == "\t" or c_next == "]":
+            return None
+        frac = line[20:23]
+        if not (frac.isascii() and frac.isdigit()):
+            return None
+        end = 23
+    elif c19 == " ":
+        c_next = line[20]
+        if c_next == " " or c_next == "\t" or c_next == "]":
+            return None
+        frac = "000"
+        end = 19
+    else:
+        return None
+
+    year = line[0:4]
+    if year < "1000" or not (year.isascii() and year.isdigit()):
+        return None
+
+    month = line[5:7]
+    if month not in _VALID_12:
+        return None
+
+    day = line[8:10]
+    if not _is_valid_ascii_date(year, month, day):
+        return None
+
+    hour = line[11:13]
+    if hour not in _VALID_24:
+        return None
+    minute = line[14:16]
+    if minute not in _VALID_60:
+        return None
+    second = line[17:19]
+    if second not in _VALID_60:
+        return None
+
+    if end == 23 and line[10] == " " and c19 == ".":
+        return line[:23], 23
+
+    return f"{year}-{month}-{day} {hour}:{minute}:{second}.{frac}", end
 
 
 def from_match(match, now=None):
@@ -124,22 +212,48 @@ def from_match(match, now=None):
 
     if fast is None:
         names = pattern.groupindex
-        fast = _FAST[pattern] = all(name in names for name in _ISO_GROUPS)
+        if all(name in names for name in _ISO_GROUPS):
+            fast = _FAST[pattern] = tuple(names[name] for name in _ISO_GROUPS)
+        else:
+            fast = _FAST[pattern] = False
 
     if not fast:
         return _from_match_general(match, now)
 
-    try:
-        year, month, day, hour, minute, second, fraction = match.group(*_ISO_GROUPS)
+    year, month, day, hour, minute, second, fraction = match.group(*fast)
 
-        if year is not None:
+    if year is not None:
+        if (
+            len(year) == 4
+            and year >= "1000"
+            and year.isascii()
+            and year.isdigit()
+            and month in _VALID_12
+            and hour in _VALID_24
+            and minute in _VALID_60
+            and second in _VALID_60
+            and len(day) == 2
+            and day.isascii()
+            and day.isdigit()
+        ):
+            if not _is_valid_ascii_date(year, month, day):
+                return None
+            if fraction is None:
+                frac = "000"
+            elif len(fraction) == 3:
+                frac = fraction
+            else:
+                frac = fraction[:3].ljust(3, "0")
+            return f"{year}-{month}-{day} {hour}:{minute}:{second}.{frac}"
+
+        try:
             dt = datetime(
                 int(year), int(month), int(day),
                 int(hour), int(minute), int(second),
             )
             return _canonical(dt, _fraction(fraction))
-    except ValueError:
-        return None
+        except ValueError:
+            return None
 
     return _from_match_general(match, now)
 

@@ -16,7 +16,7 @@ from datetime import datetime
 import pytest
 
 from logview.core.parsers import AutoParser, ParserRegistry
-from logview.core.storage import Database, sanitize_row
+from logview.core.storage import FAST_PAGE_SIZE, Database, sanitize_row
 from logview.services import ingest as ingest_mod
 from logview.services.ingest import Ingest, bad_lines_text
 
@@ -659,3 +659,154 @@ def test_a_file_that_is_loading_is_not_tailed(db, registry, monkeypatch, tmp_pat
 
     gated.gate.set()
     assert ingest.wait_idle(WAIT)
+
+
+# ---------------------------------------------------------------------------
+# 8. long lines and the 3.8b storage tuning
+# ---------------------------------------------------------------------------
+
+
+def test_a_very_long_single_line_is_stored_whole(db, ingest, tmp_path):
+    payload = "A" * 300_000
+    line = f"2026-12-02 10:00:00 INFO start {payload}"
+    path = tmp_path / "long.log"
+    path.write_text(
+        line + "\n2026-12-02 10:00:01 INFO next\n", encoding="utf-8"
+    )
+    load(ingest, [path])
+
+    assert messages(db) == [line, "2026-12-02 10:00:01 INFO next"]
+
+
+def test_batches_are_flushed_by_message_size_without_losing_rows(
+    db, registry, monkeypatch, tmp_path
+):
+    limit = 5000
+    monkeypatch.setattr(ingest_mod, "BATCH_CHARS", limit)
+    batch_chars = []
+    original_insert = db.insert
+
+    def recording_insert(rows):
+        batch = list(rows)
+        batch_chars.append(
+            sum(
+                len(row[3])
+                for row in batch
+                if len(row) > 3 and isinstance(row[3], str)
+            )
+        )
+        return original_insert(batch)
+
+    db.insert = recording_insert
+    ingest = Ingest(db, registry)
+    payload = "y" * 1000
+    lines = [
+        f"2026-12-02 10:00:{i % 60:02d} INFO {i:05d} {payload}"
+        for i in range(80)
+    ]
+    path = tmp_path / "big_rows.log"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    load(ingest, [path])
+
+    assert messages(db) == lines
+    assert len(batch_chars) > 1  # the 80 KB would be one batch without the guard
+    assert max(batch_chars) <= 2 * limit
+
+
+def test_batches_account_for_json_extra_fields(tmp_path, registry, monkeypatch):
+    """Records mode keeps JSON extras in a separate column: multi-KB extras
+    must count towards the memory limit too, not only the short message."""
+    limit = 5000
+    monkeypatch.setattr(ingest_mod, "BATCH_CHARS", limit)
+    database = Database(tmp_path / "extras.db", records=True)
+    batch_chars = []
+
+    try:
+        original_insert = database.insert
+
+        def recording_insert(rows):
+            batch = list(rows)
+            batch_chars.append(
+                sum(
+                    len(row[3]) + len(row[5] or "")
+                    for row in batch
+                    if len(row) > 5
+                )
+            )
+            return original_insert(batch)
+
+        database.insert = recording_insert
+        ingest = Ingest(database, registry, records=True)
+        blob = "z" * 1000
+        lines = [
+            f'{{"timestamp": "2026-12-02 10:00:00", "msg": "{i:05d}", '
+            f'"blob": "{blob}"}}'
+            for i in range(80)
+        ]
+        path = tmp_path / "extras.jsonl"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        load(ingest, [path])
+
+        assert database.query("SELECT COUNT(*) FROM logs")[1][0][0] == 80
+    finally:
+        database.close()
+
+    assert len(batch_chars) > 1
+    assert max(batch_chars) <= 2 * limit
+
+
+def test_fast_storage_uses_big_pages_on_a_new_db_and_keeps_an_old_db(tmp_path):
+    old_path = tmp_path / "old.db"
+    old = Database(old_path)
+    try:
+        old_page_size = old.query("PRAGMA page_size")[1][0][0]
+        old.insert([("2026-12-02 10:00:00.000", "INFO", "s", "one")])
+    finally:
+        old.close()
+
+    new = Database(tmp_path / "new.db", fast=True)
+    try:
+        assert new.query("PRAGMA page_size")[1][0][0] == FAST_PAGE_SIZE
+    finally:
+        new.close()
+
+    reopened = Database(old_path, fast=True)
+    try:
+        # the fast-mode pragma is a no-op for an existing database
+        assert reopened.query("PRAGMA page_size")[1][0][0] == old_page_size
+        reopened.insert([("2026-12-02 10:00:01.000", "INFO", "s", "two")])
+        assert reopened.query("SELECT COUNT(*) FROM logs")[1][0][0] == 2
+    finally:
+        reopened.close()
+
+
+def test_records_mode_writes_short_levels_out_in_full(tmp_path, registry):
+    database = Database(tmp_path / "records.db", records=True)
+    try:
+        ingest = Ingest(database, registry, records=True)
+        path = tmp_path / "levels.jsonl"
+        path.write_text(
+            '{"level": "warn", "msg": "a"}\n'
+            '{"level": "ERR", "msg": "b"}\n'
+            '{"level": "crit", "msg": "c"}\n'
+            '{"level": "fatal", "msg": "d"}\n'
+            '{"level": null, "msg": "nul \\u0000 here"}\n',
+            encoding="utf-8",
+        )
+        load(ingest, [path])
+        got = [
+            tuple(row)
+            for row in database.query(
+                "SELECT level, message FROM logs ORDER BY id"
+            )[1]
+        ]
+    finally:
+        database.close()
+
+    assert got == [
+        ("WARNING", "a"),
+        ("ERROR", "b"),
+        ("CRITICAL", "c"),
+        ("FATAL", "d"),
+        ("INFO", "nul \ufffd here"),
+    ]

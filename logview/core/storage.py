@@ -96,9 +96,13 @@ def read_only_uri(path):
     return uri_from_posix_path(Path(path).resolve().as_posix())
 
 
-WAL_CHECKPOINT_PAGES = 16384
-"""Fast mode: the WAL is folded into the database after this many pages
-(16384 x 4 KB = 64 MB, the same size ``WAL_SIZE_LIMIT`` cuts it back to)."""
+FAST_PAGE_SIZE = 16384
+"""Fast mode: 16 KB pages on fresh databases avoid overflow pages for multi-KB
+log lines and shrink B-tree depth on large files (ignored on existing DBs)."""
+
+FAST_CACHE_SIZE_KB = 65536
+"""Fast mode: 64 MB page cache on the writer connection to avoid index cache
+thrashing during bulk loads."""
 
 
 INSERT_SQL = """
@@ -123,6 +127,9 @@ _INT64 = 2 ** 63
 def sanitize_text(text):
     """``text`` that SQLite can store as UTF-8: a lone surrogate (it can
     come from a JSON "\\ud800" escape) becomes the replacement character."""
+    if text.isascii():
+        return text
+
     return _SURROGATES.sub("�", text)
 
 
@@ -260,6 +267,8 @@ class Database:
         register_functions(self.db)
 
         if self.fast:
+            # 16 KB pages on a fresh DB (safe no-op on an existing DB)
+            self.db.execute(f"PRAGMA page_size={FAST_PAGE_SIZE}")
             mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()
 
             if not mode or str(mode[0]).lower() != "wal":
@@ -269,11 +278,17 @@ class Database:
                     mode[0] if mode else "?",
                 )
 
+            page_size_row = self.db.execute("PRAGMA page_size").fetchone()
+            page_size = page_size_row[0] if page_size_row and page_size_row[0] else 4096
+            checkpoint_pages = max(1000, WAL_SIZE_LIMIT // page_size)
+
             self.db.execute("PRAGMA synchronous=NORMAL")
+            self.db.execute(f"PRAGMA cache_size=-{FAST_CACHE_SIZE_KB}")
+            self.db.execute("PRAGMA temp_store=MEMORY")
             self.db.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
             # fewer, bigger checkpoints: a big load wrote every page twice as
             # often with SQLite's default (every 1000 pages = 4 MB)
-            self.db.execute(f"PRAGMA wal_autocheckpoint={WAL_CHECKPOINT_PAGES}")
+            self.db.execute(f"PRAGMA wal_autocheckpoint={checkpoint_pages}")
 
         try:
             self.create_schema()
@@ -374,10 +389,14 @@ class Database:
 
         Returns the number of rows that had to be repaired this way (0 for a
         normal batch)."""
-        rows = list(rows or ())  # an iterator would be half used by a failed try
-
         if not rows:
             return 0
+
+        if type(rows) is not list:
+            rows = list(rows)  # an iterator would be half used by a failed try
+
+            if not rows:
+                return 0
 
         with self.lock:
             try:

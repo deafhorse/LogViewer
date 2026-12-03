@@ -16,6 +16,10 @@ from .jsonlog import JSONLogParser
 from .syslog import SyslogParser
 from .text import TextLogParser
 
+# Exact set of first characters that can start a Syslog month name under re.I
+# (ASCII month initials in both cases plus U+017F LATIN SMALL LETTER LONG S).
+_SYSLOG_FIRST = frozenset("JFMASONDjfmasond\u017f")
+
 
 class AutoParser:
     name = "Auto Detect"
@@ -42,10 +46,11 @@ class AutoParser:
             if result:
                 return result
 
-        result = self.syslog.parse_strict(line, source)
+        if first in _SYSLOG_FIRST:
+            result = self.syslog.parse_strict(line, source)
 
-        if result:
-            return result
+            if result:
+                return result
 
         return self.text.parse(line, source)
 
@@ -69,10 +74,11 @@ class AutoParser:
             if row:
                 return row, None, False
 
-        row = self.syslog.parse_strict(line, source, True)
+        if first in _SYSLOG_FIRST:
+            row = self.syslog.parse_strict(line, source, True)
 
-        if row:
-            return row, None, False
+            if row:
+                return row, None, False
 
         return self.text.parse(line, source), None, False
 

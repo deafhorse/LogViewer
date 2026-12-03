@@ -41,6 +41,10 @@ log = logging.getLogger(__name__)
 BATCH_SIZE = 10000
 """Rows collected before they are written to the database during a load."""
 
+BATCH_CHARS = 8 * 1024 * 1024
+"""Also flush a batch when its message text reaches this many characters,
+so files with very long single lines keep Python memory flat."""
+
 FLUSH_SECONDS = 0.5
 """A load writes what it has at least this often, so the screen fills up
 progressively even when parsing is slow."""
@@ -243,6 +247,23 @@ def _canonical_row(row):
     return (row[0], new_level, row[2], new_message)
 
 
+def _raw_record_parser(parser):
+    """``(line, source) -> (row, extra, structured)`` without the extra
+    ``_canonical_row`` wrapper (used by ``_record_rows(..., canonicalise=True)``
+    to inline the common-case check)."""
+    parse_record = getattr(parser, "parse_record", None)
+
+    if callable(parse_record):
+        return parse_record
+
+    parse = parser.parse
+
+    def fallback(line, source):
+        return parse(line, source), None, False
+
+    return fallback
+
+
 def _record_parser(parser):
     """``(line, source) -> (row, extra, structured)`` for any parser: the
     parser's own ``parse_record`` if it has one (the built-in JSON and Auto
@@ -250,13 +271,7 @@ def _record_parser(parser):
     Records mode only: a short level name in the row is written out in full
     (``WARN`` -> ``WARNING``, ``ERR`` -> ``ERROR``, ``CRIT`` -> ``CRITICAL``)
     so one filter word finds all of them."""
-    parse_record = getattr(parser, "parse_record", None)
-
-    if not callable(parse_record):
-        parse = parser.parse
-
-        def parse_record(line, source):
-            return parse(line, source), None, False
+    parse_record = _raw_record_parser(parser)
 
     def normalised(line, source):
         result = parse_record(line, source)
@@ -300,7 +315,7 @@ def _joined(record, parts, level=None):
     )
 
 
-def _record_rows(parse_record, members, source, on_bad_line, state):
+def _record_rows(parse_record, members, source, on_bad_line, state, *, canonicalise=False):
     """Records mode: 6-value rows ``(time, level, source, message, line,
     extra)`` from the lines of one file.  ``members`` is a list of line
     iterables (a zip file has one per member; line numbers restart in each).
@@ -317,6 +332,8 @@ def _record_rows(parse_record, members, source, on_bad_line, state):
     the rows are used up, the number of the last line read."""
     n = state[0]
     partial = False
+    plain_levels = _PLAIN_LEVELS
+    nul = _NUL
 
     try:
         for index, lines in enumerate(members):
@@ -340,6 +357,16 @@ def _record_rows(parse_record, members, source, on_bad_line, state):
 
                         if row is not None:
                             timestamp, level, src, message = row
+
+                            if canonicalise and not (
+                                type(level) is str
+                                and level in plain_levels
+                                and type(message) is str
+                                and nul not in message
+                            ):
+                                timestamp, level, src, message = _canonical_row(
+                                    (timestamp, level, src, message)
+                                )
                     except Exception:
                         row = plain_text_row(line, source)
                         on_bad_line()
@@ -1075,11 +1102,12 @@ class Ingest:
             if self.records and _is_line_parser(parser):
                 state = [0]
                 rows = _record_rows(
-                    _record_parser(parser),
+                    _raw_record_parser(parser),
                     self._members(source),
                     source,
                     bad_line,
                     state,
+                    canonicalise=True,
                 )
                 stopped = self._store(rows, written)
 
@@ -1119,8 +1147,10 @@ class Ingest:
 
     def _store(self, rows, written):
         batch = []
+        batch_chars = 0
         last_flush = _monotonic()
         rows = iter(rows)
+        batch_char_limit = BATCH_CHARS
 
         while True:
             if self._stopping():
@@ -1129,31 +1159,58 @@ class Ingest:
                 return True
 
             chunk = []
+            chunk_chars = 0
+            seen = 0
 
             try:
-                chunk.extend(islice(rows, CHUNK_SIZE))
+                for row in islice(rows, CHUNK_SIZE):
+                    seen += 1
+
+                    if row:
+                        chunk.append(row)
+
+                        if type(row) is tuple and len(row) > 3:
+                            msg = row[3]
+
+                            if type(msg) is str:
+                                chunk_chars += len(msg)
+
+                            if len(row) > 5:
+                                extra = row[5]
+
+                                if type(extra) is str:
+                                    chunk_chars += len(extra)
+
+                            if chunk_chars >= batch_char_limit:
+                                break
             except Exception:
                 # the file could not be read to its end (e.g. a damaged .gz):
                 # what was read before the error is kept
-                batch.extend([row for row in chunk if row])
+                batch.extend(chunk)
                 self._write(batch, written)
                 raise
 
-            if not chunk:
+            if not seen:
                 break
 
             if self._stopping():  # stopped while this chunk was read
                 return True
 
-            batch.extend([row for row in chunk if row])
+            if chunk:
+                batch.extend(chunk)
+                batch_chars += chunk_chars
+
             self._notify_progress()
             now = _monotonic()
 
-            if len(batch) >= BATCH_SIZE or (
-                batch and now - last_flush >= FLUSH_SECONDS
+            if (
+                len(batch) >= BATCH_SIZE
+                or batch_chars >= batch_char_limit
+                or (batch and now - last_flush >= FLUSH_SECONDS)
             ):
                 self._write(batch, written)
                 batch = []
+                batch_chars = 0
                 last_flush = now
 
         if self._stopping():
