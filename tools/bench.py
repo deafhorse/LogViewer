@@ -62,6 +62,8 @@ MESSAGES = (
     "health check ok on {ip}",
     "write to {ip} failed: connection reset",
 )
+RARE_WORD = "zq-rare-7731"
+RARE_EVERY = 50_000
 SYSLOG_HOSTS = ("edge01", "edge02", "core01")
 SYSLOG_PROCS = ("sshd", "cron", "kernel", "ntpd", "postfix")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -98,6 +100,9 @@ def write_text_log(path, lines, seed=1):
 
             if i % 5000 == 4999:
                 message += " | detail: " + "x" * rnd.randint(300, 900)
+
+            if i % RARE_EVERY == RARE_EVERY // 7:
+                message += " " + RARE_WORD  # a rare word: 20 hits in 1M lines
 
             out.write(
                 f"{now:%Y-%m-%d %H:%M:%S}.{now.microsecond // 1000:03d} "
@@ -154,7 +159,8 @@ def human_size(size):
         size /= 1024
 
 
-def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True):
+def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True,
+        fts=True):
     """Run the benchmark; returns a dict of the measurements."""
     data_dir = Path(tempfile.mkdtemp(prefix="logp_bench_data_"))
     app_dir = Path(tempfile.mkdtemp(prefix="logp_bench_app_"))
@@ -181,6 +187,9 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True)
         session = LogSession.for_app(
             app_dir=app_dir, **ingest_callbacks(sink)
         )
+        # the index is measured on its own below: off during the load, so the
+        # load time and the "before" numbers are plain
+        session.db.use_fts = False
 
         load_start = time.perf_counter()
         session.ingest.add([str(text_path), str(sys_path)], "Auto Detect")
@@ -248,17 +257,64 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True)
             ("count() all rows", lambda: session.count("")),
             ("count() level=ERROR", lambda: session.count("level=ERROR")),
         ]
-        timings = []
+        rare_cases = [
+            (f"search '{RARE_WORD}' first page",
+             lambda: session.search(RARE_WORD, limit=1000)),
+            (f"count '{RARE_WORD}'", lambda: session.count(RARE_WORD)),
+            (f"search message=*{RARE_WORD}*",
+             lambda: session.search(f"message=*{RARE_WORD}*", limit=1000)),
+            ("search 'timeout' AND rare word",
+             lambda: session.search(f"timeout {RARE_WORD}", limit=1000)),
+        ]
 
-        for name, fn in cases:
-            seconds, res = timed(fn)
-            size = (
-                len(res.rows) if hasattr(res, "rows")
-                else res.total if hasattr(res, "total") else res
-            )
-            timings.append((name, seconds, size))
+        def measure(case_list):
+            found = []
 
+            for name, fn in case_list:
+                seconds, res = timed(fn)
+                size = (
+                    len(res.rows) if hasattr(res, "rows")
+                    else res.total if hasattr(res, "total") else res
+                )
+                found.append((name, seconds, size))
+
+            return found
+
+        timings = measure(cases)
+        rare_before = measure(rare_cases)
         result["timings"] = timings
+        result["rare_before"] = rare_before
+        index = None
+
+        if fts and session.db.fts_capable:
+            session.db.checkpoint()
+            size_before = sum(
+                p.stat().st_size for p in app_dir.iterdir()
+                if p.name.startswith("logview.db")
+            )
+            session.db.use_fts = True
+            index_start = time.perf_counter()
+            session.ingest.start_indexing()
+            thread = session.ingest._index_thread
+
+            if thread is not None:
+                thread.join(timeout)
+
+            index_time = time.perf_counter() - index_start
+            session.db.checkpoint()
+            size_after = sum(
+                p.stat().st_size for p in app_dir.iterdir()
+                if p.name.startswith("logview.db")
+            )
+            hint = session.db.fts_hint()
+            index = {
+                "seconds": index_time,
+                "growth_bytes": size_after - size_before,
+                "complete": hint is not None,
+                "timings": measure(cases),
+                "rare": measure(rare_cases),
+            }
+            result["index"] = index
 
         out("")
         out("=== Load ===")
@@ -300,6 +356,28 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True)
             out(f"{name:<42}{seconds * 1000:>9.1f} ms{size:>12}")
 
         out("")
+        out("=== Rare word (before the index) ===")
+        out(f"{'case':<42}{'median':>12}{'result':>12}")
+
+        for name, seconds, size in rare_before:
+            out(f"{name:<42}{seconds * 1000:>9.1f} ms{size:>12}")
+
+        if index is not None:
+            out("")
+            out("=== Full-text index (step 3.8) ===")
+            out(f"index build time : {index['seconds']:.2f} s "
+                f"({'complete' if index['complete'] else 'NOT complete'})")
+            out(f"database growth  : {human_size(index['growth_bytes'])} "
+                f"(files incl. -wal, after a checkpoint)")
+            out(f"{'case (index on)':<42}{'median':>12}{'result':>12}")
+
+            for name, seconds, size in index["rare"] + index["timings"]:
+                out(f"{name:<42}{seconds * 1000:>9.1f} ms{size:>12}")
+        elif fts:
+            out("")
+            out("Full-text index: not available in this SQLite.")
+
+        out("")
         out(f"Python {platform.python_version()}, "
             f"SQLite {sqlite3.sqlite_version}, {platform.platform()}")
 
@@ -327,6 +405,8 @@ def main(argv=None):
                         help="lines in the main synthetic log")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temp folders")
+    parser.add_argument("--no-fts", action="store_true",
+                        help="skip the full-text index measurements")
     parser.add_argument("--no-trace", action="store_true",
                         help="do not trace Python memory (tracemalloc "
                         "slows the load about 3x; this gives the real speed)")
@@ -335,7 +415,8 @@ def main(argv=None):
     if args.lines < 100:
         parser.error("--lines must be at least 100")
 
-    run(args.lines, args.keep, trace_memory=not args.no_trace)
+    run(args.lines, args.keep, trace_memory=not args.no_trace,
+        fts=not args.no_fts)
 
     return 0
 

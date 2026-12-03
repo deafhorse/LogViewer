@@ -65,10 +65,19 @@ def match_ids(matches=MATCHES):
     return {(FILE_A, FILE_B, FILE_C).index(name) * PER_FILE + p + 1 for name, p in matches}
 
 
-@pytest.fixture
-def s(tmp_path):
+@pytest.fixture(params=["plain", "fts"])
+def s(tmp_path, request):
+    """Every test on this session runs without and with the full-text index
+    (it only narrows the rows, so nothing may differ)."""
     session = LogSession.for_app(tmp_path / "app")
     session.db.insert(ROWS)
+
+    if request.param == "fts":
+        session.db.fts_build_all()
+        assert session.db.fts_hint() is not None
+    else:
+        session.db.use_fts = False
+
     yield session
     session.close()
 

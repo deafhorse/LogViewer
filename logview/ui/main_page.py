@@ -70,6 +70,7 @@ class MainPage:
         self._counting = False
         self._count_dirty = False  # the match count must be read again
         self._cancelling = False  # Cancel was clicked, the loader has not stopped yet
+        self._index_shown = None  # percent of the index build shown under the status
         self._cancel_note = ""  # what the loader said when it was stopped
         self._cancel_shown = False
         self.total = None  # None while the count is running
@@ -276,7 +277,29 @@ class MainPage:
 
     def set_status(self, text):
         self.status_text = text
+        self._index_shown = None  # the next tick adds the index line again
         self.status.set_text(text)
+
+    def sync_index_status(self):
+        """While the full-text index is built after a big load, a second
+        line under the status says how far it is; it goes away when done."""
+        progress = getattr(self.session, "index_progress", None)
+        percent = progress() if callable(progress) else None
+
+        if self.loading:
+            percent = None
+
+        if percent == self._index_shown:
+            return
+
+        self._index_shown = percent
+
+        if percent is None:
+            self.status.set_text(self.status_text)
+        else:
+            self.status.set_text(
+                f"{self.status_text}\nIndexing for fast search... {percent}%"
+            )
 
     def set_note(self, text, error=False):
         """The small line under the status: a hint or a plain error."""
@@ -361,6 +384,7 @@ class MainPage:
                 self._facets_dirty = True
 
         self.sync_cancel_button()
+        self.sync_index_status()
 
         if self.loading:
             # the loader sends no note per batch, so while it runs the count

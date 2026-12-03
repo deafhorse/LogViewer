@@ -13,9 +13,63 @@ import threading
 from pathlib import Path
 from urllib.parse import quote
 
+from logview.core.filter import fts as fts_mod
 from logview.core.filter.textmatch import register_functions
 
 log = logging.getLogger(__name__)
+
+FTS_COLUMNS = ", ".join(fts_mod.INDEXED_COLUMNS)
+
+FTS_CREATE_SQL = (
+    f"CREATE VIRTUAL TABLE {fts_mod.TABLE} USING fts5({FTS_COLUMNS}, "
+    "content='logs', content_rowid='id', tokenize='trigram', detail=none)"
+)
+"""The full-text table: external content (the text is not stored twice), trigram
+tokens (substring search, case-insensitive), no positions (about a third of the
+size; the queries are an AND of 3-character terms, see ``filter.fts``)."""
+
+FTS_CHUNK = 50_000
+"""Rows indexed per step: one short write transaction each, so searches and
+the loader are never held up for long."""
+
+FTS_MAX_UNINDEXED = 50_000
+"""The index is used only while at most this many ids are not indexed yet
+(they all count as candidates); a bigger gap scans as before."""
+
+FTS_SHOW_MIN = 50_000
+"""Progress is reported only for a build of at least this many rows."""
+
+_FTS_SUPPORTED = None
+
+
+def fts_supported():
+    """True if this SQLite has FTS5 with the trigram tokenizer (3.34 or newer
+    and compiled in).  Checked once.  Without it the app works as before,
+    only slower on big files."""
+    global _FTS_SUPPORTED
+
+    if _FTS_SUPPORTED is None:
+        try:
+            probe = sqlite3.connect(":memory:")
+
+            try:
+                probe.execute(
+                    "CREATE VIRTUAL TABLE t USING fts5(a, tokenize='trigram', "
+                    "detail=none)"
+                )
+                probe.execute("INSERT INTO t(rowid, a) VALUES (1, 'abcd')")
+                _FTS_SUPPORTED = (
+                    probe.execute(
+                        "SELECT rowid FROM t WHERE t MATCH '\"bcd\"'"
+                    ).fetchall()
+                    == [(1,)]
+                )
+            finally:
+                probe.close()
+        except sqlite3.Error:
+            _FTS_SUPPORTED = False
+
+    return _FTS_SUPPORTED
 
 WAL_SIZE_LIMIT = 64 * 1024 * 1024
 """After a checkpoint the -wal file is cut back to at most this size."""
@@ -186,6 +240,16 @@ class Database:
         self.version = 0
         """Goes up after every change of the rows (insert, delete, clear);
         a result that was computed at an older version may be out of date."""
+        self.use_fts = True
+        """Switch: False = never build or use the full-text index (the
+        results are the same, only slower; tests run both ways)."""
+        self.fts_capable = self.fast and self.records and fts_supported()
+        self.fts_upto = 0
+        """Every row with an id up to this one is in the full-text index.
+        Only raised after the chunk is committed, only lowered by ``clear``."""
+        self._fts_created = False
+        self._fts_job = None  # (first id, last id) of the build in progress
+        self._fts_known = {}  # (query, version) -> few enough candidates?
 
         self.db = sqlite3.connect(
             path,
@@ -213,6 +277,13 @@ class Database:
 
         try:
             self.create_schema()
+
+            if self.fts_capable:
+                try:  # an index left by an earlier run is not trusted
+                    self.db.execute(f"DROP TABLE IF EXISTS {fts_mod.TABLE}")
+                    self.db.commit()
+                except sqlite3.Error:
+                    self.fts_capable = False
 
             if self.fast:
                 self.read_db = self._open_read_connection(path)
@@ -253,6 +324,9 @@ class Database:
     def create_schema(self):
         with self.lock:
             self.db.executescript("""
+                -- The full-text index (fts_upto / the "id > ?" branch) relies on
+                -- AUTOINCREMENT never reusing the ids of deleted rows.
+                -- Do not remove AUTOINCREMENT.
                 CREATE TABLE IF NOT EXISTS logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT,
@@ -349,11 +423,18 @@ class Database:
         """Delete every row of one source file (a file that is read again
         replaces its old rows).  Returns the number of rows deleted."""
         with self.lock:
+            self._fts_forget_source(source)
             cur = self.db.execute(
                 "DELETE FROM logs WHERE source = ?", (source,)
             )
             self.db.commit()
             self.version += 1
+
+            if self.fts_upto > 0:
+                # ids above the newest row left are gone from the index too;
+                # a table that reuses ids must index them again
+                left = self.db.execute("SELECT MAX(id) FROM logs").fetchone()[0]
+                self.fts_upto = min(self.fts_upto, left or 0)
 
             return cur.rowcount
 
@@ -419,10 +500,209 @@ class Database:
     def clear(self):
         with self.lock:
             self.db.execute("DELETE FROM logs")
+
+            if self._fts_created and self.fts_capable:
+                self._fts_drop_entries()
+            else:
+                self.fts_upto = 0
+
             self.db.commit()
             self.version += 1
 
+    # ---- full-text index (step 3.8) ------------------------------------
+    #
+    # A pre-filter only (see ``core.filter.fts``): the exact filter still
+    # decides, so a missing, half-built or switched-off index changes the
+    # speed and never the rows.  Built in steps by the loader's helper thread
+    # (``fts_build_step``), after a load; ids above ``fts_upto`` are always
+    # candidates.
+
+    def fts_active(self):
+        """True if an index may be built and used right now."""
+        return self.fts_capable and self.use_fts
+
+    def fts_pending(self):
+        """True if rows are waiting to be indexed."""
+        if not self.fts_active():
+            return False
+
+        try:
+            with self.lock:
+                row = self.db.execute("SELECT MAX(id) FROM logs").fetchone()
+        except sqlite3.Error:
+            return False
+
+        return bool(row and row[0] and row[0] > self.fts_upto)
+
+    def _fts_fail(self, exc, rollback=False):
+        """The index went wrong: stop using it for good (call with the lock
+        held).  The searches go on without it."""
+        log.warning("The full-text index is switched off: %s", exc)
+        self.fts_capable = False
+        self._fts_job = None
+
+        if rollback:
+            try:
+                self.db.rollback()
+            except sqlite3.Error:
+                pass
+
+    def _fts_drop_entries(self):
+        """Empty the index (call with the lock held, inside a transaction)."""
+        try:
+            self.db.execute(
+                f"INSERT INTO {fts_mod.TABLE}({fts_mod.TABLE}) "
+                "VALUES ('delete-all')"
+            )
+        except sqlite3.Error as exc:
+            self._fts_fail(exc)
+
+        self.fts_upto = 0
+        self._fts_job = None
+
+    def _fts_forget_source(self, source):
+        """Take the indexed rows of one source out of the index, before they
+        are deleted (an external-content index needs the old text for it).
+        Call with the lock held."""
+        if not (self._fts_created and self.fts_capable) or self.fts_upto <= 0:
+            return
+
+        table = fts_mod.TABLE
+
+        try:
+            self.db.execute(
+                f"INSERT INTO {table}({table}, rowid, {FTS_COLUMNS}) "
+                f"SELECT 'delete', id, {FTS_COLUMNS} FROM logs "
+                "WHERE source = ? AND id <= ?",
+                (source, self.fts_upto),
+            )
+        except sqlite3.Error as exc:
+            self._fts_fail(exc)
+
+    def fts_build_step(self, chunk=FTS_CHUNK):
+        """Index the next ``chunk`` rows.  Returns True while rows are left
+        (call again), False when the index is complete (or not wanted).  One
+        short transaction under the write lock; never raises."""
+        if not self.fts_active():
+            return False
+
+        try:
+            with self.lock:
+                if not self.fts_active():
+                    return False
+
+                if not self._fts_created:
+                    self.db.execute(FTS_CREATE_SQL)
+                    self.db.commit()
+                    self._fts_created = True
+                    self.fts_upto = 0
+
+                low = self.fts_upto
+                last = self.db.execute("SELECT MAX(id) FROM logs").fetchone()[0]
+
+                if last is None or last <= low:
+                    self._fts_job = None
+                    return False
+
+                if self._fts_job is None:
+                    self._fts_job = (low, last)
+                else:
+                    self._fts_job = (self._fts_job[0], max(self._fts_job[1], last))
+
+                high = self.db.execute(
+                    "SELECT MAX(id) FROM (SELECT id FROM logs WHERE id > ? "
+                    "ORDER BY id LIMIT ?)",
+                    (low, int(chunk)),
+                ).fetchone()[0]
+                table = fts_mod.TABLE
+                self.db.execute(
+                    f"INSERT INTO {table}(rowid, {FTS_COLUMNS}) "
+                    f"SELECT id, {FTS_COLUMNS} FROM logs "
+                    "WHERE id > ? AND id <= ?",
+                    (low, high),
+                )
+                self.db.commit()
+                self.fts_upto = high  # only after the commit
+                more = high < last
+
+                if not more:
+                    self._fts_job = None
+
+                return more
+        except sqlite3.Error as exc:
+            with self.lock:
+                self._fts_fail(exc, rollback=True)
+
+            return False
+
+    def fts_build_all(self, chunk=FTS_CHUNK):
+        """Index everything now (the caller waits); for tests and tools."""
+        while self.fts_build_step(chunk):
+            pass
+
+    def fts_progress(self):
+        """Percent (0-99) of a build that is running over a big stretch of
+        rows, else None (nothing to show)."""
+        job = self._fts_job
+
+        if job is None or job[1] - job[0] < FTS_SHOW_MIN:
+            return None
+
+        low, high = job
+
+        return max(0, min(99, int((self.fts_upto - low) * 100 / (high - low))))
+
+    def _fts_selective(self, query):
+        """Does the index name few enough rows for this query?  Asked once
+        per query and state of the data."""
+        key = (query, self.version)
+        known = self._fts_known.get(key)
+
+        if known is None:
+            limit = fts_mod.MAX_CANDIDATES
+            table = fts_mod.TABLE
+
+            try:
+                _, found = self.read_query(
+                    f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} "
+                    f"WHERE {table} MATCH ? LIMIT ?)",
+                    (query, limit + 1),
+                )
+                known = found[0][0] <= limit
+            except sqlite3.Error:
+                known = False
+
+            if len(self._fts_known) > 64:
+                self._fts_known.clear()
+
+            self._fts_known[key] = known
+
+        return known
+
+    def fts_hint(self):
+        """An ``FtsHint`` for the filter compiler, or None when the index is
+        not there, not wanted, or too far behind to help."""
+        if not (self.fts_active() and self._fts_created):
+            return None
+
+        upto = self.fts_upto
+
+        try:
+            _, found = self.read_query("SELECT MAX(id) FROM logs")
+        except sqlite3.Error:
+            return None
+
+        last = found[0][0] or 0
+
+        if last - upto > FTS_MAX_UNINDEXED:
+            return None
+
+        return fts_mod.FtsHint(upto, self._fts_selective)
+
     def close(self):
+        # First step: a late index step must not log a false "index switched
+        # off" warning after close.
+        self.use_fts = False
         if self.count_db is not None:
             self.interrupt_count()
 

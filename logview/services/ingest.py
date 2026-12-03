@@ -17,6 +17,7 @@ run them on its UI thread.
 """
 
 import io
+import logging
 import os
 import sys
 import threading
@@ -34,6 +35,8 @@ from logview.core.parsers import timestamps
 from logview.core.parsers.base import plain_text_row
 from logview.core.paths import COMPRESSED
 from logview.core.readers import SourceReader, plain_file_encoding, text_stream
+
+log = logging.getLogger(__name__)
 
 BATCH_SIZE = 10000
 """Rows collected before they are written to the database during a load."""
@@ -642,6 +645,77 @@ class Ingest:
         self._current = ""
         self._rows = 0
         self._last_progress = float("-inf")
+        self._index_lock = threading.Lock()
+        self._index_thread = None
+
+    # ---- full-text index (3.8) --------------------------------------------
+
+    def start_indexing(self):
+        """Index the rows the full-text index has not seen yet, on a helper
+        thread, in short steps.  Called after a load and after tail added
+        rows; does nothing when an index thread is already working, when a
+        load is running (the load is not slowed; it calls this again when it
+        ends), when the app is closing or when there is no index here."""
+        fts_active = getattr(self.db, "fts_active", None)
+
+        if (
+            not callable(fts_active)
+            or not fts_active()
+            or self._busy
+            or self.cancel_event.is_set()
+        ):
+            return
+
+        with self._index_lock:
+            thread = self._index_thread
+
+            if thread is not None and thread.is_alive():
+                return
+
+            self._index_thread = threading.Thread(
+                target=self._index_loop, daemon=True, name="logview-fts"
+            )
+            self._index_thread.start()
+
+    def _index_loop(self):
+        built = False
+
+        stalled = 0
+
+        try:
+            while True:
+                before = self.db.fts_upto
+
+                while (
+                    not self.cancel_event.is_set()
+                    and not self._busy
+                    and self.db.fts_build_step()
+                ):
+                    built = True
+
+                stalled = 0 if self.db.fts_upto != before else stalled + 1
+
+                with self._index_lock:
+                    # rows may have come in just now: do not leave them (a
+                    # few rounds without progress end it, whatever the cause)
+                    if (
+                        stalled < 3
+                        and not self.cancel_event.is_set()
+                        and not self._busy
+                        and self.db.fts_pending()
+                    ):
+                        built = True
+                        continue
+
+                    self._index_thread = None
+                    break
+
+            if built:
+                self.db.checkpoint()  # the index's pages out of the WAL file
+        except Exception:
+            log.exception("full-text indexing stopped")
+            with self._index_lock:
+                self._index_thread = None
 
     def cancel(self):
         """Ask running load / tail jobs to stop at their next check, for
@@ -686,6 +760,11 @@ class Ingest:
 
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+
+        indexer = self._index_thread
+
+        if indexer is not None and indexer is not threading.current_thread():
+            indexer.join(timeout)  # a step is short; the app is closing
 
         return not self._busy
 
@@ -812,6 +891,8 @@ class Ingest:
                 with self._state:
                     self._jobs.clear()
                     self._reset_idle()
+
+            self.start_indexing()  # the load is over: index what it wrote
 
     def _reset_idle(self):
         """Back to idle (call with ``_state`` held)."""
@@ -1160,6 +1241,7 @@ class Ingest:
 
             if added:
                 self.schedule(self.on_refresh)
+                self.start_indexing()
 
             time.sleep(TAIL_INTERVAL)
 

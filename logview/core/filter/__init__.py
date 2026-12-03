@@ -56,19 +56,21 @@ class AppFilterEngine:
     def parse(self, expression):
         return _lang.parse(expression)
 
-    def compile(self, expression):
+    def compile(self, expression, fts=None):
+        """``(where, params)``.  ``fts`` (an ``fts.FtsHint``) allows the
+        full-text index as a pre-filter; the rows found are the same."""
         ast = self.parse(expression)
 
         if ast is None:
             return "", []
 
-        return self.compile_node(ast)
+        return self.compile_node(ast, fts)
 
-    def compile_node(self, node):
-        return _lang_sql.compile_node(node)
+    def compile_node(self, node, fts=None):
+        return _lang_sql.compile_node(node, fts)
 
-    def compile_condition(self, node):
-        return _lang_sql.compile_condition(node)
+    def compile_condition(self, node, fts=None):
+        return _lang_sql.compile_condition(node, fts)
 
     def matches(self, ast, row):
         return _lang_match.matches(ast, row)

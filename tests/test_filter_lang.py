@@ -18,7 +18,8 @@ from logview.core.filter import (
     FilterSyntaxError,
     textmatch,
 )
-from logview.core.filter import lang
+from logview.core.filter import fts, lang
+from logview.core import storage
 from logview.services.session import LogSession
 
 E = AppFilterEngine()
@@ -433,15 +434,42 @@ def make_db():
     return conn
 
 
-@pytest.fixture(scope="module")
-def conn():
+class _Db:
+    """The test table plus the pre-filter hint of one mode (see ``conn``)."""
+
+    def __init__(self, c, hint):
+        self.c = c
+        self.hint = hint
+
+    def execute(self, sql, params=()):
+        return self.c.execute(sql, params)
+
+
+@pytest.fixture(scope="module", params=["plain", "fts", "fts_partial"])
+def conn(request):
+    """Every agreement test runs three ways: no index; the full-text index as
+    a pre-filter for every text term (``selective`` always yes); and an index
+    that has seen only the first 9 rows (the rest are always candidates).  The
+    rows found must be the same."""
     c = make_db()
-    yield c
+    hint = None
+
+    if request.param != "plain":
+        c.execute(storage.FTS_CREATE_SQL)
+        upto = 18 if request.param == "fts" else 9
+        c.execute(
+            f"INSERT INTO logs_fts(rowid, {storage.FTS_COLUMNS}) "
+            f"SELECT id, {storage.FTS_COLUMNS} FROM logs WHERE id <= ?", (upto,)
+        )
+        c.commit()
+        hint = fts.FtsHint(upto, lambda query: True)
+
+    yield _Db(c, hint)
     c.close()
 
 
 def sql_ids(conn, text):
-    where, params = E.compile(text)
+    where, params = E.compile(text, fts=conn.hint)
     sql = "SELECT id FROM logs" + (f" WHERE {where}" if where else "")
 
     return {r[0] for r in conn.execute(sql, params)}

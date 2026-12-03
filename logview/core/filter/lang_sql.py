@@ -13,6 +13,7 @@ import operator as _op
 
 from logview.core import levels
 
+from . import fts as fts_mod
 from . import textmatch
 from .timevalue import DATE_GLOB
 from .lang import BARE_COLUMNS, COMPARE_OPS, FIELDS
@@ -98,29 +99,118 @@ def time_condition(op, value):
     )
 
 
-def compile_node(node):
+def _fts_query(columns, needle, fts):
+    """The index query for a text condition, or None when the index cannot
+    or should not be used for it (see ``fts.py``)."""
+    if (
+        fts is None
+        or textmatch.is_unicode_needle(needle)
+        or not set(columns) <= set(fts_mod.INDEXED_COLUMNS)
+    ):
+        return None
+
+    query = fts_mod.match_query(textmatch.fold_needle(needle))
+
+    if query is None or not fts.selective(query):
+        return None
+
+    return query
+
+
+def _with_prefilter(sql, params, query, fts):
+    """``sql`` narrowed to the rows the index names (plus every row it has
+    not seen yet).  The exact ``sql`` still decides, so the rows are the
+    same; only fewer are looked at.  A second ``UNION ALL`` branch lists the
+    unindexed ids (a range of the primary key: empty and free when the index
+    is complete)."""
+    table = fts_mod.TABLE
+
+    return (
+        f"(id IN (SELECT rowid FROM {table} WHERE {table} MATCH ? "
+        f"UNION ALL SELECT id FROM logs WHERE id > ?) AND {sql})",
+        [query, fts.upto, *params],
+    )
+
+
+def _covers(node, fts, memo):
+    """True if the node can only be true for rows the index names (so a
+    prefilter inside it narrows the whole filter).  AND needs one such part,
+    OR needs every branch to have one, NOT never does."""
+    key = id(node)
+
+    if key in memo:
+        return memo[key]
+
     kind = node[0]
 
     if kind == "COND":
-        return compile_condition(node)
+        _, field, operator, pattern = node
+        column = BARE_COLUMNS if field is None else (FIELDS.get(field),)
+        text = field is None or (
+            operator not in COMPARE_OPS
+            and operator != "!="
+            and level_group(column[0], str(pattern)) is None
+        )
+        answer = bool(
+            text and _fts_query(column, str(pattern), fts) is not None
+        )
+    elif kind == "NOT":
+        answer = False
+    elif kind == "AND":
+        left = _covers(node[1], fts, memo)
+        right = _covers(node[2], fts, memo)
+        answer = left or right
+    else:  # OR
+        left = _covers(node[1], fts, memo)
+        right = _covers(node[2], fts, memo)
+        answer = left and right
+
+    memo[key] = answer
+
+    return answer
+
+
+def compile_node(node, fts=None):
+    """``(sql, params)`` of a filter tree.  ``fts`` (an ``FtsHint``) lets text
+    conditions use the full-text index as a pre-filter; the rows are the same
+    with or without it."""
+    memo = {}
+
+    if fts is not None:
+        _covers(node, fts, memo)
+
+    return _node(node, fts, memo)
+
+
+def _node(node, fts, memo):
+    kind = node[0]
+
+    if kind == "COND":
+        return _condition(node, fts)
 
     if kind == "NOT":
-        sql, params = compile_node(node[1])
+        sql, params = _node(node[1], None, memo)  # a negation scans anyway
 
         return f"(NOT {sql})", params
 
-    left_sql, left_params = compile_node(node[1])
-    right_sql, right_params = compile_node(node[2])
+    # an OR is only faster when every branch is: else none of them looks up
+    use = fts if fts is not None and (kind == "AND" or memo.get(id(node))) else None
+    left_sql, left_params = _node(node[1], use, memo)
+    right_sql, right_params = _node(node[2], use, memo)
 
     return f"({left_sql} {kind} {right_sql})", left_params + right_params
 
 
-def compile_condition(node):
+def compile_condition(node, fts=None):
+    return _condition(node, fts)
+
+
+def _condition(node, fts):
     _, field, operator, pattern = node
     pattern = str(pattern)
 
     if field is None:
-        return text_condition(BARE_COLUMNS, pattern, False)
+        return _text(BARE_COLUMNS, pattern, False, fts)
 
     column = FIELDS.get(field)
 
@@ -140,10 +230,22 @@ def compile_condition(node):
         sql, params = (
             f"COALESCE(level, '') COLLATE NOCASE IN ({marks})", list(group)
         )
-    else:
+    elif operator == "!=":
         sql, params = text_condition((column,), pattern, True)
+    else:
+        return _text((column,), pattern, True, fts)
 
     if operator == "!=":
         return f"(NOT {sql})", params
 
     return sql, params
+
+
+def _text(columns, pattern, anchored, fts):
+    sql, params = text_condition(columns, pattern, anchored)
+    query = _fts_query(columns, pattern, fts)
+
+    if query is None:
+        return sql, params
+
+    return _with_prefilter(sql, params, query, fts)

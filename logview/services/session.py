@@ -996,6 +996,14 @@ class LogSession:
             "message": row["message"],
         }
 
+    def index_progress(self):
+        """Percent (0-99) of the full-text index build that is running over a
+        big load, else None.  Never raises."""
+        try:
+            return self.db.fts_progress()
+        except Exception:
+            return None
+
     def interrupt_count(self):
         """Stop a count that is running (its result is ``cancelled``)."""
         self.db.interrupt_count()
@@ -1009,7 +1017,16 @@ class LogSession:
             filter_text = str(filter_text)
 
         try:
-            where, params = self.filters.compile(filter_text)
+            if filter_text.strip() and isinstance(self.filters, AppFilterEngine):
+                # the full-text index (when built) only narrows the rows
+                try:
+                    hint = self.db.fts_hint()
+                except Exception:
+                    hint = None
+
+                where, params = self.filters.compile(filter_text, fts=hint)
+            else:
+                where, params = self.filters.compile(filter_text)
         except (ValueError, TypeError) as exc:
             message = explain_filter_error(exc)
 
