@@ -149,7 +149,7 @@ silently - each changed expectation is named in the commit message.
      the pause - treat as the default unless the user says otherwise.)
    - Tests: bridge with several threads, folder listing, folder -> files, DB emptied at start,
      `search` good/bad filters, architecture rule; NiceGUI smoke test if feasible.
-0b. **4a.1 Explorer-like folder dialog (NEXT, planned 2026-12-03):** keep the in-app dialog
+0b. **4a.1 Explorer-like folder dialog - DONE 2026-12-03 (commit 0f049fd).** Was planned as: keep the in-app dialog
    (a web page cannot open the OS Explorer or see real paths) but make it feel like Explorer:
    address bar you can type into (Enter = go) + clickable breadcrumb segments; quick links on
    the left (drives, Home, Desktop, Documents, Downloads where they exist; on Linux `/`, home,
@@ -159,7 +159,9 @@ silently - each changed expectation is named in the commit message.
    (no second click on the main Open); recently opened folders (in memory, saved in 3.6).
    `browse.Entry` gets a `modified` time (additive). Tests for new helpers; look at it in the
    browser.
-0c. **3.4 Big-log speed (planned 2026-12-03, after 4a.1):** logview only; `logp.py` and the
+0c. **3.4 Big-log speed (NEXT; benchmark part DONE: `tools/bench.py`, run with
+   `.venv\Scripts\python tools\bench.py [--lines N]`; preview the app with launch config
+   `logview-preview` on port 8091 - 8080 may be the user's own instance):** logview only; `logp.py` and the
    dual-run expectations stay as they are (new behaviour behind options that only
    `LogSession.for_app()` turns on).
    - **Benchmark first:** `tools/bench.py` (not a test) generates a synthetic log
@@ -173,11 +175,19 @@ silently - each changed expectation is named in the commit message.
      read-only connection** for searches so a search does not wait for the loader's commits
      (today one connection + one lock: every search queues behind each 5000-row insert).
      The read-only connection is also the base for the SQL tab later (B3).
-   - **Paging (B4):** keyset paging instead of OFFSET (fast at any depth): `search_page(
-     filter, after=cursor, direction, limit)` -> rows + cursors; `count(filter)` separately
-     (runs in the background, the UI shows it when ready). The 10000 cap goes away in the app.
+   - **Paging (B4):** OFFSET/LIMIT pages (benchmark: fast enough, see baseline);
+     `count(filter)` separately (runs in the background, the UI shows it when ready). The
+     10000 cap goes away in the app.
    - **UI:** pager under the grid: Newest / Newer / Older / Oldest, page size (1000 default),
      "rows X-Y of N"; filter change jumps to newest.
+   - **Baseline (2026-12-03, `tools/bench.py`, Windows, Python 3.15.2, SQLite 3.53.4):**
+     1.05M rows (73.6 MB text + 3 MB syslog): load **77 s = 13.6k lines/s** (main weak spot ->
+     3.5), DB 346 MB (~330 B/row), Python peak memory 16.9 MB (same at 200k -> no growth).
+     Search *during* load: median 270 ms, worst **3.4 s** (shared connection + lock -> the read
+     connection + WAL is justified). After load: first page 26 ms, `level=ERROR` 117 ms, text
+     94 ms, source 27 ms, OFFSET 500000 24 ms, COUNT(*) ~60 ms. -> plain OFFSET paging is
+     fast enough here; **keyset paging dropped** (simpler); the real 3.4 needs are the read
+     connection/WAL, removing the 10000 cap with a pager, and showing the true match count.
    - Then re-run the benchmark, record before/after; tune only what the numbers show
      (ingest speed itself is 3.5). Not in 3.4: chart counts (with the chart, Phase 5), SQL
      tab (Phase 5).
