@@ -63,6 +63,14 @@ silently - each changed expectation is named in the commit message.
 
 **Setup:** `py -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt`.
 
+**User feedback (2026-12-03, binding):** "The UI could be more user friendly, fluent - and the
+filters... none is gonna remember by heart or find it very comfortable to write them, but it's a
+nice option." -> Typed filter language = power-user option only. Filtering must work by
+clicking: level chips, file chips, time range pickers, right-click a cell -> "Show only this" /
+"Hide this" / "Show from here", saved filters as one-click chips. Every click-built filter is
+shown as text in the filter box (so users learn the syntax by seeing it). Plus a general
+UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, after 3.3b.
+
 **User goals (2026-12-03, binding for all later steps):**
 - **Robust and no lag with big logs.** Rows live in SQLite, never all in memory or in the
   browser; the grid pages from the database; loading runs in the background and the screen
@@ -298,6 +306,24 @@ silently - each changed expectation is named in the commit message.
        `crit:`, `emerg:`, `alert:` recognised as levels
        **Split (2026-12-03): 3.3a filter language (core), 3.3b quick / saved / combined
        filters, history and context lines (UI + storage of saved filters).**
+       **3.3b plan (orchestrator defaults; shaped by the user feedback "nobody remembers filter
+       syntax"):** a filter bar above the grid, all click-driven:
+       - Level chips (one per level present, with counts; click toggles; default all on).
+       - File chips (one per open file, toggle) - replaces typing source=.
+       - Time range: From / To fields (same formats as Jump to time) + quick buttons
+         "last 15 min / 1 h / 24 h" relative to the newest row.
+       - Right-click a cell (level, file, message word / selection, time): "Show only this",
+         "Hide this", "Show from this time", "Show until this time".
+       - The text box stays for typed filters; chips + box combine with AND; a small line
+         under the bar shows the combined filter as text (learn by seeing); "Clear filters".
+       - Saved filters: "Save" names the current combination; saved ones appear as chips;
+         click = apply, shift/ctrl-click = combine (AND), menu: OR / NOT / rename / delete.
+         Stored per user in the app data folder (JSON, plain), not in the log DB.
+       - History: last 20 applied filters in a dropdown on the box.
+       - Context lines: "Show N lines around matches" (0/2/5/10) - matching rows bold, the
+         others dimmed; built via SQL on id ranges per file (records mode line numbers).
+       Split if big: 3.3b1 chips + time range + right-click + combined text; 3.3b2 saved
+       filters + history; 3.3b3 context lines.
        **3.3a plan (orchestrator defaults, full-auto):**
        - Switch: the new language is used when the session runs in app mode (same switch as
          records, `LogSession.for_app()`); the old `FilterParser`/`FilterEngine` behaviour stays
@@ -325,6 +351,10 @@ silently - each changed expectation is named in the commit message.
          the filter box (existing error path) and keeps the old result.
        - Update the filter hint examples (they are tested to compile) to show NOT and an
          unquoted IP:port.
+       - Decided while building/reviewing: bare words search time, level, source and message
+         (as before - JSON levels are not in the message); `level=FOO` (unknown) is allowed
+         (plugins), only comparisons reject unknown levels; `field:value` kept as an alias of
+         `=` from the old syntax, so `line:42` / `file:///x` are field terms, not text.
    3.4 storage: paging + total count (B4), chart counts via SQL GROUP BY, read-only
        connection for SQL console (B3), stale DB / per-session DB (B7)
    3.5 ingest: no duplicates (B1, B14), working cancel, rotation detection, partial-line
