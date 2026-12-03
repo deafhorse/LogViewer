@@ -166,3 +166,51 @@ def test_level_style_js_is_one_valid_expression():
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "red"
+
+
+def test_remember_folder_newest_first_no_duplicates_capped():
+    recent = []
+
+    for name in ["a", "b", "c", "a"]:
+        recent = logic.remember_folder(recent, name)
+
+    assert recent == ["a", "c", "b"]
+    assert logic.remember_folder(recent, "") == recent
+    assert logic.remember_folder(recent, "  ") == recent
+
+    many = []
+
+    for i in range(20):
+        many = logic.remember_folder(many, f"f{i}")
+
+    assert len(many) == logic.MAX_RECENT_FOLDERS
+    assert many[0] == "f19"
+
+
+def test_recent_folders_shared_list_returns_copy():
+    before = logic.recent_folders()
+
+    try:
+        logic.add_recent_folder("/some/where")
+        got = logic.recent_folders()
+        assert got[0] == "/some/where"
+        got.clear()  # must not clear the shared list
+        assert logic.recent_folders()[0] == "/some/where"
+    finally:
+        logic._recent_folders[:] = before
+
+
+def test_start_folder_order(tmp_path):
+    typed = tmp_path / "typed"
+    recent = tmp_path / "recent"
+    home = tmp_path / "home"
+
+    for d in (typed, recent, home):
+        d.mkdir()
+
+    gone = str(tmp_path / "gone")
+
+    assert logic.start_folder(str(typed), [str(recent)], str(home)) == str(typed)
+    assert logic.start_folder("", [gone, str(recent)], str(home)) == str(recent)
+    assert logic.start_folder(gone, [], str(home)) == str(home)
+    assert logic.start_folder("", [], gone) == ""

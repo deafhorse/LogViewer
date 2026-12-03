@@ -6,11 +6,13 @@ Only the file system is listed here; file contents are never read.  Problems
 come back as ``BrowseError`` whose text says what happened and what to do.
 """
 
+import fnmatch
 import os
 import string
 import sys
+from datetime import datetime
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 class BrowseError(Exception):
@@ -26,6 +28,7 @@ class Entry:
     path: str
     is_dir: bool
     size: int | None = None
+    modified: float | None = None  # seconds since the epoch; None if unknown
 
 
 def roots():
@@ -65,6 +68,136 @@ def roots():
         result.append(Entry(str(home), str(home), True))
 
     return result
+
+
+def format_size(size):
+    """Human-readable size: ``512 B``, ``1.5 KB``, ``3.0 MB``, ``2.1 GB``.
+    None (unknown) gives an empty text."""
+    if size is None:
+        return ""
+
+    if size < 1024:
+        return f"{size} B"
+
+    value = float(size)
+
+    for unit in ("KB", "MB", "GB"):
+        value /= 1024
+
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}"
+
+    return f"{size} B"  # not reached
+
+
+def format_modified(epoch):
+    """``YYYY-MM-DD HH:MM`` in local time; empty text when unknown."""
+    if epoch is None:
+        return ""
+
+    try:
+        return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def name_filter_matches(name, pattern):
+    """Case-insensitive glob match of a file name (``*.log``).  An empty
+    pattern matches everything; a pattern without wildcard characters is
+    taken as 'contains' so that typing ``asterisk`` also works."""
+    pattern = (pattern or "").strip()
+
+    if not pattern:
+        return True
+
+    if not any(c in pattern for c in "*?["):
+        pattern = f"*{pattern}*"
+
+    return fnmatch.fnmatchcase(name.casefold(), pattern.casefold())
+
+
+def filter_entries(entries, pattern):
+    """Folders always stay; files are kept when their name matches."""
+    return [e for e in entries if e.is_dir or name_filter_matches(e.name, pattern)]
+
+
+def _is_windows_path(text):
+    return (
+        "\\" in text
+        or (len(text) >= 2 and text[1] == ":" and text[0].isalpha())
+    )
+
+
+def breadcrumbs(path):
+    """Clickable parts of a path as ``[(label, full_path), ...]`` from the top
+    down.  Works for Windows (``C:\\Users\\me``) and POSIX (``/var/log``)
+    paths whichever system the program runs on."""
+    text = (path or "").strip()
+
+    if not text:
+        return []
+
+    if _is_windows_path(text):
+        pure = PureWindowsPath(text)
+    else:
+        pure = PurePosixPath(text)
+
+    parts = pure.parts
+    crumbs = []
+
+    for i, part in enumerate(parts):
+        crumbs.append((part, str(type(pure)(*parts[: i + 1]))))
+
+    return crumbs
+
+
+def quick_links(home=None, platform=None, environ=None):
+    """Shortcut places for the dialog as ``[Entry, ...]``: Home, Desktop,
+    Documents, Downloads (only those that exist) and on Linux ``/var/log``.
+    Drives / ``/`` come from ``roots()``.  ``home``, ``platform`` and
+    ``environ`` are parameters so tests can fake them."""
+    platform = platform or sys.platform
+    environ = os.environ if environ is None else environ
+
+    if home is None:
+        try:
+            home = Path.home()
+        except (RuntimeError, KeyError, OSError):
+            return []
+
+    home = Path(home)
+    found = []
+    seen = set()
+
+    def add(name, folder):
+        try:
+            if not folder.is_dir():
+                return
+        except OSError:
+            return
+
+        key = os.path.normcase(str(folder))
+
+        if key in seen:
+            return
+
+        seen.add(key)
+        found.append(Entry(name, str(folder), True))
+
+    add("Home", home)
+
+    onedrive = environ.get("OneDrive") if platform == "win32" else None
+
+    for name in ("Desktop", "Documents", "Downloads"):
+        add(name, home / name)
+
+        if onedrive:  # Desktop / Documents redirected into OneDrive
+            add(f"{name} (OneDrive)", Path(onedrive) / name)
+
+    if platform != "win32":
+        add("/var/log", Path("/var/log"))
+
+    return found
 
 
 def _denied(path):
@@ -135,8 +268,13 @@ def list_dir(path):
 
         full = os.path.join(os.fspath(path), child.name)
 
+        try:
+            modified = child.stat().st_mtime
+        except (OSError, OverflowError, ValueError):
+            modified = None
+
         if is_dir:
-            folders.append(Entry(child.name, full, True))
+            folders.append(Entry(child.name, full, True, None, modified))
             continue
 
         try:
@@ -144,7 +282,7 @@ def list_dir(path):
         except OSError:
             size = None
 
-        files.append(Entry(child.name, full, False, size))
+        files.append(Entry(child.name, full, False, size, modified))
 
     def key(entry):
         return (entry.name.casefold(), entry.name)

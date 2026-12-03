@@ -95,6 +95,55 @@ def limit_entries(entries, cap=MAX_LISTED_ENTRIES):
     return entries[:cap], max(0, len(entries) - cap)
 
 
+MAX_RECENT_FOLDERS = 8
+"""How many recently opened folders the browse dialog remembers."""
+
+_recent_folders = []  # in memory for this app process only (saved in step 3.6)
+
+
+def remember_folder(recent, path, cap=MAX_RECENT_FOLDERS):
+    """New "recent" list: ``path`` first, no duplicates, at most ``cap``."""
+    path = (path or "").strip()
+
+    if not path:
+        return list(recent)
+
+    key = path.casefold() if sys.platform == "win32" else path
+    kept = [
+        p for p in recent
+        if (p.casefold() if sys.platform == "win32" else p) != key
+    ]
+
+    return ([path] + kept)[:cap]
+
+
+def add_recent_folder(path):
+    """Remember a folder opened by the user (shared by all tabs)."""
+    _recent_folders[:] = remember_folder(_recent_folders, path)
+
+
+def recent_folders():
+    """The remembered folders, newest first (a copy)."""
+    return list(_recent_folders)
+
+
+def start_folder(typed_folder, recent, home):
+    """Where the browse dialog opens: the folder of the typed path if it
+    exists, else the newest recent folder that still exists, else Home, else
+    "" (nothing)."""
+    for candidate in [typed_folder, *recent, home]:
+        if not candidate:
+            continue
+
+        try:
+            if Path(candidate).is_dir():
+                return str(candidate)
+        except (OSError, ValueError):
+            continue
+
+    return ""
+
+
 def grid_rows(rows):
     """Rows for the grid: only what the four columns and the row id need."""
     return [

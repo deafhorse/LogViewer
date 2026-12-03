@@ -141,3 +141,113 @@ def test_roots_use_listdrives_when_available(monkeypatch):
     monkeypatch.setattr(browse.sys, "platform", "win32")
     monkeypatch.setattr(browse.os, "listdrives", lambda: ["C:\\", "D:\\"], raising=False)
     assert [e.path for e in browse.roots()] == ["C:\\", "D:\\"]
+
+
+# ---- Explorer-style helpers (step 4a.1) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "size, expected",
+    [
+        (None, ""),
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1024, "1.0 KB"),
+        (1536, "1.5 KB"),
+        (5 * 1024 * 1024, "5.0 MB"),
+        (3 * 1024**3, "3.0 GB"),
+        (5000 * 1024**3, "5000.0 GB"),
+    ],
+)
+def test_format_size(size, expected):
+    assert browse.format_size(size) == expected
+
+
+def test_format_modified():
+    import time
+
+    epoch = time.mktime((2026, 3, 4, 5, 6, 7, 0, 0, -1))
+    assert browse.format_modified(epoch) == "2026-03-04 05:06"
+    assert browse.format_modified(None) == ""
+    assert browse.format_modified(1e30) == ""
+
+
+def test_list_dir_has_modified_for_files_and_folders(tmp_path):
+    _make_tree(tmp_path)
+    entries = browse.list_dir(tmp_path)
+
+    assert all(isinstance(e.modified, float) for e in entries)
+
+
+@pytest.mark.parametrize(
+    "name, pattern, expected",
+    [
+        ("a.log", "", True),
+        ("a.log", "*.log", True),
+        ("A.LOG", "*.log", True),
+        ("a.txt", "*.log", False),
+        ("asterisk.log", "aster", True),  # no wildcard = contains
+        ("syslog.log", "aster", False),
+        ("a1.log", "a?.log", True),
+    ],
+)
+def test_name_filter_matches(name, pattern, expected):
+    assert browse.name_filter_matches(name, pattern) is expected
+
+
+def test_filter_entries_keeps_folders(tmp_path):
+    _make_tree(tmp_path)
+    names = [e.name for e in browse.filter_entries(browse.list_dir(tmp_path), "*.log")]
+
+    assert names == ["Alpha", "beta", "gamma", "Apple.log", "zeta.log"]
+
+
+def test_breadcrumbs_windows():
+    assert browse.breadcrumbs("C:\\Users\\me\\logs") == [
+        ("C:\\", "C:\\"),
+        ("Users", "C:\\Users"),
+        ("me", "C:\\Users\\me"),
+        ("logs", "C:\\Users\\me\\logs"),
+    ]
+    assert browse.breadcrumbs("D:\\") == [("D:\\", "D:\\")]
+
+
+def test_breadcrumbs_posix():
+    assert browse.breadcrumbs("/var/log/asterisk") == [
+        ("/", "/"),
+        ("var", "/var"),
+        ("log", "/var/log"),
+        ("asterisk", "/var/log/asterisk"),
+    ]
+    assert browse.breadcrumbs("/") == [("/", "/")]
+    assert browse.breadcrumbs("") == []
+
+
+def test_quick_links_only_existing_folders(tmp_path):
+    (tmp_path / "Desktop").mkdir()
+    (tmp_path / "Downloads").mkdir()
+    (tmp_path / "Documents").write_text("a file, not a folder")
+
+    links = browse.quick_links(home=tmp_path, platform="win32", environ={})
+
+    assert [e.name for e in links] == ["Home", "Desktop", "Downloads"]
+    assert links[0].path == str(tmp_path)
+    assert all(e.is_dir for e in links)
+
+
+def test_quick_links_onedrive_redirect(tmp_path):
+    home = tmp_path / "home"
+    one = tmp_path / "OneDrive"
+    home.mkdir()
+    (one / "Desktop").mkdir(parents=True)
+
+    links = browse.quick_links(home=home, platform="win32", environ={"OneDrive": str(one)})
+
+    assert [e.name for e in links] == ["Home", "Desktop (OneDrive)"]
+
+
+def test_quick_links_linux_has_no_onedrive(tmp_path):
+    (tmp_path / "Desktop").mkdir()
+    links = browse.quick_links(home=tmp_path, platform="linux", environ={"OneDrive": "x"})
+
+    assert [e.name for e in links][:2] == ["Home", "Desktop"]

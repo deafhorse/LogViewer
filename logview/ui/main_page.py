@@ -76,7 +76,7 @@ class MainPage:
                     .on("keydown.enter", self.open_path)
                     .mark("path")
                 )
-                ui.button("Browse...", on_click=self.browse_clicked).props("dense")
+                ui.button("Browse...", on_click=self.browse_clicked).props("dense").mark("browse")
                 self.parser_select = ui.select(
                     self.session.parsers.names(),
                     value=DEFAULT_PARSER,
@@ -224,10 +224,15 @@ class MainPage:
         elif kind != "folder":
             start = ""
 
+        start = await run.io_bound(
+            logic.start_folder, start, logic.recent_folders(), str(Path.home())
+        )
+
         chosen = await FolderBrowser().pick(start)
 
         if chosen:
             self.path_input.set_value(chosen)
+            await self.open_path()  # same checks as the Open button
 
     async def open_path(self, _event=None):
         kind, path = await run.io_bound(logic.classify_path, self.path_input.value)
@@ -243,6 +248,7 @@ class MainPage:
             return
 
         if kind == "file":
+            logic.add_recent_folder(str(Path(path).parent))
             self.start_load([path])
             return
 
@@ -253,6 +259,7 @@ class MainPage:
             )
             return
 
+        logic.add_recent_folder(path)
         self.set_status(f"Looking for files in {path} ...")
 
         try:

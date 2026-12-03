@@ -6,6 +6,12 @@
       "runtimeExecutable": "D:\\claude_code\\LogViewer Project\\.venv\\Scripts\\python.exe",
       "runtimeArgs": ["-m", "logview", "--no-browser", "--port", "8080"],
       "port": 8080
+    },
+    {
+      "name": "logview-preview",
+      "runtimeExecutable": "D:\\claude_code\\LogViewer Project\\.venv\\Scripts\\python.exe",
+      "runtimeArgs": ["-c", "import os, sys, tempfile, runpy; d = tempfile.mkdtemp(prefix='logview-preview-'); os.environ['USERPROFILE'] = d; os.environ['HOME'] = d; sys.argv = ['logview', '--no-browser', '--port', '8091']; runpy.run_module('logview', run_name='__main__', alter_sys=True)"],
+      "port": 8091
     }
   ]
 }

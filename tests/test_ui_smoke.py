@@ -26,6 +26,7 @@ from nicegui.testing.user import User  # noqa: E402
 
 from logview.services.events import EventHub  # noqa: E402
 from logview.services.session import LogSession  # noqa: E402
+from logview.ui import logic  # noqa: E402
 from logview.ui.main_page import register_pages  # noqa: E402
 
 DATA = Path(__file__).resolve().parent / "data"
@@ -84,6 +85,15 @@ def label_text(user, marker):
 
 
 async def scenario(app_dir):
+    saved_recent = logic.recent_folders()
+
+    try:
+        await _scenario(app_dir)
+    finally:
+        logic._recent_folders[:] = saved_recent
+
+
+async def _scenario(app_dir):
     async with simulated_app(app_dir) as (user, hub, session):
         await user.open("/")
         await user.should_see("Browse...")
@@ -132,6 +142,28 @@ async def scenario(app_dir):
         assert await wait_for(lambda: len(grid_rows(user)) == 0)
         assert session.ingest.sources == []
         assert "0 files open" in label_text(user, "status")
+
+        # the Explorer-style dialog: type a folder, double click a file
+        user.find(marker="path").clear()
+        user.find(marker="browse").click()
+        await user.should_see(marker="fb-address")
+        user.find(marker="fb-address").clear()
+        user.find(marker="fb-address").type(str(DATA)).trigger("keydown.enter")
+
+        def dialog_rows():
+            return next(iter(user.find(marker="fb-table").elements)).rows
+
+        assert await wait_for(lambda: len(dialog_rows()) == len(list(DATA.iterdir())))
+        row = next(r for r in dialog_rows() if r["name"] == "syslog.log")
+        assert row["is_dir"] is False and row["size"] and row["modified"]
+
+        user.find(marker="fb-filter").type("*.txt")
+        assert await wait_for(lambda: [r["name"] for r in dialog_rows()] == ["mixed.txt"])
+
+        user.find(marker="fb-table").trigger("rowDblclick", row)
+        assert await wait_for(lambda: len(session.ingest.sources) == 1)
+        assert session.ingest.sources[0].endswith("syslog.log")
+        assert logic.recent_folders()[0] == str(DATA)
 
 
 
