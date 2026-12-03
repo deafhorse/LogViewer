@@ -44,7 +44,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1307 tests, about 25 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1344 tests, about 30 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -215,7 +215,10 @@ silently - each changed expectation is named in the commit message.
    the browser. Needs a check of NiceGUI 4.1 support for a server-side datasource (JS
    `getRows` -> server event -> rows back); if impossible without new packages, stop and
    report.
-0e. **3.5 Ingest, split in two steps (NEXT: 3.5a; planned 2026-12-03):**
+0e. **3.5 Ingest, split in two steps. 3.5a DONE 2026-12-03 (commit bbad86b, reviewed):**
+   1M lines load alone 10.2 s (was 14.0 s; old "45-77 s" was mostly tracemalloc overhead in
+   bench - use `tools\bench.py --no-trace` for real numbers); Ingest = one worker + job
+   queue, busy/progress for all tabs, Cancel. **NEXT: 3.5b.** Plan was:
    - **3.5a Speed + busy state.** Measure first: profile a 200k-line bench load (cProfile,
      report the top costs: reading/decoding, Auto Detect per line, regexes, timestamp
      normalisation, executemany/commit). Then fix what dominates, e.g. detect the format once
@@ -227,7 +230,19 @@ silently - each changed expectation is named in the commit message.
      tab throttles and shows progress, and a working **Cancel** button (cancel flag cleared for
      the next load; the partially loaded file is marked as such; no saved position for
      unfinished files).
-   - **3.5b Correctness:** no duplicate rows when the same file is opened again or on reload
+   - **3.5b Correctness:** **one bad line must never abort a file** (found in 3.5a: a line
+     starting with `ſ` + `ep  2 10:15:03 ...` matches the case-insensitive syslog regex and
+     `_MONTH_NUMBER["ſep"]` raises KeyError -> whole file fails; pre-existing in logp.py too ->
+     split the dual-run expectation): catch per-line parser errors, store the line as an INFO
+     row without time, count them, report "N lines could not be read" once per file. Known
+     crash inputs (3.5a review, all pre-existing): `ſep` in syslog/text/Asterisk/JSON times
+     (fix: `_MONTH_NUMBER.get`); JSON values SQLite cannot store abort the whole *batch*
+     (`{"time": {"a":1}}` / `[1]` ProgrammingError, `{"time": 99999999999999999999}`
+     OverflowError, `{"msg": "\ud800"}` UnicodeEncodeError) -> keep timestamp only if str /
+     64-bit int / float, else str() or None; encode text with errors="replace"; insert must not
+     lose a batch because of one row. Also: a cut (cancelled) file has no saved position, so a
+     later tail() would re-read it from 0 -> duplicates (with B1/B14). Name the dual-run
+     split: rows kept from a file that fails mid-way now depend on the 0.5 s flush. No duplicate rows when the same file is opened again or on reload
      (B1, B14); `LogSession.close` waits for worker threads; partial last line kept in a
      buffer until its newline arrives (for tail later); BOM / encoding detection (UTF-8 with
      BOM, UTF-16 LE/BE BOM, fallback with replacement characters - never crash) (B10, B11);
