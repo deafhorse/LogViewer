@@ -97,6 +97,43 @@ def render_file_chips(row, groups, chips, on_toggle):
             ).classes("text-xs text-gray-500")
 
 
+def render_missing_files(column, missing, on_remove):
+    """Draw the Open Files entries whose file is gone from disk (phase #7).
+
+    ``missing`` is a list of stored paths whose cached rows are still shown.
+    Each gets a plain name, the badge "Missing on disk (cached)" and a small
+    Remove button; ``on_remove(path)`` is called on a click.
+    """
+    column.clear()
+    paths = [str(path) for path in missing]
+    labels = filter_logic.file_labels(paths)
+
+    with column:
+        for path in paths:
+            label = labels.get(path, path)
+
+            with ui.row().classes("w-full items-center no-wrap gap-1"):
+                ui.label(label).classes(
+                    "text-xs text-gray-800 truncate grow"
+                ).tooltip(path)
+                (
+                    ui.badge("Missing on disk (cached)")
+                    .props("color=orange")
+                    .mark(f"file-missing-{filter_logic.marker_name(label)}")
+                )
+                (
+                    ui.button(
+                        "Remove",
+                        on_click=lambda value=path: on_remove(value),
+                    )
+                    .props("dense flat no-caps color=negative")
+                    .mark(f"remove-missing-{filter_logic.marker_name(label)}")
+                    .tooltip("Remove this file and its cached rows from the workspace")
+                )
+
+    column.set_visibility(bool(paths))
+
+
 def render_extra_chips(row, extras, on_remove):
     """Draw the ready filter pieces made by right-click choices."""
     row.clear()

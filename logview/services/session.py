@@ -45,9 +45,12 @@ from logview.core.storage import Database
 from logview.services.ingest import DEFAULT_PARSER, Ingest
 from logview.services.workspace import (
     MAX_SOURCES,
+    STATUS_MISSING,
     WorkspaceSource,
     WorkspaceState,
     WorkspaceStore,
+    check_source_status,
+    check_sources,
 )
 
 FILTER_EXAMPLE = "level=ERROR AND source=*asterisk*"
@@ -594,6 +597,209 @@ class LogSession:
         """A copy of the source snapshots of the active Workspace."""
         with self._workspace_lock:
             return list(self.workspace_state.sources)
+
+    def check_workspace_sources(self):
+        """Ask the disk about every open source of the Workspace (phase #7).
+
+        Returns one ``SourceStatus`` per source - ``"unchanged"``, ``"changed"``
+        or ``"missing"`` - in the open order.  Only file metadata is read;
+        nothing is loaded, deleted or written, and no problem raises.  Call it
+        through ``run.io_bound`` so a slow disk never freezes the page.
+        """
+        if self.workspace is None:
+            return []
+
+        return check_sources(self.workspace_sources())
+
+    def _workspace_entry(self, path):
+        """The Workspace snapshot of ``path`` (same file in any spelling)."""
+        key = _source_key(path)
+
+        with self._workspace_lock:
+            for entry in self.workspace_state.sources:
+                if _source_key(entry.path) == key:
+                    return entry
+
+        return None
+
+    def _listed_source(self, path):
+        """The source list's own spelling of ``path``, or None."""
+        key = _source_key(path)
+
+        for source in list(self.ingest.sources):
+            if _source_key(source) == key:
+                return source
+
+        return None
+
+    def _invalidate_context_caches(self):
+        """Forget the remembered match lists and context sets (data changed)."""
+        with self._ctx_lock:
+            self._ctx_cache.clear()
+            self._ctx_sets.clear()
+
+    def _notify_refresh(self):
+        """Tell every open tab that rows changed (the page marks its counts
+        and chip facets dirty; it never touches a widget from here)."""
+        on_refresh = getattr(self.ingest, "on_refresh", None)
+
+        if callable(on_refresh):
+            try:
+                on_refresh()
+            except Exception:
+                pass  # a broken callback must not lose the change
+
+    def reload_sources(self, paths):
+        """Read named open sources again and replace only their rows.
+
+        For every path that is open: the source's old rows are deleted (the
+        Log Store keeps its full-text index consistent, see
+        ``Database.delete_source``), the file is parsed again with the parser
+        remembered in the Workspace, its new end position is saved for tail,
+        and its ``size`` / ``mtime_ns`` snapshot is refreshed and written to
+        ``workspace.json``.  Rows of every other source are left untouched.
+
+        This runs in the caller's thread (use ``run.io_bound`` from a page);
+        it never raises.  A file that cannot be read is skipped and keeps its
+        old snapshot, so a later check still offers it.  Nothing is done while
+        a load is running (the loader owns the file list then) or after the
+        session started closing.  Returns the paths that were reloaded.
+        """
+        if isinstance(paths, (str, os.PathLike)):
+            paths = [paths]
+
+        wanted = {
+            _source_key(path)
+            for path in (paths or [])
+            if isinstance(path, (str, os.PathLike)) and str(path)
+        }
+
+        if not wanted or self.ingest.busy or self.ingest.cancel_event.is_set():
+            return []
+
+        entries = []
+
+        for entry in self.workspace_sources():
+            if _source_key(entry.path) in wanted:
+                entries.append(entry)
+                wanted.discard(_source_key(entry.path))
+
+        # A plain session (no Workspace file) still knows its sources.
+        for source in list(self.ingest.sources):
+            key = _source_key(source)
+
+            if key in wanted:
+                parser = self.ingest.parsers.get(source, DEFAULT_PARSER)
+                entries.append(WorkspaceSource(str(source), parser))
+                wanted.discard(key)
+
+        reloaded = []
+
+        for entry in entries:
+            source = self._listed_source(entry.path) or entry.path
+
+            if check_source_status(entry).status == STATUS_MISSING:
+                continue
+
+            parser = entry.parser or self.ingest.parsers.get(source, DEFAULT_PARSER)
+            self.ingest.parsers[source] = parser
+
+            if self._listed_source(source) is None:
+                self.ingest.sources.append(source)
+
+            # _load_file deletes the old rows of a source it has seen; make
+            # sure rows left by an earlier run are replaced too, never added.
+            self.ingest._seen.add(source)
+            written = [0, 0, 0]
+
+            try:
+                cut = self.ingest._load_file(source, written)
+            except Exception:
+                continue  # unreadable now: keep the snapshot for a retry
+
+            if cut:
+                continue
+
+            self.ingest._cut.discard(source)
+            self.ingest.save_position(source)
+            self._note_source(source, parser)
+            reloaded.append(source)
+
+        if reloaded:
+            self.save_workspace()
+            self._invalidate_context_caches()
+            self._notify_refresh()
+            self.ingest.start_indexing()
+
+        return reloaded
+
+    def remove_source(self, path):
+        """Forget one open source completely.
+
+        Its rows leave the Log Store (and its full-text index), and its entry
+        leaves the loader's source list / parser map / seen set, the tail
+        positions and the Workspace; ``workspace.json`` is saved.  Every
+        other source and the active filter stay as they are.  Returns True
+        when the source was open.  Never raises.
+
+        Nothing is done while a load is running (the loader owns the source
+        list then).
+        """
+        key = _source_key(path)
+        entry = self._workspace_entry(path)
+        source = entry.path if entry is not None else self._listed_source(path)
+
+        if source is None:
+            return False
+
+        if self.ingest.busy or self.ingest.cancel_event.is_set():
+            return False
+
+        with self.ingest._io_lock:
+            self.db.delete_source(source)
+
+            with self.ingest._state:
+                self.ingest.sources[:] = [
+                    listed
+                    for listed in self.ingest.sources
+                    if _source_key(listed) != key
+                ]
+
+                for mapping in (
+                    self.ingest.parsers,
+                    self.ingest.positions,
+                    self.ingest.line_counts,
+                ):
+                    for listed in [
+                        name for name in mapping if _source_key(name) == key
+                    ]:
+                        mapping.pop(listed, None)
+
+                self.ingest._seen = {
+                    listed for listed in self.ingest._seen if _source_key(listed) != key
+                }
+                self.ingest._cut = {
+                    listed for listed in self.ingest._cut if _source_key(listed) != key
+                }
+                self.ingest._loaded_lines.pop(source, None)
+                self.ingest._pending.pop(source, None)
+
+            self.ingest.reader_end_forget(source)
+
+        if self.workspace is not None:
+            with self._workspace_lock:
+                self.workspace_state.sources = [
+                    entry
+                    for entry in self.workspace_state.sources
+                    if _source_key(entry.path) != key
+                ]
+
+            self.save_workspace()
+
+        self._invalidate_context_caches()
+        self._notify_refresh()
+
+        return True
 
     def save_workspace(self, state=None, stamp=None):
         """Persist the current (or the given) Workspace state.  Never raises;

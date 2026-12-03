@@ -35,6 +35,11 @@ class Sidebar:
                     .classes("w-full items-start gap-1")
                     .mark("file-row")
                 )
+                # sources whose file is gone but whose cached rows are still
+                # shown (phase #7): a badge and a Remove button each
+                self.missing_row = (
+                    ui.column().classes("w-full gap-1").mark("missing-files")
+                )
 
             self.saved_filters_panel = self.add_panel("saved-filters", "Saved Filters")
 

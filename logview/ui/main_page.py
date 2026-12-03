@@ -34,7 +34,11 @@ from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES, ORDERS
 from logview.services.settings import SettingsStore
-from logview.services.workspace import WorkspaceState
+from logview.services.workspace import (
+    STATUS_CHANGED,
+    STATUS_MISSING,
+    WorkspaceState,
+)
 from logview.ui import chips, filter_logic, logic, native_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
@@ -118,6 +122,11 @@ class MainPage:
         # time; rapid clicks only mark it dirty and the loop saves the latest
         self._ws_dirty = False
         self._ws_task = None
+        # the open sources checked against the disk when a Workspace resumes
+        # (phase #7): "unchanged", "changed" or "missing"
+        self.source_statuses = []
+        self.missing_sources = []  # [WorkspaceSource] shown in the sidebar
+        self._stale_dismissed = False
 
     @property
     def saved_active(self):
@@ -178,6 +187,9 @@ class MainPage:
                 with ui.column().classes("grow gap-0 h-full").style(
                     "min-width: 0; min-height: 0;"
                 ):
+                    # the non-blocking banner for files changed while closed
+                    self.build_stale_banner()
+
                     # zone 3: maximised log grid
                     self.log_grid.build()
                     self.log_grid.element.style(
@@ -223,6 +235,7 @@ class MainPage:
         self.jump_input = self.toolbar.jump_input
         self.rows_label = self.toolbar.rows_label
         self.file_row = self.sidebar.file_row
+        self.missing_row = self.sidebar.missing_row
         self.saved_row = self.sidebar.saved_row
         self.saved_panel.bind(self.saved_row, self.history_menu)
 
@@ -258,6 +271,42 @@ class MainPage:
 
         ui.timer(0.2, self.tick)
         self._count_dirty = True  # count whatever is already loaded (second tab)
+
+    def build_stale_banner(self):
+        """The banner above the grid for files changed while the app was
+        closed (phase #7).  Built once and hidden; shown when the disk check
+        finds changes, so resumed rows are never held back by it."""
+        self.stale_banner = (
+            ui.column()
+            .classes("w-full gap-0 px-2 py-1 border-b bg-amber-50")
+            .mark("stale-banner")
+        )
+
+        with self.stale_banner:
+            with ui.row().classes("w-full items-center no-wrap gap-2"):
+                self.stale_label = (
+                    ui.label("")
+                    .classes("text-sm text-gray-800 grow")
+                    .mark("stale-text")
+                )
+                (
+                    ui.button(
+                        "Reload changed files",
+                        icon="refresh",
+                        on_click=self.reload_changed_clicked,
+                    )
+                    .props("dense no-caps")
+                    .mark("reload-changed")
+                    .tooltip("Read the changed files again and replace their rows")
+                )
+                (
+                    ui.button("Dismiss", on_click=self.dismiss_stale_clicked)
+                    .props("dense flat no-caps")
+                    .mark("dismiss-stale")
+                    .tooltip("Keep looking at the cached rows for now")
+                )
+
+        self.stale_banner.set_visibility(False)
 
     def close(self):
         """The tab went away: keep the latest filter bar, give back the mailbox."""
@@ -375,9 +424,121 @@ class MainPage:
             )
 
     async def resume_workspace(self):
-        """Read the Global Library, then show the resumed Workspace at once."""
+        """Read the Global Library, then show the resumed Workspace at once.
+
+        Only after the rows are on screen is the disk asked which files
+        changed; that check runs off the event loop, so a slow disk never
+        delays the resumed view."""
         await self.reload_saved()
         await self.apply_filter()
+        await self.check_resumed_sources()
+
+    async def check_resumed_sources(self):
+        """Ask the disk about the open sources (off the event loop)."""
+        statuses = await run.io_bound(self.session.check_workspace_sources)
+        self.apply_source_status(statuses)
+
+    def apply_source_status(self, statuses):
+        """Remember what the disk said and redraw the stale banner and the
+        missing-file entries of the sidebar."""
+        self.source_statuses = list(statuses or [])
+        self.missing_sources = [
+            item.source
+            for item in self.source_statuses
+            if item.status == STATUS_MISSING
+        ]
+        self.render_stale_banner()
+        self.render_chips()
+
+    def changed_statuses(self):
+        return [
+            item for item in self.source_statuses if item.status == STATUS_CHANGED
+        ]
+
+    def _changed_files_text(self, paths):
+        """Plain-language banner text naming the changed files."""
+        labels = filter_logic.file_labels(paths)
+        names = [labels.get(path, path) for path in paths]
+
+        if len(names) == 1:
+            return f"Changed on disk: {names[0]}"
+
+        shown = names[:5]
+        text = f"{len(names)} files changed on disk: {', '.join(shown)}"
+
+        if len(names) > len(shown):
+            text += f" and {len(names) - len(shown)} more"
+
+        return text
+
+    def render_stale_banner(self):
+        """Show the banner for changed files, unless it was dismissed."""
+        changed = self.changed_statuses()
+
+        if not changed or self._stale_dismissed:
+            self.stale_banner.set_visibility(False)
+            return
+
+        self.stale_label.set_text(
+            self._changed_files_text([item.source.path for item in changed])
+        )
+        self.stale_banner.set_visibility(True)
+
+    def dismiss_stale_clicked(self, _event=None):
+        """Keep the cached rows; the banner goes away until the next check."""
+        self._stale_dismissed = True
+        self.stale_banner.set_visibility(False)
+
+    async def reload_changed_clicked(self, _event=None):
+        """Reload only the changed files, then refresh the whole view (the
+        active filter, the order and unchanged files stay as they are)."""
+        changed = [item.source.path for item in self.changed_statuses()]
+
+        if not changed:
+            self.render_stale_banner()
+            return
+
+        self.set_status(f"Reloading {len(changed):,} changed file(s)...")
+        reloaded = await run.io_bound(self.session.reload_sources, changed)
+        self._stale_dismissed = False
+        statuses = await run.io_bound(self.session.check_workspace_sources)
+        self.apply_source_status(statuses)
+        self.restart_view()
+
+        if reloaded and len(reloaded) == len(changed):
+            self.set_status(f"Reloaded {len(reloaded):,} changed file(s).")
+        elif reloaded:
+            self.set_status(
+                f"Reloaded {len(reloaded):,} of {len(changed):,} changed "
+                "file(s); the rest could not be read - try again."
+            )
+        else:
+            self.set_status(
+                "The changed files could not be reloaded (a load is running, "
+                "or the files are not readable now) - try again."
+            )
+
+    async def remove_missing_clicked(self, path):
+        """Remove a file that is gone from disk, with its cached rows."""
+        name = Path(path).name or str(path)
+
+        if self.loading:
+            self.set_status(
+                f"Loading is still running - wait until it is done, then "
+                f"remove {name}."
+            )
+            return
+
+        self.set_status(f"Removing {name} and its cached rows...")
+        removed = await run.io_bound(self.session.remove_source, path)
+        statuses = await run.io_bound(self.session.check_workspace_sources)
+        self.apply_source_status(statuses)
+        self.restart_view()
+
+        if removed:
+            self.set_status(f"Removed {name} and its cached rows.")
+        else:
+            self.set_status(f"{name} could not be removed - try again.")
 
     def workspace_state_from_ui(self):
         """The current filter bar and view as a saveable Workspace state."""
@@ -991,6 +1152,11 @@ class MainPage:
         )
         chips.render_file_chips(
             self.file_row, self.facet_files, self.file_chips, self.toggle_file
+        )
+        chips.render_missing_files(
+            self.missing_row,
+            [entry.path for entry in self.missing_sources],
+            self.remove_missing_clicked,
         )
         chips.render_extra_chips(self.extras_row, self.extras, self.remove_extra)
 

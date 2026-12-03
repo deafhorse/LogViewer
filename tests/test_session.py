@@ -4,9 +4,29 @@
 
 from pathlib import Path
 
+from logview.core.filter import fts as fts_mod
 from logview.services.saved_filters import SavedFilterStore
 from logview.services.session import LogSession
-from logview.services.workspace import WorkspaceState
+from logview.services.workspace import STATUS_CHANGED, STATUS_MISSING, WorkspaceState
+
+A_ROWS = [
+    "2026-12-02 10:00:00.000 INFO alpha one",
+    "2026-12-02 10:00:01.000 ERROR alpha oldneedle",
+    "2026-12-02 10:00:02.000 WARNING alpha two",
+]
+B_ROWS = [
+    "2026-12-02 10:00:03.000 INFO bravo one",
+    "2026-12-02 10:00:04.000 ERROR bravo needle",
+]
+
+
+def _write(path, lines):
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _open(session, paths):
+    session.ingest.add([str(path) for path in paths], "Auto Detect")
+    assert session.ingest.wait_idle(10)
 
 
 def _snapshot(folder):
@@ -115,3 +135,160 @@ def test_for_app_reopens_the_log_store_and_restores_the_workspace(tmp_path):
         assert (app_dir / "logp.db").read_bytes() == logp_bytes
     finally:
         second.close()
+
+
+def test_check_workspace_sources_and_reload_only_the_changed_file(tmp_path):
+    app_dir = tmp_path / "app"
+    first_file = tmp_path / "a.log"
+    second_file = tmp_path / "b.log"
+    _write(first_file, A_ROWS)
+    _write(second_file, B_ROWS)
+
+    session = LogSession.for_app(app_dir)
+
+    try:
+        _open(session, [first_file, second_file])
+        assert session.count("").total == 5
+        session.db.fts_build_all()
+        second_ids = {
+            row["id"] for row in session.search("").rows
+            if row["source"] == str(second_file)
+        }
+        assert [item.status for item in session.check_workspace_sources()] == [
+            "unchanged",
+            "unchanged",
+        ]
+
+        # the file is rotated: the same name, other content and another size
+        _write(
+            first_file,
+            [
+                "2026-12-02 10:00:00.000 INFO rotated alpha",
+                "2026-12-02 10:00:01.000 ERROR rotated needle",
+            ],
+        )
+
+        statuses = session.check_workspace_sources()
+
+        assert [(item.path, item.status) for item in statuses] == [
+            (str(first_file), STATUS_CHANGED),
+            (str(second_file), "unchanged"),
+        ]
+
+        reloaded = session.reload_sources([str(first_file)])
+
+        assert reloaded == [str(first_file)]
+        # only the rotated file's rows were replaced, the other file is intact
+        assert session.count("").total == 4
+        assert session.count("oldneedle").total == 0
+        assert session.search("oldneedle").rows == []
+        assert session.count("rotated").total == 2
+        assert session.count("bravo").total == 2
+        assert {
+            row["id"] for row in session.search("").rows
+            if row["source"] == str(second_file)
+        } == second_ids
+
+        # the snapshot follows the file and is written to workspace.json
+        entry = next(
+            item for item in session.workspace_sources()
+            if item.path == str(first_file)
+        )
+        assert entry.size == first_file.stat().st_size
+        assert entry.mtime_ns == first_file.stat().st_mtime_ns
+        saved = session.workspace.load()
+        saved_entry = next(
+            item for item in saved.sources if item.path == str(first_file)
+        )
+        assert saved_entry.size == first_file.stat().st_size
+        assert saved_entry.mtime_ns == first_file.stat().st_mtime_ns
+        # the next check has nothing left to report
+        assert [item.status for item in session.check_workspace_sources()] == [
+            "unchanged",
+            "unchanged",
+        ]
+
+        # exact search and the full-text index agree: no stale posting stays
+        session.db.fts_build_all()
+
+        if session.db.fts_capable:
+            assert session.db.fts_hint() is not None
+            _, stale = session.db.read_query(
+                "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH ?",
+                (fts_mod.match_query("oldneedle"),),
+            )
+            _, fresh = session.db.read_query(
+                "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH ?",
+                (fts_mod.match_query("rotated"),),
+            )
+            assert stale[0][0] == 0
+            assert fresh[0][0] == 2
+    finally:
+        session.close()
+
+
+def test_remove_missing_source_removes_only_its_rows_and_entry(tmp_path):
+    app_dir = tmp_path / "app"
+    kept_file = tmp_path / "a.log"
+    gone_file = tmp_path / "b.log"
+    _write(kept_file, A_ROWS)
+    _write(gone_file, B_ROWS)
+
+    session = LogSession.for_app(app_dir)
+
+    try:
+        _open(session, [kept_file, gone_file])
+        session.db.fts_build_all()
+        kept_ids = {
+            row["id"] for row in session.search("").rows
+            if row["source"] == str(kept_file)
+        }
+
+        gone_file.unlink()
+        statuses = session.check_workspace_sources()
+
+        assert [(item.path, item.status) for item in statuses] == [
+            (str(kept_file), "unchanged"),
+            (str(gone_file), STATUS_MISSING),
+        ]
+        assert session.remove_source(str(gone_file)) is True
+        # the deleted file's rows are gone, the other file's rows are intact
+        assert session.count("").total == 3
+        assert session.count("bravo").total == 0
+        assert session.search("bravo").rows == []
+        assert {
+            row["id"] for row in session.search("").rows
+            if row["source"] == str(kept_file)
+        } == kept_ids
+        # the loader forgot it completely
+        assert str(gone_file) not in session.ingest.sources
+        assert str(gone_file) not in session.ingest.parsers
+        assert str(gone_file) not in session.ingest._seen
+        # and so did the Workspace file
+        assert [item.path for item in session.workspace_sources()] == [str(kept_file)]
+        assert [item.path for item in session.workspace.load().sources] == [
+            str(kept_file)
+        ]
+        # removing it a second time changes nothing
+        assert session.remove_source(str(gone_file)) is False
+        assert session.count("").total == 3
+
+        if session.db.fts_capable:
+            _, stale = session.db.read_query(
+                "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH ?",
+                (fts_mod.match_query("bravo"),),
+            )
+            assert stale[0][0] == 0
+    finally:
+        session.close()
+
+
+def test_check_workspace_sources_is_empty_without_a_workspace(tmp_path):
+    session = LogSession(tmp_path / "plain")
+
+    try:
+        assert session.check_workspace_sources() == []
+        assert session.reload_sources([str(tmp_path / "nothing.log")]) == []
+        assert session.remove_source(str(tmp_path / "nothing.log")) is False
+    finally:
+        session.close()

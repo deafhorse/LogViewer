@@ -10,9 +10,15 @@ from pathlib import Path
 from logview.services import workspace as workspace_mod
 from logview.services.workspace import (
     SCHEMA_VERSION,
+    STATUS_CHANGED,
+    STATUS_MISSING,
+    STATUS_UNCHANGED,
+    SourceStatus,
     WorkspaceSource,
     WorkspaceState,
     WorkspaceStore,
+    check_source_status,
+    check_sources,
     snapshot_source,
     workspace_file,
 )
@@ -75,6 +81,71 @@ def test_round_trip_save_load_and_clear(tmp_path):
     assert cleared == WorkspaceState()
     assert store.load() == WorkspaceState()
     assert workspace_file(app).is_file()  # an empty workspace file is written
+
+
+def test_check_source_status_classifies_unchanged_changed_and_missing(tmp_path):
+    path = tmp_path / "asterisk.log"
+    path.write_text("one\ntwo\n", encoding="utf-8")
+    snapshot = snapshot_source(path, "Asterisk")
+
+    unchanged = check_source_status(snapshot)
+
+    assert isinstance(unchanged, SourceStatus)
+    assert unchanged.source is snapshot
+    assert unchanged.status == STATUS_UNCHANGED
+    assert unchanged.unchanged and not unchanged.changed and not unchanged.missing
+
+    # grew (a line was appended)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("three\n")
+
+    assert check_source_status(snapshot).status == STATUS_CHANGED
+
+    # shrank / rotated: the snapshot is from the bigger file
+    snapshot = snapshot_source(path, "Asterisk")
+    path.write_text("new\n", encoding="utf-8")
+
+    changed = check_source_status(snapshot)
+
+    assert changed.status == STATUS_CHANGED and changed.changed
+    assert changed.path == str(path)
+
+    # same size, only the modification time moved (a rewrite in place)
+    snapshot = snapshot_source(path, "Asterisk")
+    info = os.stat(path)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    assert check_source_status(snapshot).status == STATUS_CHANGED
+
+    # deleted
+    path.unlink()
+    missing = check_source_status(snapshot)
+
+    assert missing.status == STATUS_MISSING and missing.missing
+
+
+def test_check_source_status_never_raises_for_odd_paths(tmp_path):
+    present = tmp_path / "present.log"
+    present.write_text("x\n", encoding="utf-8")
+
+    # the snapshot had no numbers: the file exists, so nothing changed
+    unknown = WorkspaceSource(str(present), "Auto Detect", None, None)
+    assert check_source_status(unknown).status == STATUS_UNCHANGED
+
+    # a file used as a folder (NotADirectoryError) cannot exist
+    top = tmp_path / "top.log"
+    top.write_text("x\n", encoding="utf-8")
+    nested = WorkspaceSource(str(top / "inside.log"), "Auto Detect", 1, 1)
+    assert check_source_status(nested).status == STATUS_MISSING
+
+    # a path JSON can hold but the disk cannot: no exception may escape
+    odd = WorkspaceSource(str(tmp_path / "a") + "\x00b.log", "Auto Detect", 1, 1)
+    assert check_source_status(odd).status == STATUS_MISSING
+
+    # unusable entries are skipped, the order of the rest is kept
+    statuses = check_sources([unknown, "not a source", nested])
+
+    assert [item.path for item in statuses] == [str(present), str(top / "inside.log")]
+    assert [item.status for item in statuses] == [STATUS_UNCHANGED, STATUS_MISSING]
 
 
 def test_snapshot_source_captures_size_and_mtime_and_survives_missing_files(tmp_path):

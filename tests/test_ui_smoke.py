@@ -696,6 +696,15 @@ def present(user, marker):
         return bool(list(ElementFilter(marker=marker)))
 
 
+def visible(user, marker):
+    """True when an element with this marker is shown (its parents too)."""
+    with user.client:
+        return any(
+            element.visible and all(parent.visible for parent in element.ancestors())
+            for element in ElementFilter(marker=marker)
+        )
+
+
 def chip_of(user, marker):
     return next(iter(user.find(marker=marker).elements))
 
@@ -1776,3 +1785,228 @@ async def _damaged_workspace_scenario(app_dir):
 
 def test_damaged_workspace_file_gives_a_plain_notice(tmp_path):
     asyncio.run(_damaged_workspace_scenario(tmp_path / "app"))
+
+
+# ---- stale and missing files on Workspace resume (issue #7) ----------------
+
+STALE_A_ROWS = [
+    "2026-12-02 10:00:00.000 INFO alpha one",
+    "2026-12-02 10:00:01.000 ERROR alpha oldneedle",
+    "2026-12-02 10:00:02.000 WARNING alpha two",
+]
+STALE_B_ROWS = [
+    "2026-12-02 10:00:03.000 INFO bravo one",
+    "2026-12-02 10:00:04.000 ERROR bravo needle",
+]
+ROTATED_A_ROWS = [
+    "2026-12-02 10:00:00.000 INFO rotated alpha",
+    "2026-12-02 10:00:01.000 ERROR rotated needle",
+]
+
+
+def write_log(path, lines):
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def spy_workspace_check(session):
+    """Wrap the disk check so a test knows the page has asked (it runs in a
+    worker thread, so a thread Event is safe)."""
+    called = threading.Event()
+    original = session.check_workspace_sources
+
+    def check():
+        try:
+            return original()
+        finally:
+            called.set()
+
+    session.check_workspace_sources = check
+    return called
+
+
+async def open_two_logs(user, first, second):
+    user.find(marker="path").type(str(first))
+    user.find(marker="open").click()
+    assert await wait_for(lambda: label_text(user, "rows-label") == "3 rows")
+    user.find(marker="path").clear()
+    user.find(marker="path").type(str(second))
+    user.find(marker="open").click()
+    assert await wait_for(lambda: label_text(user, "rows-label") == "5 rows")
+
+
+async def _stale_unchanged_scenario(app_dir, folder):
+    from logview.services.workspace import WorkspaceStore
+
+    first, second = folder / "a.log", folder / "b.log"
+    write_log(first, STALE_A_ROWS)
+    write_log(second, STALE_B_ROWS)
+    workspace = WorkspaceStore(app_dir)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        await open_two_logs(user, first, second)
+        assert await wait_for(lambda: len(workspace.load().sources) == 2)
+
+    # Reopen with every file exactly as it was: no banner, no missing badge.
+    async with simulated_app(app_dir) as (user, hub, session):
+        checked = spy_workspace_check(session)
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+
+        assert await wait_for(checked.is_set)
+        await asyncio.sleep(0.2)  # let the page apply the result
+        assert await wait_for(lambda: label_text(user, "rows-label") == "5 rows")
+        assert visible(user, "stale-banner") is False
+        assert not present(user, "file-missing-a_log")
+        assert not present(user, "file-missing-b_log")
+        assert session.ingest.sources == [str(first), str(second)]
+
+
+def test_resume_with_unchanged_files_shows_no_stale_banner(tmp_path):
+    asyncio.run(_stale_unchanged_scenario(tmp_path / "app", tmp_path))
+
+
+async def _stale_changed_scenario(app_dir, folder):
+    from logview.services.workspace import WorkspaceStore
+
+    first, second = folder / "a.log", folder / "b.log"
+    write_log(first, STALE_A_ROWS)
+    write_log(second, STALE_B_ROWS)
+    workspace = WorkspaceStore(app_dir)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        await open_two_logs(user, first, second)
+        user.find(marker="filter").type("level=ERROR").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == "level=ERROR")
+        assert await wait_for(lambda: label_text(user, "rows-label") == "2 matching rows")
+
+        def saved():
+            state = workspace.load()
+            return (
+                state.filter_text == "level=ERROR"
+                and len(state.sources) == 2
+            )
+
+        assert await wait_for(saved), workspace.load()
+
+    # One of the two files is rotated while the app is closed.
+    write_log(first, ROTATED_A_ROWS)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+
+        # The resumed rows are on screen at once; the banner names the file.
+        assert await wait_for(lambda: visible(user, "stale-banner"))
+        assert chip_of(user, "stale-text").text == "Changed on disk: a.log"
+        assert await wait_for(lambda: lg.total == 2)
+        assert len(await shown_rows(user)) == 2
+
+        user.find(marker="reload-changed").click()
+        assert await wait_for(lambda: not visible(user, "stale-banner"))
+        assert await wait_for(lambda: session.count("").total == 4)
+        # the active filter stayed, and only the changed file was re-read
+        assert lg.filter == "level=ERROR"
+        assert await wait_for(lambda: lg.total == 2)
+        assert session.count("oldneedle").total == 0
+        assert session.count("bravo").total == 2
+
+        rows = await shown_rows(user)
+        messages = sorted(row["message"] for row in rows)
+
+        assert len(messages) == 2
+        assert any("rotated needle" in text for text in messages)
+        assert any("bravo needle" in text for text in messages)
+        assert [item.status for item in session.check_workspace_sources()] == [
+            "unchanged",
+            "unchanged",
+        ]
+
+
+def test_resume_after_a_changed_file_reloads_only_that_file(tmp_path):
+    asyncio.run(_stale_changed_scenario(tmp_path / "app", tmp_path))
+
+
+async def _stale_dismissed_scenario(app_dir, folder):
+    from logview.services.workspace import WorkspaceStore
+
+    first, second = folder / "a.log", folder / "b.log"
+    write_log(first, STALE_A_ROWS)
+    write_log(second, STALE_B_ROWS)
+    workspace = WorkspaceStore(app_dir)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        await open_two_logs(user, first, second)
+        assert await wait_for(lambda: len(workspace.load().sources) == 2)
+
+    write_log(first, ROTATED_A_ROWS)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        assert await wait_for(lambda: visible(user, "stale-banner"))
+
+        user.find(marker="dismiss-stale").click()
+        assert await wait_for(lambda: not visible(user, "stale-banner"))
+        # the cached rows are still the ones from before the change
+        assert session.count("").total == 5
+        assert session.count("oldneedle").total == 1
+        assert len(await shown_rows(user)) == 5
+
+
+def test_dismiss_keeps_the_cached_rows_on_screen(tmp_path):
+    asyncio.run(_stale_dismissed_scenario(tmp_path / "app", tmp_path))
+
+
+async def _stale_missing_scenario(app_dir, folder):
+    from logview.services.workspace import WorkspaceStore
+
+    first, second = folder / "a.log", folder / "b.log"
+    write_log(first, STALE_A_ROWS)
+    write_log(second, STALE_B_ROWS)
+    workspace = WorkspaceStore(app_dir)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        await open_two_logs(user, first, second)
+        assert await wait_for(lambda: len(workspace.load().sources) == 2)
+
+    # One file is deleted while the app is closed: its cached rows stay.
+    second.unlink()
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        checked = spy_workspace_check(session)
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+
+        assert await wait_for(checked.is_set)
+        assert await wait_for(lambda: label_text(user, "rows-label") == "5 rows")
+        assert len(await shown_rows(user)) == 5
+        assert visible(user, "stale-banner") is False
+        assert await wait_for(lambda: present(user, "file-chip-b_log"))
+        assert await wait_for(lambda: visible(user, "file-missing-b_log"))
+
+        user.find(marker="remove-missing-b_log").click()
+        assert await wait_for(lambda: session.count("").total == 3)
+        assert await wait_for(lambda: label_text(user, "rows-label") == "3 rows")
+        assert await wait_for(lambda: not present(user, "file-missing-b_log"))
+        assert session.ingest.sources == [str(first)]
+        assert session.count("bravo").total == 0
+        assert session.count("alpha").total == 3
+        assert [item.path for item in workspace.load().sources] == [str(first)]
+
+
+def test_resume_after_a_missing_file_offers_removal(tmp_path):
+    asyncio.run(_stale_missing_scenario(tmp_path / "app", tmp_path))

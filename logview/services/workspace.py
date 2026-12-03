@@ -37,6 +37,9 @@ Rules
   a plain-language ``notice`` when the file could not be read or written.
 * Limits: at most ``MAX_SOURCES`` sources, ``MAX_EXTRAS`` extra clauses and
   ``MAX_SAVED`` saved-filter names; the larger texts are cut or dropped.
+* ``check_sources`` / ``check_source_status`` compare a saved snapshot with
+  the disk when a Workspace is resumed (phase #7).  They only read file
+  metadata, never the log content, and never raise.
 
 No NiceGUI here: the page turns ``level_chips`` / ``file_chips`` into its own
 chip objects and back.
@@ -167,6 +170,91 @@ def snapshot_source(path, parser=DEFAULT_PARSER):
 def _source_key(path):
     """What makes two spellings of a path the same file (case, slashes)."""
     return os.path.normcase(os.path.abspath(str(path)))
+
+
+# ---- stale / missing files when a Workspace is resumed (phase #7) ----------
+
+STATUS_UNCHANGED = "unchanged"
+"""The file on disk still has the size and modification time that were saved."""
+
+STATUS_CHANGED = "changed"
+"""The file grew, shrank, rotated (new content, another size) or its
+modification time moved since the Workspace was saved."""
+
+STATUS_MISSING = "missing"
+"""The file (or a folder on its way) is gone: only the cached rows are left."""
+
+SOURCE_STATUSES = (STATUS_UNCHANGED, STATUS_CHANGED, STATUS_MISSING)
+
+
+@dataclass(frozen=True)
+class SourceStatus:
+    """One open source checked against the disk.
+
+    ``status`` is ``"unchanged"``, ``"changed"`` or ``"missing"``; it never
+    says which happened for a reason (a changed size covers growth, shrink
+    and rotation alike).
+    """
+
+    source: WorkspaceSource
+    status: str = STATUS_UNCHANGED
+
+    @property
+    def path(self):
+        return self.source.path
+
+    @property
+    def unchanged(self):
+        return self.status == STATUS_UNCHANGED
+
+    @property
+    def changed(self):
+        return self.status == STATUS_CHANGED
+
+    @property
+    def missing(self):
+        return self.status == STATUS_MISSING
+
+
+def check_source_status(source):
+    """Compare one saved ``WorkspaceSource`` with the file on disk.
+
+    Returns a ``SourceStatus``; never raises.  A path the disk cannot find
+    (``FileNotFoundError`` / ``NotADirectoryError``) is ``"missing"``.  A
+    file whose size or modification time differs from the snapshot is
+    ``"changed"`` - that covers growth, a shrink/rotation and a plain
+    modification.  A snapshot without numbers (the disk could not tell when
+    it was saved) counts as ``"unchanged"`` while the file exists, so the
+    user is not asked to reload what cannot be compared.
+    """
+    if not isinstance(source, WorkspaceSource):
+        return SourceStatus(source, STATUS_UNCHANGED)
+
+    try:
+        info = os.stat(source.path)
+    except (FileNotFoundError, NotADirectoryError, ValueError, TypeError):
+        return SourceStatus(source, STATUS_MISSING)
+    except (OSError, OverflowError):
+        # A permission or sharing problem says nothing about the content;
+        # do not nag the user or offer to remove a file that is still there.
+        return SourceStatus(source, STATUS_UNCHANGED)
+
+    if source.size is None or source.mtime_ns is None:
+        return SourceStatus(source, STATUS_UNCHANGED)
+
+    if int(info.st_size) != source.size or int(info.st_mtime_ns) != source.mtime_ns:
+        return SourceStatus(source, STATUS_CHANGED)
+
+    return SourceStatus(source, STATUS_UNCHANGED)
+
+
+def check_sources(sources):
+    """``[SourceStatus]`` for every source, in the same order.  Never raises."""
+    return [
+        check_source_status(source)
+        for source in sources
+        if isinstance(source, WorkspaceSource)
+    ]
 
 
 def _lock_for(path):
