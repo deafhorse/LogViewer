@@ -257,6 +257,35 @@ silently - each changed expectation is named in the commit message.
    running load (with 3.5), layout polish.
 3. Phase 5 - Port features: highlights, chart (ECharts), SQL tab (read-only, row cap),
    CSV (formula guard), live tail (push only new lines).
+   **Feature ideas taken from LogViewPlus, adapted (user request 2026-12-03; own design, no
+   copying of its look). Order inside Phase 5 = this list unless the user reorders:**
+   a. **Highlights everywhere:** select a word in a message (or type it / a regex) ->
+      "Highlight" -> every occurrence in every loaded file is marked in its colour (only the
+      word, not the whole row; whole-row colour as an option). A small panel lists the rules
+      (on/off, colour, delete). Rules saved (3.6). Ports logp.py's HighlightManager idea.
+   b. **Bookmarks:** star a row (click or key `B`), optional note; a bookmarks panel lists
+      them in time order, click = jump there (works with scrolling, 3.4b "jump to row");
+      next/previous bookmark keys. Identity = file + line number (needs 3.2 line numbers), so
+      bookmarks survive a reload and the DB emptying at start; saved (3.6); exportable.
+   c. **Find without filtering:** a find box with next/previous that jumps between matches
+      and highlights them while all rows stay visible (filters hide, find keeps context).
+   d. **Context around a match:** in a filtered view, "Show in context" on a row clears the
+      filter and jumps to that row with its neighbours (merged timeline); plus the planned
+      "N context lines" filter option (3.3).
+   e. **Detail pane:** the selected row's full message and raw line(s) - multi-line stack
+      traces / SIP dumps after 3.2 - and parsed fields (JSON keys as a table); copy button.
+   f. **Per-file colour tag** in the file column + a file list panel with on/off per file
+      (show/hide one file without closing it).
+   g. **Time tools:** "time since previous row" column (spot gaps/slow steps), jump to time
+      (3.4b), time range filter from a chart selection.
+   h. **Chart** (already planned): rows per level over time; click/drag on the chart = jump /
+      time filter.
+   i. **Workspaces:** save and reopen a set of files + filters + highlights + bookmarks (3.6).
+   j. **Keyboard:** shortcuts for find, next/previous match/bookmark, top/bottom, toggle
+      order; dark mode switch.
+   k. **Export** the current filtered rows (CSV with formula guard / JSON, 3.7), bookmarks
+      with notes.
+   Out of scope (rules): anything network-facing (SFTP/remote logs, sharing), cloud.
 4. Phase 6 (optional) - packaging (native window or .exe).
 
 **Open decisions for the user:**
