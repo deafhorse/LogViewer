@@ -2,6 +2,14 @@
 
 ## 0. Current state (update after every finished task)
 
+**START HERE (2026-12-03): project paused for a move to another computer.**
+Last commit before the move: see `git log -1`. Working tree was clean. No step is half done:
+Phase 3.1 is finished and committed; Phase 4a (NiceGUI skeleton) is planned (open list item 0,
+full plan there) but **nothing of it is built**. The earlier parallel sessions ("lanes") do not
+exist on the new machine - this file is the only source of truth.
+On the new computer: follow section 4 (setup + full-auto rules), run the tests, then continue
+with open list item 0.
+
 **Version / state (2026-12-02):** Phase 2 done - all non-UI logic of `logp.py` now lives in
 `logview/` (layout: section 3) with **identical behaviour, bugs included**. Proved by the
 dual-run harness: every characterisation test module (`pytestmark = pytest.mark.dual`) runs
@@ -76,11 +84,37 @@ silently - each changed expectation is named in the commit message.
      listing) + a NiceGUI smoke test if `nicegui.testing` works without a real browser; then
      look at the running app in the browser with the synthetic sample logs. Report what was
      NOT checked.
+   **Detailed design (planned 2026-12-03, not built yet):**
+   - `logview/ui/app.py`: starts the server (`--port`, default 8080; `--no-browser` for
+     previews), creates the single `LogSession` on startup, `close()` on shutdown.
+   - `logview/ui/main_page.py`: top to bottom - path field, "Browse..." button, parser
+     drop-down, "Open" button; filter box (applies on Enter); virtualised grid (time, level,
+     file name, message); status line.
+   - `logview/ui/folder_browser.py`: dialog listing drives / folders / files on this PC.
+   - `logview/services/events.py`: the thread bridge. Worker threads only put events
+     ("loading", "error in file X", "done, N rows") into a thread-safe queue. **One queue per
+     open browser tab** (so a second tab does not steal events); a `ui.timer` (0.2 s) per tab
+     drains it and updates status line + grid.
+   - `logview/services/browse.py`: list a folder (folders first, then files; drive letters at
+     the top), folder -> file list (same rule as logp.py: all files, recursive), plain-language
+     errors for "not found" / "access denied".
+   - `logview/services/session.py`: option to empty the DB at start; `search(filter)` that
+     returns grid rows or a plain-language error, e.g. "The filter could not be read: an
+     operator at the end has nothing after it. Example: level=ERROR AND source=*asterisk*".
+   - **Own database file `logview.db`** (same folder `~/.local/share/logp/`), so emptying it
+     at start never wipes the old Tk app's `logp.db`. Plugin folder stays shared.
+     (Recommended by both the 4a session and the orchestrator; user had not answered before
+     the pause - treat as the default unless the user says otherwise.)
+   - Tests: bridge with several threads, folder listing, folder -> files, DB emptied at start,
+     `search` good/bad filters, architecture rule; NiceGUI smoke test if feasible.
 1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
    3.1 DONE (see above)
-   3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10)
+   3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10);
+       join continuation lines (stack traces, SIP dumps) to the record above instead of
+       separate time-less INFO rows; JSON epoch-number timestamps -> canonical format
    3.3 one wildcard/match rule for SQL and Python; NOT, implicit AND, unquoted IP:port and
-       times; clear errors (B6, B12)
+       times; clear errors (B6, B12); level aliases: WARN = WARNING, syslog `err:`,
+       `crit:`, `emerg:`, `alert:` recognised as levels
    3.4 storage: paging + total count (B4), chart counts via SQL GROUP BY, read-only
        connection for SQL console (B3), stale DB / per-session DB (B7)
    3.5 ingest: no duplicates (B1, B14), working cancel, rotation detection, partial-line
@@ -88,11 +122,14 @@ silently - each changed expectation is named in the commit message.
        the last batch and saves the full file position (tail then skips unloaded rows);
        the cancel flag is never cleared (object unusable after one cancel); flag checked
        per row (cost); `LogSession.close` closes the DB without waiting for threads;
-       toggling tail off/on within 1 s starts a second tail thread.
+       toggling tail off/on within 1 s starts a second tail thread. Year for year-less
+       syslog/Asterisk dates from the file's modification time instead of "today".
    3.6 saved settings (highlight rules, recent folders)
    3.7 export module: CSV with formula guard, JSON
    3.8 optional: SQLite FTS5 full-text search, `--debug` diagnostics
-2. Phase 4 - NiceGUI shell on 127.0.0.1: layout, virtualised log grid, server-side path picker.
+   Suggested order after 4a (each visible in the app): 3.2, 3.5, 3.4, 3.3, then 3.6-3.8.
+2. Phase 4 - rest of the shell after 4a: paging in the grid (with 3.4), cancel button for a
+   running load (with 3.5), layout polish.
 3. Phase 5 - Port features: highlights, chart (ECharts), SQL tab (read-only, row cap),
    CSV (formula guard), live tail (push only new lines).
 4. Phase 6 (optional) - packaging (native window or .exe).
@@ -100,7 +137,9 @@ silently - each changed expectation is named in the commit message.
 **Open decisions for the user:**
 - DECIDED 2026-12-03: browser tab (not native window) - can switch later.
 - DECIDED 2026-12-03: empty the database at every start of the new app.
-- Keep the Tk version working, or retire it once the NiceGUI version is equal?
+- DEFAULT (not yet confirmed): the new app uses its own `logview.db` (see item 0).
+- OPEN: keep the Tk version working, or retire it once the NiceGUI version is equal?
+  (Not needed before Phase 5 ends - ask the user then.)
 
 **Out of scope for now:** new features beyond what `logp.py` has; anything network-facing.
 
@@ -229,3 +268,40 @@ changes behaviour one step at a time.
 Licence header for every new file:
 `# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors`
 `# SPDX-License-Identifier: MIT`
+
+## 4. Moving to another computer + running in full auto (written 2026-12-03)
+
+### 4.1 Move (only committed files travel - no logs, databases, venv)
+On the old PC (PowerShell):
+```powershell
+cd "C:\claude_code\log viewer"
+git status          # must be clean
+git bundle create "$HOME\Desktop\logp.bundle" --all
+```
+Copy `logp.bundle` to the new PC (USB stick / own cloud drive). Do not copy the project folder
+itself: it may contain the `.venv`, caches and local databases.
+
+On the new PC (PowerShell; needs Git and Python 3.11+ via the `py` launcher - 3.15.2 was used):
+```powershell
+git clone "$HOME\Desktop\logp.bundle" "C:\code\log viewer"
+cd "C:\code\log viewer"
+git remote remove origin        # the bundle is not a server; nothing is ever pushed
+git config user.name "<your name>"
+git config user.email "<your e-mail>"
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pytest -q   # expect: all pass (1067 at the time of the move)
+```
+Not carried over (on purpose): `.venv`, `.pytest_cache`, `.claude/settings.local.json`,
+Claude's own memory/sessions from the old PC. Everything needed is in this file + CLAUDE.md.
+
+### 4.2 Starting Claude Code on the new PC
+Open the folder in Claude Code and give it a first message like:
+"Read CLAUDE.md and HANDOFF.md (section 0 'START HERE' and section 4). Verify the setup by
+running the test suite, then continue with open list item 0 (Phase 4a) in full-auto mode."
+
+### 4.3 Full-auto rules (summary - the binding version is in CLAUDE.md "Full-auto mode")
+- Works through the open list in order, one step at a time: plan -> build (sub-agents) ->
+  tests -> independent review where required -> local commit -> HANDOFF update -> next step.
+- Uses the defaults recorded under "Open decisions"; stops and waits only for the stop
+  points listed in CLAUDE.md (the user follows along on the phone).
