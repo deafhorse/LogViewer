@@ -142,28 +142,53 @@ def test_utf8_text_is_decoded(logp, tmp_path):
     assert read_all(logp, path) == ["Grüße € ä\n"]
 
 
-def test_bom_is_not_stripped_from_plain_file(logp, data_dir, tmp_path):
-    # current behaviour (B8 in HANDOFF.md: BOM not stripped) - may change later
+def test_bom_is_not_stripped_from_plain_file(logp, is_new, data_dir, tmp_path):
+    # logp.py only: BOM not stripped (B8/B10 in HANDOFF.md).  logview: see
+    # test_bom_is_stripped_from_plain_file
+    if is_new:
+        pytest.skip("logview strips the BOM")
     path = tmp_path / "bom.jsonl"
     path.write_bytes(BOM + sample_bytes(data_dir, "app.jsonl"))
     lines = read_all(logp, path)
     assert lines[0].startswith("\ufeff{")
+
+
+def test_bom_is_stripped_from_plain_file(logp, is_new, data_dir, tmp_path):
+    if not is_new:
+        pytest.skip("logp.py keeps the BOM")
+    path = tmp_path / "bom.jsonl"
+    path.write_bytes(BOM + sample_bytes(data_dir, "app.jsonl"))
+    lines = read_all(logp, path)
+    assert lines[0].startswith("{")
     assert lines[1] == '{"@timestamp": "2026-12-02T10:15:04Z", "severity": "warning", "msg": "slow query from 192.0.2.10"}\n'
 
 
-def test_bom_is_not_stripped_from_gzip_file(logp, tmp_path):
+def test_bom_is_not_stripped_from_gzip_file(logp, is_new, tmp_path):
     path = tmp_path / "bom.log.gz"
     with gzip.open(path, "wb") as handle:
         handle.write(BOM + b"first\nsecond\n")
+    if is_new:
+        pytest.skip("logview strips the BOM")
     assert read_all(logp, path) == ["\ufefffirst\n", "second\n"]
 
 
-def test_bom_json_line_is_misparsed_by_auto_parser(logp, data_dir, tmp_path):
+def test_bom_is_stripped_from_gzip_file(logp, is_new, tmp_path):
+    if not is_new:
+        pytest.skip("logp.py keeps the BOM")
+    path = tmp_path / "bom.log.gz"
+    with gzip.open(path, "wb") as handle:
+        handle.write(BOM + b"first\nsecond\n")
+    assert read_all(logp, path) == ["first\n", "second\n"]
+
+
+def test_bom_json_line_is_misparsed_by_auto_parser(logp, is_new, data_dir, tmp_path):
     # BOM + JSON first line -> falls to the text parser: no timestamp, whole line as message
-    # current behaviour (B8 in HANDOFF.md) - will change later
+    # logp.py behaviour (B8 in HANDOFF.md); logview strips the BOM (3.5b)
     path = tmp_path / "bom.jsonl"
     path.write_bytes(BOM + sample_bytes(data_dir, "app.jsonl"))
     first = read_all(logp, path)[0]
+    if is_new:
+        pytest.skip("logview strips the BOM: the line is read as JSON")
     row = logp.AutoParser().parse(first, "s")
     assert row[0] is None
     assert row[1] == "INFO"
@@ -256,10 +281,30 @@ def test_zip_that_is_not_a_zip_raises(logp, tmp_path):
         read_all(logp, path)
 
 
-def test_zip_member_bom_is_not_stripped(logp, tmp_path):
+def test_zip_member_bom_is_not_stripped(logp, is_new, tmp_path):
     path = tmp_path / "bom.zip"
     make_zip(path, [("a.log", BOM + b"first\n")])
+    if is_new:
+        pytest.skip("logview strips the BOM")
     assert read_all(logp, path) == ["\ufefffirst\n"]
+
+
+def test_bom_json_line_is_read_as_json_by_auto_parser(logp, is_new, data_dir, tmp_path):
+    if not is_new:
+        pytest.skip("logp.py does not strip the BOM")
+    path = tmp_path / "bom.jsonl"
+    path.write_bytes(BOM + sample_bytes(data_dir, "app.jsonl"))
+    first = read_all(logp, path)[0]
+    assert not first.startswith("\ufeff")
+    assert logp.AutoParser().parse(first, "s")[0] == "2026-12-02 10:15:03.123"
+
+
+def test_zip_member_bom_is_stripped(logp, is_new, tmp_path):
+    if not is_new:
+        pytest.skip("logp.py keeps the BOM")
+    path = tmp_path / "bom.zip"
+    make_zip(path, [("a.log", BOM + b"first\n")])
+    assert read_all(logp, path) == ["first\n"]
 
 
 def test_zip_lines_can_be_called_directly(logp, tmp_path):

@@ -30,6 +30,8 @@ quantifiers, so very long lines cannot cause catastrophic backtracking.
 """
 
 import re
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -63,9 +65,28 @@ def current_time():
     return datetime.now()
 
 
+_local = threading.local()
+
+
+@contextmanager
+def reference_time(moment):
+    """For this thread, "now" (when a parser was given no ``now`` of its
+    own) is ``moment`` instead of the clock: the loader uses the file's
+    modification time, so a year-less syslog date is read with the year the
+    file was written in, not the year it is opened in.  ``None`` changes
+    nothing."""
+    previous = getattr(_local, "now", None)
+    _local.now = moment if moment is not None else previous
+
+    try:
+        yield
+    finally:
+        _local.now = previous
+
+
 def _reference(now):
     if now is None:
-        now = current_time()
+        now = getattr(_local, "now", None) or current_time()
     elif callable(now):
         now = now()
     if now.tzinfo is not None:
@@ -137,8 +158,14 @@ def _from_match_general(match, now):
         if groups.get("mon") is None:
             return None
 
+        # .get: a letter that only matches case-insensitively ("ſep") is no month
+        month = _MONTH_NUMBER.get(groups["mon"].lower())
+
+        if month is None:
+            return None
+
         return _syslog_canonical(
-            _MONTH_NUMBER[groups["mon"].lower()], int(groups["sd"]),
+            month, int(groups["sd"]),
             int(groups["sh"]), int(groups["smi"]), int(groups["ss"]),
             _fraction(groups.get("sf")), now,
         )

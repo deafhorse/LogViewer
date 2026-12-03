@@ -208,6 +208,17 @@ def loaded_text(total, error_count, file_count=None):
     return text
 
 
+def with_notices(text, notices, limit=3):
+    """``text`` plus the per-file notices of the load (at most ``limit`` are
+    spelled out; the rest is counted)."""
+    shown = list(notices[:limit])
+
+    if len(notices) > limit:
+        shown.append(f"{len(notices) - limit} more files had unreadable lines.")
+
+    return " ".join([text, *shown])
+
+
 def progress_text(source, files_done, files_total, rows):
     """Status text while loading: ``Loading app.log (2 of 5) - 312,000 rows...``.
     ``source`` is the path of the file being read (only its name is shown)."""
@@ -229,7 +240,7 @@ def cancelled_text(cut_source, cut_rows, total, not_started):
         if cut_rows:
             text += (
                 f" {name} was cut short ({cut_rows:,} of its rows are loaded). "
-                "To load it completely, use Clear all and open it again."
+                "Open it again to load it completely."
             )
         else:
             text += (

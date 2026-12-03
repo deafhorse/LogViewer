@@ -54,6 +54,7 @@ class MainPage:
         self.hub = hub
         self.queue = None
         self.load_errors = []
+        self.load_notices = []  # e.g. "app.log: 3 lines could not be read ..."
         self.status_text = "Ready. Open a log file or a folder."
         self._counting = False
         self._count_dirty = False  # the match count must be read again
@@ -211,6 +212,8 @@ class MainPage:
                     self.set_status(logic.progress_text(
                         event.source, event.files_done, event.files_total, event.total
                     ))
+            elif kind == "notice":
+                self.load_notices.append(event.text)
             elif kind == "cancelled":
                 self._cancel_note = logic.cancelled_text(
                     event.source, event.count, event.total, event.skipped
@@ -219,16 +222,18 @@ class MainPage:
                 self._cancelling = False
 
                 if self._cancel_note:
-                    self.set_status(self._cancel_note)
+                    text = self._cancel_note
                     self._cancel_note = ""
                 else:
-                    self.set_status(logic.loaded_text(
+                    text = logic.loaded_text(
                         event.total,
                         len(self.load_errors),
                         len(self.session.ingest.sources),
-                    ))
+                    )
 
+                self.set_status(logic.with_notices(text, self.load_notices))
                 self.load_errors = []
+                self.load_notices = []
                 self._count_after = 0.0  # final numbers right away
                 self._count_dirty = True
                 background_tasks.create(
@@ -486,13 +491,15 @@ class MainPage:
         await run.io_bound(self.session.db.clear)
         self.session.ingest.remove_all()
         self.load_errors = []
+        self.load_notices = []
         self.set_status("Cleared. 0 files open.")
         self.restart_view()
 
     def start_load(self, files):
         """Hand the files to the loader (it works in the background)."""
-        already = set(self.session.ingest.sources)
-        new = [f for f in files if f not in already]
+        # a file that is open (any spelling of its path) is not read again;
+        # one that was cut short or failed is read again
+        new = [f for f in files if not self.session.ingest.is_open(f)]
 
         if not new:
             self.set_status("These files are already open - nothing was loaded again.")
@@ -501,6 +508,7 @@ class MainPage:
         skipped = len(files) - len(new)
 
         self.load_errors = []
+        self.load_notices = []
         note = f" ({skipped:,} already open, skipped)" if skipped else ""
         self.set_status(f"Loading {len(new):,} file(s){note}...")
         self.session.ingest.add(new, self.parser_select.value or DEFAULT_PARSER)

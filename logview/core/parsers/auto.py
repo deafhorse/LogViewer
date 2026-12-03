@@ -11,6 +11,7 @@ straight on, so a plain text line costs one syslog test and the text parser.
 """
 
 from .asterisk import AsteriskParser
+from .base import plain_text_row
 from .jsonlog import JSONLogParser
 from .syslog import SyslogParser
 from .text import TextLogParser
@@ -48,14 +49,26 @@ class AutoParser:
 
         return self.text.parse(line, source)
 
-    def parse_lines(self, lines, source):
-        """Rows for many lines (blank / unreadable lines give no row).  Same
-        rows as calling ``parse`` per line; it only saves the call overhead
-        in the loader."""
+    handles_bad_lines = True
+    """``parse_lines`` accepts ``on_bad_line`` (see below); the loader checks
+    this attribute."""
+
+    def parse_lines(self, lines, source, on_bad_line=None):
+        """Rows for many lines (blank lines give no row).  Same rows as
+        calling ``parse`` per line; it only saves the call overhead in the
+        loader.  A line that makes ``parse`` raise does not stop the file: it
+        becomes a plain INFO row without time (``plain_text_row``) and
+        ``on_bad_line()`` (if given) is called once for it."""
         parse = self.parse
 
         for line in lines:
-            row = parse(line, source)
+            try:
+                row = parse(line, source)
+            except Exception:
+                row = plain_text_row(line, source)
+
+                if on_bad_line is not None:
+                    on_bad_line()
 
             if row:
                 yield row

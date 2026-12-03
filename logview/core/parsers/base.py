@@ -25,3 +25,17 @@ class LogParser(Protocol):
     def parse(self, line, source):
         """Return (timestamp, level, source, message) or None."""
         ...
+
+
+def plain_text_row(line, source):
+    """The row for a line that its parser could not read: no time, level
+    INFO, the raw text as the message (made safe for the database).  None for
+    a blank line."""
+    from logview.core.storage import sanitize_text
+
+    text = sanitize_text(line.rstrip("\r\n"))
+
+    if not text:
+        return None
+
+    return None, "INFO", source, text

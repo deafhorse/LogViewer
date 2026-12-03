@@ -45,6 +45,73 @@ WAL_CHECKPOINT_PAGES = 16384
 (16384 x 4 KB = 64 MB, the same size ``WAL_SIZE_LIMIT`` cuts it back to)."""
 
 
+INSERT_SQL = """
+    INSERT INTO logs
+        (timestamp, level, source, message)
+    VALUES (?, ?, ?, ?)
+"""
+
+_SURROGATES = re.compile("[\ud800-\udfff]")
+_INT64 = 2 ** 63
+
+
+def sanitize_text(text):
+    """``text`` that SQLite can store as UTF-8: a lone surrogate (it can
+    come from a JSON "\\ud800" escape) becomes the replacement character."""
+    return _SURROGATES.sub("�", text)
+
+
+def sanitize_value(value):
+    """A column value SQLite can store: None, str (made encode-safe), a
+    64-bit int or a float stay; anything else (dict, list, huge int, bool,
+    bytes ...) becomes its ``str()``."""
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        return sanitize_text(value)
+
+    if isinstance(value, bool):
+        return sanitize_text(str(value))
+
+    if isinstance(value, int):
+        if -_INT64 <= value < _INT64:
+            return value
+
+        return sanitize_text(str(value))
+
+    if isinstance(value, float):
+        return value
+
+    try:
+        return sanitize_text(str(value))
+    except Exception:
+        return None
+
+
+def sanitize_row(row):
+    """A 4-column row that can always be stored: every value is made
+    storable; a row of the wrong shape becomes a plain INFO row holding its
+    text."""
+    try:
+        timestamp, level, source, message = row
+    except (TypeError, ValueError):
+        text = row if isinstance(row, str) else repr(row)
+        source = ""
+
+        if isinstance(row, (tuple, list)) and len(row) > 2 and isinstance(row[2], str):
+            source = sanitize_text(row[2])  # keep the file it came from
+
+        return (None, "INFO", source, sanitize_text(text))
+
+    return (
+        sanitize_value(timestamp),
+        sanitize_value(level),
+        sanitize_value(source),
+        sanitize_value(message),
+    )
+
+
 class Database:
     """SQLite storage.
 
@@ -162,20 +229,63 @@ class Database:
             self.db.commit()
 
     def insert(self, rows):
+        """Store rows.  One row that SQLite cannot store never loses the
+        others: the batch is tried in one go (the fast path); if that fails,
+        it is rolled back and stored row by row, and a row that still cannot
+        be stored is kept as a sanitized plain-text row (see ``sanitize_row``).
+
+        Returns the number of rows that had to be repaired this way (0 for a
+        normal batch)."""
+        rows = list(rows or ())  # an iterator would be half used by a failed try
+
         if not rows:
-            return
+            return 0
 
         with self.lock:
-            self.db.executemany(
-                """
-                INSERT INTO logs
-                    (timestamp, level, source, message)
-                VALUES (?, ?, ?, ?)
-                """,
-                rows,
-            )
+            try:
+                self.db.executemany(INSERT_SQL, rows)
+                self.db.commit()
+                return 0
+            except Exception:
+                try:
+                    self.db.rollback()
+                except sqlite3.Error:
+                    pass
+
+            return self._insert_one_by_one(rows)
+
+    def _insert_one_by_one(self, rows):
+        repaired = 0
+
+        try:
+            for row in rows:
+                try:
+                    self.db.execute(INSERT_SQL, row)
+                except Exception:
+                    repaired += 1
+                    self.db.execute(INSERT_SQL, sanitize_row(row))
 
             self.db.commit()
+        except BaseException:
+            try:
+                self.db.rollback()
+            except sqlite3.Error:
+                pass
+
+            raise
+
+        return repaired
+
+    def delete_source(self, source):
+        """Delete every row of one source file (a file that is read again
+        replaces its old rows).  Returns the number of rows deleted."""
+        with self.lock:
+            cur = self.db.execute(
+                "DELETE FROM logs WHERE source = ?", (source,)
+            )
+            self.db.commit()
+
+            return cur.rowcount
 
     def query(self, sql, params=()):
         with self.lock:

@@ -104,7 +104,7 @@ def test_load_does_not_track_position_for_compressed_files(logp, app, manager, d
     assert manager.positions == {}
 
 
-def test_adding_same_source_twice_is_ignored_but_still_reloads_given_list(logp, app, manager, data_dir):
+def test_adding_same_source_twice_is_ignored_but_still_reloads_given_list(logp, is_new, app, manager, data_dir):
     # add() skips duplicates in the source list, but still calls load(sources) with the full
     # list it was given: the file is read AGAIN -> duplicate rows.
     # current behaviour, bug B1 in HANDOFF.md - will change in Phase 3
@@ -113,6 +113,15 @@ def test_adding_same_source_twice_is_ignored_but_still_reloads_given_list(logp, 
     assert app.done.wait(10)
     app.done.clear()
     manager.add([path], "Auto Detect")
+
+    if is_new:
+        # 3.5b (B1/B14): a source that is already listed is not read again
+        assert not app.done.wait(0.3)
+        assert manager.sources == [path]
+        assert len(app.source_tree.items) == 1
+        assert count(app) == 10
+        return
+
     assert app.done.wait(10)
     assert manager.sources == [path]
     assert len(app.source_tree.items) == 1
@@ -237,13 +246,20 @@ def test_tail_without_changes_adds_nothing_and_does_not_refresh(app, manager, on
     assert app.refresh_calls == 0
 
 
-def test_tail_source_without_known_position_reads_whole_file(app, manager, one_pass, tmp_path):
+def test_tail_source_without_known_position_reads_whole_file(is_new, app, manager, one_pass, tmp_path):
     # positions are only set after a finished load; until then tail starts at offset 0
-    # (the load/tail race behind bug B1 in HANDOFF.md - will change in Phase 3)
+    # (the load/tail race behind bug B1 in HANDOFF.md).  logview (3.5b): a file
+    # without a saved position (never loaded, cut short, failed) is not tailed.
     path = tmp_path / "live.log"
     path.write_text("INFO a\nINFO b\n", encoding="utf-8")
     tracked(manager, path)
     one_pass(manager)
+
+    if is_new:
+        assert messages(app) == []
+        assert str(path) not in manager.positions
+        return
+
     assert messages(app) == ["INFO a", "INFO b"]
     assert manager.positions[str(path)] == path.stat().st_size
 
@@ -261,7 +277,7 @@ def test_tail_rotation_rereads_from_start_and_keeps_old_rows(app, manager, one_p
     assert manager.positions[str(path)] == path.stat().st_size
 
 
-def test_tail_partial_last_line_becomes_two_rows(app, manager, one_pass, tmp_path):
+def test_tail_partial_last_line_becomes_two_rows(is_new, app, manager, one_pass, tmp_path):
     # current behaviour, bug B8 in HANDOFF.md (partial last line in tail parsed as two rows)
     path = tmp_path / "live.log"
     path.write_text("INFO first\n", encoding="utf-8")
@@ -269,9 +285,20 @@ def test_tail_partial_last_line_becomes_two_rows(app, manager, one_pass, tmp_pat
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("ERROR half a li")
     one_pass(manager)
+
+    if is_new:
+        # 3.5b: the unfinished line waits for its newline: one row in the end
+        assert messages(app) == []
+        assert manager.positions[str(path)] == path.stat().st_size - len("ERROR half a li")
+
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("ne finished\n")
     one_pass(manager)
+
+    if is_new:
+        assert messages(app) == ["ERROR half a line finished"]
+        return
+
     assert messages(app) == ["ERROR half a li", "ne finished"]
 
 

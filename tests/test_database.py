@@ -93,9 +93,31 @@ def test_insert_accepts_generator_batches_twice(db):
     assert count(db) == 6
 
 
-def test_insert_wrong_row_length_raises(db):
+def test_insert_wrong_row_length_raises(db, is_new):
+    if is_new:
+        pytest.skip("logview keeps such a row as text: see ..._is_kept_as_text")
+
     with pytest.raises(sqlite3.Error):
         db.insert([("only", "three", "values")])
+
+
+def test_insert_wrong_row_length_is_kept_as_text(db, is_new):
+    if not is_new:
+        pytest.skip("logp.py raises")
+    # 3.5b: a row of the wrong shape (a plugin parser) is kept as a plain
+    # INFO row with its text, and its source, instead of losing the batch
+    db.insert([("only", "three", "src")])
+    _, rows = db.query("SELECT level, source, message FROM logs")
+    assert [tuple(r) for r in rows] == [("INFO", "src", "('only', 'three', 'src')")]
+
+
+def test_insert_accepts_a_generator_and_loses_nothing_on_the_fallback(db, is_new):
+    if not is_new:
+        pytest.skip("logview only")
+    rows = (r for r in [("t", "INFO", "s", "a"), ("t", "INFO", "s", "bad \ud800"), ("t", "INFO", "s", "c")])
+    assert db.insert(rows) == 1
+    assert [r["message"] for r in db.query("SELECT message FROM logs ORDER BY id")[1]] == [
+        "a", "bad \ufffd", "c"]
 
 
 def test_numeric_timestamp_is_stored_as_text(db):

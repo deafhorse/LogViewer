@@ -192,6 +192,7 @@ def test_callbacks_only_enqueue_with_the_ingest_signatures():
         "on_refresh",
         "on_progress",
         "on_cancelled",
+        "on_notice",
         "schedule",
     }
 

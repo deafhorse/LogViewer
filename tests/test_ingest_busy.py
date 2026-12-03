@@ -394,23 +394,36 @@ def test_cancel_during_a_slow_stretch_does_not_wait_for_the_whole_file(db, tmp_p
 
 
 def test_a_failing_file_does_not_stop_the_others_or_save_a_position(db, tmp_path):
+    # 3.5b: a parser that raises no longer fails the file (that line becomes a
+    # plain row); a file that cannot be READ still fails, and what was read
+    # before the error is kept
     class Breaks(GatedParser):
         def parse_lines(self, lines, source):
             if source.endswith("file0.log"):
-                yield ("2026-12-02 10:00:00.000", "INFO", source, "before")
-                raise RuntimeError("bad data")
+                for line in lines:
+                    yield ("2026-12-02 10:00:00.000", "INFO", source, "before")
+
+                return
 
             yield from super().parse_lines(lines, source)
 
+    class BrokenReader:
+        def lines(self, source):
+            if source.endswith("file0.log"):
+                yield "first\n"
+                raise OSError("bad data")
+
+            yield from ()
+
     rec = Recorder()
-    ingest = Ingest(db, Registry(Breaks(total=50)), **rec.kwargs())
+    ingest = Ingest(db, Registry(Breaks(total=50)), reader=BrokenReader(), **rec.kwargs())
     files = make_files(tmp_path, 2)
     ingest.add(files, "Gated")
     rec.wait_loaded()
 
     assert len(rec.errors) == 1 and "bad data" in rec.errors[0][1]
     assert files[0] not in ingest.positions and files[1] in ingest.positions
-    assert rec.loaded == [50]  # the bad file wrote nothing (its batch was not full)
+    assert rec.loaded == [51]  # the row read before the error is kept
     assert ingest.progress().files_done == 1
 
 
@@ -481,7 +494,7 @@ def test_a_raising_callback_does_not_leave_the_loader_busy(db, tmp_path):
     assert ingest._thread is None and calls == [50]
 
     ingest.on_loaded = kwargs["on_loaded"]
-    ingest.add(make_files(tmp_path, 1)[0:1], "Gated")  # already listed: loads again
+    ingest.load(make_files(tmp_path, 1)[0:1])  # already listed: a reload
     rec.wait_loaded()
     assert wait_until(lambda: not ingest.busy)
     assert ingest.wait_idle(1) is True
@@ -500,7 +513,7 @@ def test_an_escaping_base_exception_resets_the_state(db, tmp_path, monkeypatch):
     assert wait_until(lambda: not ingest.busy)
     assert ingest._thread is None and not ingest._load_cancel.is_set()
     monkeypatch.undo()
-    ingest.add(make_files(tmp_path, 1), "Gated")  # a new load still starts
+    ingest.load(make_files(tmp_path, 1))  # a new load still starts (reload: 3.5b)
     assert wait_until(lambda: total_rows(db) == 10)
 
 

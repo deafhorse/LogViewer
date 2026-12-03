@@ -21,6 +21,7 @@ How ``Ingest`` uses the callbacks (see ``logview.services.ingest``):
     on_refresh()                           via ``schedule``, worker thread
     on_progress(LoadProgress)              worker thread, at most 4 per second
     on_cancelled(LoadResult)               via ``schedule``, worker thread
+    on_notice(text)                        worker thread, once per file
     schedule(fn, *args)                    "run fn on the UI thread"
 
 ``ingest_callbacks(sink)`` returns keyword arguments for ``Ingest`` /
@@ -58,6 +59,7 @@ KINDS = (
     "dropped",
     "progress",
     "cancelled",
+    "notice",
 )
 
 _DISPOSABLE = ("status", "refresh", "progress")
@@ -69,7 +71,7 @@ class Event:
     the ``kind`` are filled in.
 
     kind     one of KINDS
-    text     status text, or the error message
+    text     status text, the error message, or the notice
     title    error title
     source   source path (source_added)
     parser   parser name (source_added)
@@ -261,6 +263,9 @@ def ingest_callbacks(sink):
             )
         )
 
+    def on_notice(text):
+        sink.put(Event("notice", text=str(text)))
+
     def on_cancelled(result):
         sink.put(
             Event(
@@ -280,6 +285,7 @@ def ingest_callbacks(sink):
     return {
         "on_progress": on_progress,
         "on_cancelled": on_cancelled,
+        "on_notice": on_notice,
         "on_source_added": on_source_added,
         "on_sources_cleared": on_sources_cleared,
         "on_status": on_status,

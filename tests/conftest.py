@@ -77,10 +77,18 @@ def _pinned_clock():
 
     from logview.core.parsers import timestamps
 
+    from logview.services import ingest
+
     original = timestamps.current_time
+    original_reference = ingest.file_reference_time
     timestamps.current_time = lambda: datetime(2026, 12, 2, 12, 0, 0)
+    # the loader reads year-less dates with the file's modification time
+    # (3.5b); the test files get today's date, so pin that to the clock too.
+    # Tests of the feature itself put ``ingest.mtime_reference`` back.
+    ingest.file_reference_time = lambda path: None
     yield
     timestamps.current_time = original
+    ingest.file_reference_time = original_reference
 
 
 def _build_new_namespace():

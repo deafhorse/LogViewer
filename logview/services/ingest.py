@@ -16,16 +16,20 @@ Callbacks ``on_error`` (and the load worker's work) run on the worker thread;
 run them on its UI thread.
 """
 
+import io
 import os
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import islice
 from time import monotonic as _monotonic
 
+from logview.core.parsers import timestamps
+from logview.core.parsers.base import plain_text_row
 from logview.core.paths import COMPRESSED
-from logview.core.readers import SourceReader
+from logview.core.readers import SourceReader, plain_file_encoding
 
 BATCH_SIZE = 10000
 """Rows collected before they are written to the database during a load."""
@@ -47,7 +51,131 @@ CLOSE_TIMEOUT = 5.0
 TAIL_INTERVAL = 1
 """Seconds between two polling passes of the tail loop."""
 
+TAIL_READ_BYTES = 16 * 1024 * 1024
+"""One tail pass reads at most this much of a file at a time."""
+
 DEFAULT_PARSER = "Auto Detect"
+
+
+def mtime_reference(path):
+    """The file's modification time as a local datetime (None if it cannot
+    be read): the "now" for dates without a year."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path))
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+file_reference_time = mtime_reference
+"""``(path) -> datetime or None``: the "now" used to read year-less dates in
+that file.  A module variable so tests can replace it."""
+
+
+def _lines(count):
+    return "1 line" if count == 1 else f"{count:,} lines"
+
+
+def bad_lines_text(source, bad=0, repaired=0):
+    """The one-per-file notice: ``bad`` lines the parser could not read (kept
+    as plain text), ``repaired`` rows whose characters or values the database
+    could not take (stored with replacements)."""
+    name = os.path.basename(str(source)) or str(source)
+    parts = []
+
+    if bad:
+        verb = "was" if bad == 1 else "were"
+        parts.append(
+            f"{_lines(bad)} could not be read and {verb} kept as plain text"
+        )
+
+    if repaired:
+        verb = "was" if repaired == 1 else "were"
+        parts.append(
+            f"{_lines(repaired)} could not be read fully and {verb} "
+            "stored with replacements"
+        )
+
+    return f"{name}: " + "; ".join(parts) + "."
+
+
+def _source_key(path):
+    """What makes two spellings of a path the same file: case (on Windows),
+    slashes, relative or absolute."""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _well_formed(row):
+    try:
+        return len(row) == 4
+    except TypeError:
+        return False
+
+
+def _parse_each(parser, lines, source, on_bad_line):
+    """Rows for parsers that only have ``parse``: a line that makes the
+    parser raise, or a row that is not 4 values, becomes a plain INFO row
+    instead of ending the file."""
+    parse = parser.parse
+
+    for line in lines:
+        try:
+            row = parse(line, source)
+        except Exception:
+            row = plain_text_row(line, source)
+            on_bad_line()
+        else:
+            if row and not _well_formed(row):
+                row = plain_text_row(line, source)
+                on_bad_line()
+
+        if row:
+            yield row
+
+
+class _ReaderFailed(Exception):
+    """The file could not be read (not a parser problem); wraps the cause."""
+
+
+def _parse_lines_guarded(parser, lines, source, on_bad_line):
+    """Rows from a plugin's ``parse_lines`` that may raise on one line.  The
+    line that was being read when it raised becomes a plain INFO row and the
+    rest of the file goes through ``parser.parse`` line by line.  A failure of
+    the file reader itself still ends the load (with its own error)."""
+    iterator = iter(lines)
+    last = [None]
+
+    def tracked():
+        while True:
+            try:
+                line = next(iterator)
+            except StopIteration:
+                return
+            except Exception as exc:
+                raise _ReaderFailed() from exc
+
+            last[0] = line
+            yield line
+
+    try:
+        for row in parser.parse_lines(tracked(), source):
+            if row and not _well_formed(row):
+                row = plain_text_row(str(last[0] or row), source)
+                on_bad_line()
+
+            if row:
+                yield row
+
+        return
+    except _ReaderFailed as failed:
+        raise failed.__cause__
+    except Exception:
+        row = plain_text_row(last[0], source) if last[0] else None
+        on_bad_line()
+
+        if row:
+            yield row
+
+    yield from _parse_each(parser, iterator, source, on_bad_line)
 
 
 def _noop(*args, **kwargs):
@@ -128,6 +256,41 @@ class Ingest:
     on_progress      ``(LoadProgress)`` - worker thread, at most 4 per second
     on_cancelled     ``(LoadResult)`` - a load was stopped; called (via
                      ``schedule``) just before ``on_loaded``
+    on_notice        ``(text)`` - worker thread, at most once per file: some
+                     of its lines could not be read and were kept as plain
+                     text (``bad_lines_text``)
+
+    Rules (3.5b):
+
+    * One bad line never aborts a file: a line whose parser raises becomes an
+      INFO row without time holding the raw text; a row SQLite cannot store
+      is repaired by ``Database.insert`` (also counted as a bad line).
+    * No duplicate rows (B1, B14): ``add`` loads only sources that are not
+      in the list yet (two spellings of one path - case, slashes, relative -
+      are the same source; the first spelling is kept for display); a listed
+      source that was cut short or failed is reloaded by ``add``; ``load`` of
+      a listed source (a reload) first deletes that source's old rows, then
+      reads it again.
+    * Text encoding follows the BOM (UTF-8, UTF-16 LE/BE), otherwise UTF-8
+      with replacement characters; the same for compressed files and tail.
+    * Year-less dates (syslog, Asterisk) use the file's modification time as
+      "now".
+    * A plain load stores a last line without a newline as a row (like
+      logp.py) and saves as tail position the number of bytes it actually
+      read (not the file size afterwards: nothing is skipped), so a line that
+      is still being written when the file is loaded is not completed by
+      tail later (its rest arrives as a separate row).  Tail itself never
+      reads past the last newline: an unfinished last line waits in the file
+      until its newline is there.
+    * Tail only reads files that have a saved position.  A file that was cut
+      short (Cancel) or failed has none (it would be read from 0 and
+      duplicate its rows); ``add`` of it reloads it, and a finished reload
+      makes it tail-able.  Files that are queued or being loaded are not
+      tailed either; tail and the loader never work on a file at the same
+      time (``_io_lock``).
+    * A file that became smaller than its saved position (rotation) is read
+      from 0.
+    * Only one tail loop runs: ``tail()`` returns at once when one is running.
 
     Stopping: ``cancel()`` (sets ``cancel_event``) stops everything for good;
     ``LogSession.close`` uses it.  ``cancel_load()`` is the Cancel button: it
@@ -159,6 +322,7 @@ class Ingest:
         live_tail=lambda: False,
         on_progress=_noop,
         on_cancelled=_noop,
+        on_notice=_noop,
     ):
         self.db = db
         self.parser_registry = parser_registry
@@ -173,11 +337,17 @@ class Ingest:
         self.live_tail = live_tail
         self.on_progress = on_progress
         self.on_cancelled = on_cancelled
+        self.on_notice = on_notice
         self.cancel_event = threading.Event()
         self.sources = []
         self.parsers = {}
         self.positions = {}
 
+        self._cut = set()  # cut short or failed: ``add`` reloads them
+        self._seen = set()  # sources a load was started for (rows may exist)
+        self._io_lock = threading.Lock()  # tail pass / loader start per file
+        self._pending = {}  # source -> times queued or loading
+        self._tail_running = threading.Lock()
         self._state = threading.Lock()
         self._load_cancel = threading.Event()
         self._jobs = deque()
@@ -238,32 +408,68 @@ class Ingest:
     def _stopping(self):
         return self.cancel_event.is_set() or self._load_cancel.is_set()
 
+    def is_open(self, path):
+        """True if ``path`` (any spelling of it) is in the source list and
+        loaded completely; a cut-short or failed file is not "open": ``add``
+        reads it again."""
+        key = _source_key(path)
+
+        with self._state:
+            for source in self.sources:
+                if _source_key(source) == key:
+                    return source not in self._cut
+
+        return False
+
     def add(self, sources, parser_name):
         added = []
+        reload = []
 
         with self._state:  # shared with ``_drop_unstarted``
-            for source in sources:
-                if source in self.sources:
-                    continue
+            listed = {_source_key(source): source for source in self.sources}
 
-                self.sources.append(source)
-                self.parsers[source] = parser_name
-                added.append(source)
+            for source in sources:
+                key = _source_key(source)
+                existing = listed.get(key)
+
+                if existing is None:
+                    self.sources.append(source)
+                    self.parsers[source] = parser_name
+                    listed[key] = source
+                    added.append(source)
+                elif existing in self._cut and existing not in reload:
+                    self.parsers[existing] = parser_name
+                    reload.append(existing)
+
+            # marked before anything else can run: tail leaves them alone
+            for source in added + reload:
+                self._pending[source] = self._pending.get(source, 0) + 1
 
         for source in added:
             self.on_source_added(source, parser_name)
 
-        if sources:
-            self.load(sources)
+        # B1/B14: a source that is already listed has its rows already
+        if added or reload:
+            self._enqueue(added + reload, marked=True)
+        elif sources:
+            self.on_status("These files are already open - nothing was loaded again.")
 
     def remove_all(self):
         self.sources.clear()
         self.parsers.clear()
         self.positions.clear()
+        self._cut.clear()
 
         self.on_sources_cleared()
 
     def load(self, sources):
+        """Read listed sources (again): a reload replaces their old rows."""
+        with self._state:
+            listed = {_source_key(source): source for source in self.sources}
+
+        self._enqueue([listed.get(_source_key(s), s) for s in sources])
+
+    def _enqueue(self, sources, marked=False):
         sources = list(sources)
 
         self.on_status(
@@ -274,6 +480,10 @@ class Ingest:
             self._jobs.append(sources)
             self._files_total += len(sources)
             self._busy = True
+
+            if not marked:
+                for source in sources:
+                    self._pending[source] = self._pending.get(source, 0) + 1
 
             if self._thread is None:
                 self._files_total = len(sources)
@@ -322,6 +532,7 @@ class Ingest:
         self._thread = None
         self._busy = False
         self._current = ""
+        self._pending.clear()
         self._load_cancel.clear()
 
     def _run_job(self, sources):
@@ -339,10 +550,13 @@ class Ingest:
 
             self._current = source
             self._notify_progress()
-            written = [0]
+            written = [0, 0, 0]  # rows written, lines kept as plain text, rows repaired
 
             try:
-                cut = self._load_file(source, written)
+                try:
+                    cut = self._load_file(source, written)
+                finally:
+                    self._file_finished(source, written[1], written[2])
 
                 total += written[0]
 
@@ -350,20 +564,17 @@ class Ingest:
                     cancelled = True
                     cut_source = source
                     cut_rows = written[0]
-                    rest = sources[index + 1:]
-
-                    if not cut_rows:
-                        # no row of it was written: it is as good as never
-                        # opened, so it leaves the list and can be opened again
-                        rest = [source, *rest]
-
-                    not_started = self._drop_unstarted(rest)
-
-                    if not cut_rows:
-                        not_started -= 1
+                    self._cut.add(source)
+                    # no row of it written: it is as good as never opened, so it
+                    # leaves the list and can be opened again
+                    not_started = self._drop_unstarted(
+                        sources[index + 1:],
+                        forget=[] if cut_rows else [source],
+                    )
 
                     break
 
+                self._cut.discard(source)
                 self.save_position(source)
 
                 with self._state:
@@ -371,6 +582,7 @@ class Ingest:
 
             except Exception as exc:
                 total += written[0]
+                self._cut.add(source)  # no position: tail must not re-read it
 
                 try:
                     self.on_error(
@@ -397,27 +609,60 @@ class Ingest:
 
         self.schedule(self.on_loaded, total)
 
-    def _drop_unstarted(self, rest):
+    def _file_finished(self, source, bad_lines, repaired=0):
+        """A file is done (or stopped, or failed): it can be tailed again
+        (unless it is cut), and its one notice about unreadable lines goes
+        out."""
+        with self._state:
+            left = self._pending.get(source, 0) - 1
+
+            if left > 0:
+                self._pending[source] = left
+            else:
+                self._pending.pop(source, None)
+
+        if bad_lines or repaired:
+            try:
+                self.on_notice(bad_lines_text(source, bad_lines, repaired))
+            except Exception:
+                pass  # a broken callback must not stop the load
+
+    def _drop_unstarted(self, rest, forget=()):
         """The load was stopped: files that never started, and the jobs queued
         behind this one, leave the source list (they have no rows, so
         opening them again later must not be refused).  Clears the cancel
-        flag.  Returns how many files were dropped."""
+        flag.  ``forget`` are finished files that leave the list too (they are
+        not counted).  Returns how many files were dropped."""
         with self._state:
             for job in self._jobs:
                 rest = [*rest, *job]
                 self._files_total -= len(job)
 
+            for source in rest:
+                left = self._pending.get(source, 0) - 1
+
+                if left > 0:
+                    self._pending[source] = left
+                else:
+                    self._pending.pop(source, None)
+
+                self._cut.discard(source)
+
             self._jobs.clear()
             self._load_cancel.clear()
+            count = len(rest)
+            rest = [*rest, *forget]
 
             for source in rest:
+                self._cut.discard(source)
+
                 if source in self.sources:
                     self.sources.remove(source)
 
                 self.parsers.pop(source, None)
                 self.positions.pop(source, None)
 
-        return len(rest)
+        return count
 
     def _notify_progress(self):
         now = _monotonic()
@@ -430,8 +675,9 @@ class Ingest:
 
     def _load_file(self, source, written):
         """Read, parse and store one file.  ``written[0]`` counts the rows
-        written to the database (also when an error follows).  Returns True
-        when the load was stopped half way through the file."""
+        written to the database, ``written[1]`` the lines that were kept as
+        plain text (both also when an error follows).  Returns True when the
+        load was stopped half way through the file."""
         parser = self.parser_registry.get(
             self.parsers.get(
                 source,
@@ -439,21 +685,40 @@ class Ingest:
             )
         )
 
-        lines = self.reader.lines(source)
+        # B1/B14: reading a file again replaces its old rows.  Under the lock
+        # that tail holds for a pass over this file, and the position goes
+        # first, so tail cannot read the file from 0 in between.
+        with self._io_lock:
+            self.positions.pop(source, None)
 
-        if callable(
-            getattr(parser, "parse_lines", None)
-        ):
-            rows = parser.parse_lines(
-                lines,
-                source,
-            )
-        else:
-            rows = (
-                parser.parse(line, source)
-                for line in lines
-            )
+            if source in self._seen:
+                self.db.delete_source(source)
 
+            self._seen.add(source)
+
+        self.reader_end_forget(source)
+
+        def bad_line():
+            written[1] += 1
+
+        with timestamps.reference_time(file_reference_time(source)):
+            lines = self.reader.lines(source)
+
+            if callable(getattr(parser, "parse_lines", None)):
+                if getattr(parser, "handles_bad_lines", False):
+                    rows = parser.parse_lines(
+                        lines,
+                        source,
+                        on_bad_line=bad_line,
+                    )
+                else:
+                    rows = _parse_lines_guarded(parser, lines, source, bad_line)
+            else:
+                rows = _parse_each(parser, lines, source, bad_line)
+
+            return self._store(rows, written)
+
+    def _store(self, rows, written):
         batch = []
         last_flush = _monotonic()
         rows = iter(rows)
@@ -464,7 +729,16 @@ class Ingest:
                 # exactly the batches written before the stop
                 return True
 
-            chunk = list(islice(rows, CHUNK_SIZE))
+            chunk = []
+
+            try:
+                chunk.extend(islice(rows, CHUNK_SIZE))
+            except Exception:
+                # the file could not be read to its end (e.g. a damaged .gz):
+                # what was read before the error is kept
+                batch.extend([row for row in chunk if row])
+                self._write(batch, written)
+                raise
 
             if not chunk:
                 break
@@ -494,26 +768,62 @@ class Ingest:
         if not batch:
             return
 
-        self.db.insert(batch)
+        repaired = self.db.insert(batch)
         written[0] += len(batch)
+
+        if isinstance(repaired, int):  # rows SQLite could not take as they were
+            written[2] += repaired
 
         with self._state:
             self._rows += len(batch)
 
+    def reader_end_forget(self, source):
+        ends = getattr(self.reader, "read_end", None)
+
+        if isinstance(ends, dict):
+            ends.pop(source, None)
+
     def save_position(self, source):
+        """The tail position of a file that was loaded completely: the bytes
+        the reader actually read (the file size if the reader does not say)."""
         if source.endswith(COMPRESSED):
             return
 
-        try:
-            self.positions[source] = os.path.getsize(source)
-        except OSError:
-            pass
+        ends = getattr(self.reader, "read_end", None)
+        end = ends.pop(source, None) if isinstance(ends, dict) else None
+
+        if end is None:
+            try:
+                end = os.path.getsize(source)
+            except OSError:
+                return
+
+        self.positions[source] = end
 
     def tail(self):
+        """Poll the plain files for new lines while ``live_tail()`` is true
+        (blocking: the caller runs it in its own thread).  Only one loop runs
+        at a time: a second call returns at once, and if the first loop was
+        just about to stop it picks the work up again."""
+        while True:
+            if not self._tail_running.acquire(blocking=False):
+                return  # the running loop sees live_tail() again by itself
+
+            try:
+                self._tail_loop()
+            finally:
+                self._tail_running.release()
+
+            # tail was switched off and on again while the old loop was
+            # leaving: that second call returned at once, so go on here
+            if not (self.live_tail() and not self.cancel_event.is_set()):
+                return
+
+    def _tail_loop(self):
         while self.live_tail() and not self.cancel_event.is_set():
             added = 0
 
-            for source in self.sources:
+            for source in list(self.sources):
                 if self.cancel_event.is_set():
                     break
 
@@ -521,49 +831,7 @@ class Ingest:
                     continue
 
                 try:
-                    size = os.path.getsize(source)
-
-                    position = self.positions.get(
-                        source,
-                        0,
-                    )
-
-                    if size < position:
-                        position = 0
-
-                    if size == position:
-                        continue
-
-                    parser = self.parser_registry.get(
-                        self.parsers.get(
-                            source,
-                            DEFAULT_PARSER,
-                        )
-                    )
-
-                    rows = []
-
-                    with open(
-                        source,
-                        encoding="utf-8",
-                        errors="replace",
-                    ) as file:
-                        file.seek(position)
-
-                        for line in file:
-                            row = parser.parse(
-                                line,
-                                source,
-                            )
-
-                            if row:
-                                rows.append(row)
-
-                        self.positions[source] = file.tell()
-
-                    self.db.insert(rows)
-                    added += len(rows)
-
+                    added += self._tail_source(source)
                 except Exception:
                     continue
 
@@ -571,3 +839,101 @@ class Ingest:
                 self.schedule(self.on_refresh)
 
             time.sleep(TAIL_INTERVAL)
+
+    def _tail_source(self, source):
+        """Read what was appended to one plain file since the saved position
+        and store it.  Only complete lines are taken; the position moves to
+        just after the last newline, so an unfinished line is read again once
+        its newline is there.  Returns the number of rows added.  Does
+        nothing for a file that is queued or loading, or has no saved position
+        (never loaded, cut short, failed)."""
+        with self._io_lock:
+            return self._tail_locked(source)
+
+    def _tail_locked(self, source):
+        with self._state:
+            if source in self._pending:
+                return 0
+
+        if source not in self.positions:
+            return 0
+
+        size = os.path.getsize(source)
+        position = self.positions[source]
+
+        if size < position:
+            position = 0  # the file became smaller: rotated, read from the start
+            self.positions[source] = 0
+
+        if size == position:
+            return 0
+
+        parser = self.parser_registry.get(
+            self.parsers.get(
+                source,
+                DEFAULT_PARSER,
+            )
+        )
+
+        codec, offset = plain_file_encoding(source)
+        position = max(position, offset)
+        step = 2 if codec.startswith("utf-16") else 1
+        position -= (position - offset) % step  # UTF-16: whole characters
+        newline = chr(10).encode(codec)
+        added = 0
+        bad = 0
+
+        with open(source, "rb") as file, timestamps.reference_time(
+            file_reference_time(source)
+        ):
+            while position < size:
+                file.seek(position)
+                data = file.read(min(size - position, TAIL_READ_BYTES))
+                end = _last_newline_end(data, newline, step)
+
+                if end == 0:
+                    if len(data) < TAIL_READ_BYTES:
+                        break  # an unfinished last line: wait for its newline
+
+                    end = len(data) - len(data) % step  # one giant line: cut it
+
+                text = data[:end].decode(codec, errors="replace")
+                rows = []
+
+                for line in io.StringIO(text, newline=None):
+                    try:
+                        row = parser.parse(line, source)
+                    except Exception:
+                        row = plain_text_row(line, source)
+                        bad += 1
+
+                    if row:
+                        rows.append(row)
+
+                repaired = self.db.insert(rows)
+                added += len(rows)
+                position += end
+                self.positions[source] = position
+
+                if isinstance(repaired, int):
+                    bad += repaired
+
+        if bad:
+            # on its own (a status line): not a note of some later load
+            try:
+                self.on_status(bad_lines_text(source, bad))
+            except Exception:
+                pass
+
+        return added
+
+
+def _last_newline_end(data, newline, step):
+    """Index just after the last newline of ``data`` (0 if there is none);
+    in UTF-16 only a newline on a 2-byte boundary counts."""
+    end = data.rfind(newline)
+
+    while end != -1 and end % step:
+        end = data.rfind(newline, 0, end)
+
+    return 0 if end == -1 else end + len(newline)

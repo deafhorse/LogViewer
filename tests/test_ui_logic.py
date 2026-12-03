@@ -256,7 +256,7 @@ def test_cancelled_text_says_which_file_was_cut_short():
     text = logic.cancelled_text("/var/log/app.log", 120000, 312000, 0)
     assert text.startswith("Cancelled. 312,000 rows were loaded.")
     assert "app.log was cut short (120,000 of its rows are loaded)" in text
-    assert "Clear all" in text
+    assert "Open it again to load it completely" in text
     assert "never started" not in text
 
 
