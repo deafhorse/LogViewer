@@ -54,6 +54,28 @@ silently - each changed expectation is named in the commit message.
 **Setup:** `py -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt`.
 
 **Open list (in order):** (target architecture: section 3)
+0. **NEXT: Phase 4a - NiceGUI walking skeleton** (user decision 2026-12-03: before the rest of
+   Phase 3, to test the UI<->services threading early and let the user try the app).
+   Scope - only this:
+   - Start with `.venv\Scripts\python -m logview` (`logview/__main__.py` -> `logview/ui/`).
+     `ui.run(host="127.0.0.1", reload=False)`, opens a normal browser tab (no native window).
+   - One `LogSession` per app process (single local user); its database is **emptied at
+     every start** (fixes B7 for the new app); `close()` on app shutdown.
+   - Open file/folder: path text field + a simple server-side folder browser dialog (lists
+     drives/folders/files on this PC; no browser upload). Parser drop-down from the registry.
+   - Log grid (virtualised, e.g. `ui.aggrid`) with time, level, file name, message; filter box
+     using the existing filter language; filter errors shown in plain language, no crash.
+     Uses today's queries (10000-row limit, newest first) - paging comes with 3.4.
+   - Status line: loading progress / done / errors.
+   - Threading rule: ingest callbacks run on worker threads and must NOT touch NiceGUI
+     elements. They put events into a thread-safe queue; a `ui.timer` on the page drains it
+     and updates the screen. This is `schedule` for NiceGUI.
+   - Live tail off in the skeleton (comes in Phase 5).
+   - Not in scope: chart, highlights, SQL tab, CSV, tail, saved settings, styling polish.
+   - Proof: tests for the non-visual parts (queue bridge, start-up clearing, path browser
+     listing) + a NiceGUI smoke test if `nicegui.testing` works without a real browser; then
+     look at the running app in the browser with the synthetic sample logs. Report what was
+     NOT checked.
 1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
    3.1 DONE (see above)
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10)
@@ -76,8 +98,8 @@ silently - each changed expectation is named in the commit message.
 4. Phase 6 (optional) - packaging (native window or .exe).
 
 **Open decisions for the user:**
-- Browser tab or own desktop window (NiceGUI native mode)?
-- Empty the database at every start?
+- DECIDED 2026-12-03: browser tab (not native window) - can switch later.
+- DECIDED 2026-12-03: empty the database at every start of the new app.
 - Keep the Tk version working, or retire it once the NiceGUI version is equal?
 
 **Out of scope for now:** new features beyond what `logp.py` has; anything network-facing.
