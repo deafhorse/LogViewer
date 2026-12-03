@@ -44,7 +44,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1245 tests, about 20 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1307 tests, about 25 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -196,7 +196,12 @@ silently - each changed expectation is named in the commit message.
      (ingest speed itself is 3.5). Not in 3.4: chart counts (with the chart, Phase 5), SQL
      tab (Phase 5).
    - Independent review (storage/SQL).
-0d. **3.4b Scroll the whole result (NEXT, planned 2026-12-03; user request):** users like
+0d. **3.4b Scroll the whole result - DONE 2026-12-03 (commit 8935106, reviewed, checked in
+   the browser with 1.05M rows: ~0.1 s anywhere, 13 MB browser memory).** Code:
+   `ui/log_grid.py` (AG Grid infinite model + JS datasource; events `logview_rows`,
+   `logview_locate`), `session.search(order=)`, `position_of_time`, `position_of_row`.
+   Known limits: during a fast load the view position is best-effort for ~2 s (count cycle);
+   the pin of a jumped-to time may release early on a late scroll event. Plan was: users like
    to "load the whole file and scroll" (LogViewPlus does, then gets slow/hogs memory). Do it
    with **virtual scrolling**: AG Grid infinite row model; the scrollbar spans all N matching
    rows; the browser only holds the visible block plus a small cache (e.g. blocks of 200-500
@@ -210,7 +215,7 @@ silently - each changed expectation is named in the commit message.
    the browser. Needs a check of NiceGUI 4.1 support for a server-side datasource (JS
    `getRows` -> server event -> rows back); if impossible without new packages, stop and
    report.
-0e. **3.5 Ingest, split in two steps (planned 2026-12-03, after 3.4b):**
+0e. **3.5 Ingest, split in two steps (NEXT: 3.5a; planned 2026-12-03):**
    - **3.5a Speed + busy state.** Measure first: profile a 200k-line bench load (cProfile,
      report the top costs: reading/decoding, Auto Detect per line, regexes, timestamp
      normalisation, executemany/commit). Then fix what dominates, e.g. detect the format once
