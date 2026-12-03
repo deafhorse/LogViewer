@@ -21,7 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from logview.core import paths
-from logview.core.filter import FIELDS, FilterEngine, FilterParser
+from logview.core.filter import (
+    FIELDS,
+    AppFilterEngine,
+    FilterEngine,
+    FilterParser,
+    FilterSyntaxError,
+)
 from logview.core.parsers import ParserRegistry
 from logview.core.queries import ROW_LIMIT
 from logview.core.storage import Database
@@ -176,6 +182,9 @@ def parse_jump_time(text):
 
 def explain_filter_error(exc):
     """Turn an exception from the filter parser into a plain-language text."""
+    if isinstance(exc, FilterSyntaxError):
+        return str(exc)  # the app's filter language already speaks plainly
+
     text = str(exc)
     example = f" Example: {FILTER_EXAMPLE}"
 
@@ -372,7 +381,9 @@ class LogSession:
                 self.db.clear()  # in case a leftover file could not be deleted
 
             self.parsers = ParserRegistry(paths.parser_dir(self.app_dir))
-            self.filters = FilterEngine()
+            # the app (records mode) gets the new filter language; the plain
+            # session keeps logp.py's, which the reference tests compare with
+            self.filters = AppFilterEngine() if records else FilterEngine()
             self.highlight_rules = []
             self.ingest = Ingest(
                 self.db,
@@ -671,6 +682,16 @@ class LogSession:
                 "The filter could not be read. Check it and try again. "
                 f"Example: {FILTER_EXAMPLE}"
             ), repr(exc)
+
+        for value in params:
+            if isinstance(value, str):
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError:
+                    return None, None, (
+                        "The filter contains a character that cannot be "
+                        "searched. Remove it."
+                    ), "UnicodeEncodeError"
 
         return where, params, None, None
 

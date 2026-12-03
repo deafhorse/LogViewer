@@ -13,6 +13,7 @@ accepted everywhere too (logp.py's rules carry an extra "tag" key).
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 
 @dataclass
@@ -48,6 +49,9 @@ def conditions(node):
     if node[0] == "COND":
         return [node]
 
+    if node[0] == "NOT":  # app filter language: a left-out text is not coloured
+        return []
+
     return (
         conditions(node[1])
         + conditions(node[2])
@@ -80,6 +84,76 @@ def regex(pattern):
         )
     except re.error:
         return None
+
+
+@lru_cache(maxsize=512)
+def _piece(piece):
+    """Regex for a part of a pattern without '*' ('?' = one character)."""
+    return re.compile(
+        "".join("." if c == "?" else re.escape(c) for c in piece), re.I
+    )
+
+
+def wildcard_spans(text, pattern):
+    """The matches of a pattern that has a '*', as (start, end) pairs: the
+    same matches as ``regex(pattern).finditer(text)`` (leftmost, longest
+    within a line, none across a line break), found in linear time.  The
+    regex ``a.*a.*a.*b`` backtracks for ages on a long line; this cuts the
+    pattern at '*' and looks for the pieces one after the other."""
+    pieces = pattern.split("*")
+    first, last = pieces[0], pieces[-1]
+    middle = [p for p in pieces[1:-1] if p]
+    found = []
+    base = 0
+
+    for line in text.split("\n"):
+        line_end = base + len(line)
+        pos = base
+
+        while pos <= line_end:
+            if first:
+                match = _piece(first).search(text, pos, line_end)
+
+                if not match:
+                    break
+
+                start, cur = match.start(), match.end()
+            else:
+                start = cur = pos
+
+            for piece in middle:
+                match = _piece(piece).search(text, cur, line_end)
+
+                if not match:
+                    break
+
+                cur = match.end()
+            else:
+                if last:
+                    size = len(last)
+                    end = -1
+
+                    for at in range(line_end - size, cur - 1, -1):
+                        if _piece(last).match(text, at, at + size):
+                            end = at + size
+                            break
+                else:
+                    end = line_end
+
+                if end >= 0:
+                    if end > start:
+                        found.append((start, end))
+                        pos = end
+                    else:
+                        pos = start + 1
+
+                    continue
+
+            break
+
+        base = line_end + 1
+
+    return found
 
 
 def contrast(color):
@@ -135,20 +209,26 @@ def spans(text, rules, filters):
         for condition in conditions(ast):
             pattern = condition[3]
 
-            if not pattern:
-                continue
+            if not pattern or condition[2] in ("<", "<=", ">", ">="):
+                continue  # level>=WARNING has no text to colour
 
-            compiled = regex(pattern)
+            text_pattern = str(pattern)
 
-            if not compiled:
-                continue
+            if "*" in text_pattern and "\n" not in text_pattern:
+                found = wildcard_spans(text, text_pattern)
+            else:
+                compiled = regex(pattern)
 
-            for match in compiled.finditer(text):
-                if match.start() == match.end():
+                if not compiled:
                     continue
 
-                result.append(
-                    (match.start(), match.end(), rule)
-                )
+                found = [
+                    (m.start(), m.end())
+                    for m in compiled.finditer(text)
+                    if m.start() != m.end()
+                ]
+
+            for start, end in found:
+                result.append((start, end, rule))
 
     return result

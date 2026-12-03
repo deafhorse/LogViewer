@@ -69,7 +69,7 @@ class AutoParser:
             if row:
                 return row, None, False
 
-        row = self.syslog.parse_strict(line, source)
+        row = self.syslog.parse_strict(line, source, True)
 
         if row:
             return row, None, False

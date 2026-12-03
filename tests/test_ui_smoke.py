@@ -109,7 +109,7 @@ async def _scenario(app_dir):
 
         # a bad filter gives a plain message, no crash
         user.find(marker="filter").type("level=ERROR AND").trigger("keydown.enter")
-        assert await wait_for(lambda: "could not be read" in label_text(user, "count"))
+        assert await wait_for(lambda: "ends with AND" in label_text(user, "count"))
         assert "Filter not applied" in label_text(user, "count")
 
         # a missing path gives a plain message

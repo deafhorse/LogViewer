@@ -60,7 +60,8 @@ def test_count_matches_the_search(app_session):
 
 @pytest.mark.parametrize(
     "text",
-    ["level=ERROR AND", "nosuchfield=1", "(level=ERROR", "AND OR", "level=ERROR OR OR x"],
+    ["level=ERROR AND", "(level=ERROR", "AND OR", "level=ERROR OR OR x",
+     '"open quote', "level>=WARNNG", "NOT", "(", "id>1", "\ud800"],
 )
 def test_count_bad_filter_never_raises(app_session, text):
     result = app_session.count(text)

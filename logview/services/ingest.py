@@ -28,6 +28,8 @@ from datetime import datetime
 from itertools import islice
 from time import monotonic as _monotonic
 
+from logview.core.levels import ALIASES as _LEVEL_ALIASES
+from logview.core.levels import INFO_RANK, SEVERITY
 from logview.core.parsers import timestamps
 from logview.core.parsers.base import plain_text_row
 from logview.core.paths import COMPRESSED
@@ -189,21 +191,83 @@ def _parse_lines_guarded(parser, lines, source, on_bad_line):
     yield from _parse_each(parser, iterator, source, on_bad_line)
 
 
+_PLAIN_LEVELS = frozenset(
+    {"TRACE", "DEBUG", "INFO", "NOTICE", "WARNING", "ERROR", "CRITICAL", "FATAL"}
+)
+_NUL = chr(0)
+
+
+def _canonical_row(row):
+    """Records mode: the row with the level written out in full (``WARN`` ->
+    ``WARNING``, ``ERR`` -> ``ERROR``, ``CRIT`` -> ``CRITICAL``; any case) and
+    a NUL character in the level or message replaced by U+FFFD (SQLite's text
+    functions stop at a NUL, so such a row could not be searched).  Returns
+    the same object when nothing changes; a row of another shape is left as
+    it is."""
+    if type(row) is tuple and len(row) == 4:
+        level, message = row[1], row[3]
+
+        if (
+            type(level) is str
+            and level in _PLAIN_LEVELS
+            and type(message) is str
+            and _NUL not in message
+        ):
+            return row  # the common case, cheap
+    elif type(row) is list and len(row) == 4:
+        level, message = row[1], row[3]
+    else:
+        return row
+    new_level, new_message = level, message
+
+    if type(level) is str:
+        full = _LEVEL_ALIASES.get(level)
+
+        if full is None and level.isascii() and not level.isupper():
+            full = _LEVEL_ALIASES.get(level.upper())
+
+        if full is not None:
+            new_level = full
+        elif "\x00" in level:
+            new_level = level.replace("\x00", "\ufffd")
+
+    if type(message) is str and "\x00" in message:
+        new_message = message.replace("\x00", "\ufffd")
+
+    if new_level is level and new_message is message:
+        return row
+
+    return (row[0], new_level, row[2], new_message)
+
+
 def _record_parser(parser):
     """``(line, source) -> (row, extra, structured)`` for any parser: the
     parser's own ``parse_record`` if it has one (the built-in JSON and Auto
-    Detect parsers), else ``parse`` (no extra fields; never structured)."""
+    Detect parsers), else ``parse`` (no extra fields; never structured).
+    Records mode only: a short level name in the row is written out in full
+    (``WARN`` -> ``WARNING``, ``ERR`` -> ``ERROR``, ``CRIT`` -> ``CRITICAL``)
+    so one filter word finds all of them."""
     parse_record = getattr(parser, "parse_record", None)
 
-    if callable(parse_record):
-        return parse_record
+    if not callable(parse_record):
+        parse = parser.parse
 
-    parse = parser.parse
+        def parse_record(line, source):
+            return parse(line, source), None, False
 
-    def adapted(line, source):
-        return parse(line, source), None, False
+    def normalised(line, source):
+        result = parse_record(line, source)
+        row = result[0]
 
-    return adapted
+        if row is not None:
+            clean = _canonical_row(row)
+
+            if clean is not row:
+                return clean, result[1], result[2]
+
+        return result
+
+    return normalised
 
 
 def _is_line_parser(parser):
@@ -218,15 +282,8 @@ def _is_line_parser(parser):
     )
 
 
-_SEVERITY = {
-    "TRACE": 0, "VERBOSE": 0, "DEBUG": 1, "DTMF": 1,
-    "INFO": 2, "NOTICE": 2, "SECURITY": 3,
-    "WARNING": 3, "WARN": 3, "ERROR": 4,
-    "CRITICAL": 5, "FATAL": 5, "ALERT": 5, "EMERG": 5, "EMERGENCY": 5,
-}
-"""Order of the level words the parsers know; an unknown word ranks like INFO."""
-
-_INFO_RANK = _SEVERITY["INFO"]
+_SEVERITY = SEVERITY
+_INFO_RANK = INFO_RANK
 
 
 def _joined(record, parts, level=None):
@@ -289,7 +346,7 @@ def _record_rows(parse_record, members, source, on_bad_line, state):
                             pending = None
 
                         if row:
-                            yield (*row, n, None)
+                            yield (*_canonical_row(row), n, None)
 
                         continue
 
@@ -965,7 +1022,7 @@ class Ingest:
                 rows = _parse_each(parser, lines, source, bad_line)
 
             if self.records:  # a plugin's own multi-line reader: no line numbers
-                rows = ((*row, None, None) for row in rows)
+                rows = ((*_canonical_row(row), None, None) for row in rows)
 
             return self._store(rows, written)
 
@@ -1196,7 +1253,11 @@ class Ingest:
                             bad += 1
 
                         if row:
-                            rows.append((*row, None, None) if self.records else row)
+                            rows.append(
+                                (*_canonical_row(row), None, None)
+                                if self.records
+                                else row
+                            )
 
                 repaired = self.db.insert(rows)
                 added += len(rows)

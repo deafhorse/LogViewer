@@ -142,11 +142,18 @@ def test_parse_args():
 
 @pytest.mark.parametrize("example", logic.FILTER_EXAMPLES)
 def test_filter_hint_examples_compile(example):
-    from logview.core.filter import FilterEngine
+    # the hint is for the app, which uses the app filter language (3.3a);
+    # the examples show NOT, level>= and an unquoted ip:port
+    from logview.core.filter import AppFilterEngine
 
-    FilterEngine().compile(example)  # must not raise
+    AppFilterEngine().compile(example)  # must not raise
     assert example in logic.filter_hint()
-    assert "NOT" not in logic.filter_hint()
+
+
+def test_filter_hint_shows_not_and_unquoted_ip_port():
+    hint = logic.filter_hint()
+    assert "NOT" in hint
+    assert "192.0.2.10:5060" in hint and '"' not in hint
 
 
 def test_level_colours_and_width():

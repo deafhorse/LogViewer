@@ -6,9 +6,13 @@ FilterEngine is a facade with the same public methods as logp.py's class;
 the work is done in syntax.py, to_sql.py, match.py and wildcard.py.
 """
 
+from . import lang as _lang
+from . import lang_match as _lang_match
+from . import lang_sql as _lang_sql
 from . import match as _match
 from . import to_sql as _to_sql
 from . import wildcard as _wildcard
+from .lang import FilterSyntaxError
 from .syntax import FIELDS, FilterParser
 
 
@@ -40,4 +44,40 @@ class FilterEngine:
         return _match.matches(ast, row)
 
 
-__all__ = ["FIELDS", "FilterEngine", "FilterParser"]
+class AppFilterEngine:
+    """The filter language of the app (see ``lang.py``): NOT, implicit AND,
+    unquoted ``ip:port`` and times, level aliases and ``level>=WARNING``,
+    one wildcard rule for SQL and Python.  Same public methods as
+    ``FilterEngine``; a bad filter raises ``FilterSyntaxError`` (a
+    ``ValueError`` with a plain-language message)."""
+
+    FIELDS = _lang.FIELDS
+
+    def parse(self, expression):
+        return _lang.parse(expression)
+
+    def compile(self, expression):
+        ast = self.parse(expression)
+
+        if ast is None:
+            return "", []
+
+        return self.compile_node(ast)
+
+    def compile_node(self, node):
+        return _lang_sql.compile_node(node)
+
+    def compile_condition(self, node):
+        return _lang_sql.compile_condition(node)
+
+    def matches(self, ast, row):
+        return _lang_match.matches(ast, row)
+
+
+__all__ = [
+    "FIELDS",
+    "AppFilterEngine",
+    "FilterEngine",
+    "FilterParser",
+    "FilterSyntaxError",
+]

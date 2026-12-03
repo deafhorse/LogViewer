@@ -209,7 +209,8 @@ def test_position_never_raises(app_session, order):
         assert not result.ok and result.index is None and result.error
 
     bad_filter = app_session.position_of_time("level=ERROR AND", "10:30", order)
-    assert not bad_filter.ok and "could not be read" in bad_filter.error
+    # app mode: the new filter language speaks for itself (3.3a)
+    assert not bad_filter.ok and "ends with AND" in bad_filter.error
     assert not app_session.position_of_time("", "10:30", "sideways").ok
     assert app_session.count("").total == TOTAL
 

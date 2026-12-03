@@ -13,6 +13,8 @@ import threading
 from pathlib import Path
 from urllib.parse import quote
 
+from logview.core.filter.textmatch import register_functions
+
 log = logging.getLogger(__name__)
 
 WAL_SIZE_LIMIT = 64 * 1024 * 1024
@@ -186,6 +188,7 @@ class Database:
         )
 
         self.db.row_factory = sqlite3.Row
+        register_functions(self.db)
 
         if self.fast:
             mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()
@@ -222,6 +225,7 @@ class Database:
             isolation_level=None,  # no implicit BEGIN: never a stuck snapshot
         )
         conn.row_factory = sqlite3.Row
+        register_functions(conn)  # the app filter's Unicode text matching
         # second guard besides mode=ro: refuse every write statement
         conn.execute("PRAGMA query_only=ON")
         # no ATTACH / VACUUM INTO: those could create files

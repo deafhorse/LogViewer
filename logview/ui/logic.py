@@ -327,9 +327,10 @@ def port_is_free(port, host=LISTEN_HOST):
 
 
 FILTER_EXAMPLES = (
-    "level=ERROR",
-    "error AND source=*asterisk*",
-    "(warning OR error) AND source=*sip*",
+    "level>=WARNING",
+    "error NOT timeout",
+    "192.0.2.10:5060 AND NOT source=*test*",
+    "(warning OR error) source=*sip*",
 )
 """Filter examples shown as a hint; a test checks each one is accepted."""
 
