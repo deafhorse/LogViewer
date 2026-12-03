@@ -16,17 +16,22 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from logview.core import paths
+from logview.core import levels, paths
 from logview.core.filter import (
     FIELDS,
     AppFilterEngine,
     FilterEngine,
     FilterParser,
     FilterSyntaxError,
+)
+from logview.core.filter.timevalue import (  # noqa: F401  (re-exported)
+    DATE_GLOB as _DATE_GLOB,
+    DATE_START as _DATE_START,
+    JUMP_TIME_HELP,
+    parse_jump_time,
 )
 from logview.core.parsers import ParserRegistry
 from logview.core.queries import ROW_LIMIT
@@ -103,82 +108,29 @@ class PositionResult:
         return self.error is None
 
 
-_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*"
-"""Fixed text (no user input) for rows whose time starts with a date."""
+@dataclass
+class FacetResult:
+    """Outcome of ``LogSession.facets``: what the loaded data holds.
+
+    levels  ``[(level, count)]``, most severe first; ``""`` is the group of
+            rows without a level
+    files   ``[(source, count)]`` with the full stored path, by file name
+    error   None, or a plain-language message
+    detail  technical text for a debug log
+    """
+
+    levels: list = field(default_factory=list)
+    files: list = field(default_factory=list)
+    error: str | None = None
+    detail: str | None = None
+
+    @property
+    def ok(self):
+        return self.error is None
+
 
 ORDERS = ("desc", "asc")
 """The two row orders: newest first (default) and oldest first."""
-
-_JUMP_TIME = re.compile(
-    r"^(?:([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,3}))?)?)?"
-    r"|([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,3}))?)?)$",
-    re.ASCII,
-)
-
-JUMP_TIME_HELP = (
-    "Type a time like 10:30, 10:30:15 or 2026-12-02 10:30[:15]. "
-    "With only a time, the date of the newest row is used."
-)
-
-
-def parse_jump_time(text):
-    """Read what the user typed for "jump to time".
-
-    Returns ``(date, first, last)``: ``date`` is ``YYYY-MM-DD`` or None (only
-    a time was typed); ``first`` / ``last`` are ``HH:MM:SS.mmm`` - the
-    start and the end of the typed precision ("10:30" = 10:30:00.000 to
-    10:30:59.999).  Raises ``ValueError`` (with a plain message) when the text
-    is not a valid time."""
-    match = _JUMP_TIME.match(str(text or "").strip())
-
-    if not match:
-        raise ValueError("That is not a time I understand. " + JUMP_TIME_HELP)
-
-    g = match.groups()
-
-    if g[0] is not None:
-        date = f"{g[0]}-{g[1]}-{g[2]}"
-        hh, mm, ss, ms = g[3], g[4], g[5], g[6]
-    else:
-        date = None
-        hh, mm, ss, ms = g[7], g[8], g[9], g[10]
-
-    if hh is None:  # a date alone: the whole day
-        hh, mm = "0", "00"
-        last_hh, last_mm = "23", "59"
-        whole_day = True
-    else:
-        last_hh, last_mm = hh, mm
-        whole_day = False
-
-    try:
-        if date:
-            datetime.strptime(date, "%Y-%m-%d")
-
-        h, m = int(hh), int(mm)
-        s_ = int(ss) if ss is not None else None
-
-        if h > 23 or m > 59 or (s_ is not None and s_ > 59):
-            raise ValueError
-    except ValueError:
-        raise ValueError(
-            "That is not a real time or date. " + JUMP_TIME_HELP
-        ) from None
-
-    if ss is None:
-        first = f"{h:02d}:{m:02d}:00.000"
-        last = f"{int(last_hh):02d}:{int(last_mm):02d}:59.999"
-
-        if whole_day:
-            last = "23:59:59.999"
-    elif ms is None:
-        first = f"{h:02d}:{m:02d}:{s_:02d}.000"
-        last = f"{h:02d}:{m:02d}:{s_:02d}.999"
-    else:
-        first = last = f"{h:02d}:{m:02d}:{s_:02d}.{ms.ljust(3, '0')}"
-
-    return date, first, last
-
 
 def explain_filter_error(exc):
     """Turn an exception from the filter parser into a plain-language text."""
@@ -643,6 +595,102 @@ class LogSession:
             )
 
         return PositionResult(index=int(found[0][0]), target=timestamp)
+
+    def check_filter(self, filter_text):
+        """None when the filter text can be read, else the plain-language
+        message (no database access)."""
+        return self._compile(filter_text)[2]
+
+    def facets(self):
+        """How many rows each level and each file has, over ALL loaded rows
+        (not narrowed by the current filter, so the chips keep showing what
+        exists).  One GROUP BY each, on a read-only connection of its own (a
+        page or a count never waits for it, nor it for them).  Never
+        raises."""
+        try:
+            _, level_rows = self.db.facet_query(
+                "SELECT level, COUNT(*) FROM logs GROUP BY level"
+            )
+            _, file_rows = self.db.facet_query(
+                "SELECT source, COUNT(*) FROM logs GROUP BY source"
+            )
+        except (sqlite3.Error, OverflowError) as exc:
+            return FacetResult(
+                error="The database could not list the levels and files.",
+                detail=repr(exc),
+            )
+
+        merged = {}
+
+        for value, count in level_rows:  # NULL and "" are one group
+            key = value if isinstance(value, str) else ""
+            merged[key] = merged.get(key, 0) + count
+
+        by_level = sorted(
+            merged.items(), key=lambda item: (-levels.rank_of(item[0]), item[0])
+        )
+        merged = {}
+
+        for value, count in file_rows:
+            key = value if isinstance(value, str) else ""
+            merged[key] = merged.get(key, 0) + count
+
+        by_file = sorted(
+            merged.items(), key=lambda item: (_file_name(item[0]).casefold(), item[0])
+        )
+
+        return FacetResult(levels=by_level, files=by_file)
+
+    def newest_time(self):
+        """The time of the newest row that has a date (canonical text), or
+        None.  Never raises.  Used for "last 15 min" and for a time typed
+        without a date."""
+        try:
+            # the index answers this at once; times start with a digit
+            _, found = self.db.read_query(
+                "SELECT MAX(timestamp) FROM logs "
+                "WHERE timestamp >= '0' AND timestamp < ':'"
+            )
+            newest = found[0][0] if found else None
+
+            if isinstance(newest, str) and _DATE_START.match(newest):
+                return newest
+
+            # odd times exist (they sort above digits): walk the index down
+            # from the top to the first one that starts with a date
+            _, found = self.db.read_query(
+                "SELECT timestamp FROM logs WHERE timestamp GLOB '"
+                + _DATE_GLOB + "' ORDER BY timestamp DESC LIMIT 1"
+            )
+            newest = found[0][0] if found else None
+        except (sqlite3.Error, OverflowError):
+            return None
+
+        return newest if isinstance(newest, str) else None
+
+    def row_by_id(self, row_id):
+        """One row (``time``, ``level``, ``file``, ``source``, ``message``)
+        or None.  Never raises.  The text is the whole stored message."""
+        try:
+            _, found = self.db.read_query(
+                "SELECT timestamp, level, source, message FROM logs WHERE id = ?",
+                [int(row_id)],
+            )
+        except (sqlite3.Error, OverflowError, TypeError, ValueError):
+            return None
+
+        if not found:
+            return None
+
+        row = found[0]
+
+        return {
+            "time": row["timestamp"],
+            "level": row["level"],
+            "file": _file_name(row["source"]),
+            "source": row["source"],
+            "message": row["message"],
+        }
 
     def interrupt_count(self):
         """Stop a count that is running (its result is ``cancelled``)."""

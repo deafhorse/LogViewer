@@ -181,7 +181,7 @@ def test_level_style_js_is_one_valid_expression():
     assert js.count("(") == js.count(")")
 
     for obj in re.findall(r"return (\{[^}]*\})", js):
-        assert re.fullmatch(r"\{ color: '[^']+'(, fontWeight: 'bold')? \}", obj), obj
+        assert re.fullmatch(r"\{ color: '[^']+'(, fontWeight: '(bold|normal)')? \}", obj), obj
 
     node = shutil.which("node")
 
@@ -341,3 +341,27 @@ def test_message_summary_line_endings_and_empty_pieces():
     assert shown == "a (+2 lines)" and "\r" not in shown
     assert logic.message_summary("a\rb")[0] == "a (+1 line)"
     assert logic.message_summary("\n\n") == ("", None)
+
+
+def test_level_style_js_has_an_explicit_default_for_other_levels():
+    """The grid recycles cells: a cell that is given null keeps the style of
+    the row it showed before (INFO rows looked red)."""
+    import shutil
+    import subprocess
+
+    js = logic.level_style_js()
+    assert "return null" not in js
+    assert js.rstrip("}").rstrip().endswith("return { color: 'inherit', fontWeight: 'normal' };")
+    node = shutil.which("node")
+
+    if node:
+        code = (
+            f"const f = ({js}); "
+            "const out = ['INFO', 'DEBUG', '', 'ERROR', 'WARNING'].map(v => JSON.stringify(f({value: v}))); "
+            "console.log(out.join('|'))"
+        )
+        result = subprocess.run([node, "-e", code], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        info, debug, empty, error, warning = result.stdout.strip().split("|")
+        assert info == debug == empty == '{"color":"inherit","fontWeight":"normal"}'
+        assert '"bold"' in error and '"normal"' in warning

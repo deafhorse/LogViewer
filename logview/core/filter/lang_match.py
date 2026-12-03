@@ -14,6 +14,7 @@ from logview.core import levels
 from . import textmatch
 from .lang import BARE_COLUMNS, COMPARE_OPS, FIELDS
 from .lang_sql import level_group
+from .timevalue import DATE_START
 
 _COMPARE = {">": _op.gt, ">=": _op.ge, "<": _op.lt, "<=": _op.le}
 
@@ -53,6 +54,14 @@ def matches(ast, row):
 
     if not column:
         return False
+
+    if operator in COMPARE_OPS and column == "timestamp":
+        stamp = _field(row, "timestamp")
+
+        if not isinstance(stamp, str) or not DATE_START.match(stamp):
+            return False  # no time (or no date in it): never matches
+
+        return _COMPARE[operator](stamp, pattern)
 
     if operator in COMPARE_OPS:
         target = levels.RANKS[levels.ascii_upper(pattern.strip())]

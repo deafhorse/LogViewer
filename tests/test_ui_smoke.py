@@ -477,3 +477,209 @@ async def _cancel_scenario(app_dir, tmp_path):
 
 def test_cancel_button_and_progress(tmp_path):
     asyncio.run(_cancel_scenario(tmp_path / "app", tmp_path))
+
+
+def active_line(user):
+    """The "Active filter" label (also while it is hidden)."""
+    with user.client:
+        return next(iter(ElementFilter(marker="active-filter")))
+
+
+async def _filter_bar_scenario(app_dir):
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        rows = []
+        MSG = "msg {} " + chr(34) + "q" + chr(34) + " " + chr(92) + " *"  # msg N, a quote, a backslash, a star
+
+        for i in range(60):  # 10:00:00 .. 10:00:59, three levels, two files
+            level = ("INFO", "ERROR", "WARNING")[i % 3]
+            source = "a.log" if i < 30 else "b.log"
+            rows.append((f"2026-12-02 10:00:{i:02d}.000", level, source, MSG.format(i)))
+
+        session.db.insert(rows)
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "60 rows")
+
+        # one chip per level present, with its row count; one per file
+        await user.should_see(marker="level-chip-ERROR")
+        await user.should_see(marker="level-chip-INFO")
+        await user.should_see(marker="level-chip-WARNING")
+        await user.should_see(marker="file-chip-a_log")
+        await user.should_see(marker="file-chip-b_log")
+        chip = next(iter(user.find(marker="level-chip-ERROR").elements))
+        assert chip.text.endswith("20")
+        assert lg.filter == ""
+        assert not active_line(user).visible
+
+        # clicking a level chip switches that level off; the rows follow
+        user.find(marker="level-chip-ERROR").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "40 matching rows")
+        assert lg.filter == 'level!="ERROR"'
+        shown = await shown_rows(user)
+        assert len(shown) == 40 and all(r["level"] != "ERROR" for r in shown)
+        assert label_text(user, "active-filter") == 'Active filter: level!="ERROR"'
+
+        # a file chip as well; the typed filter joins with AND
+        user.find(marker="file-chip-b_log").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "20 matching rows")
+        user.find(marker="filter").type("msg").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter.startswith("(msg) level!="))
+        assert all(r["file"] == "a.log" for r in await shown_rows(user))
+
+        # a time range: From (a typed time without a date uses the newest row's date)
+        user.find(marker="from").type("10:00:10").trigger("keydown.enter")
+        assert await wait_for(lambda: 'time>="2026-12-02 10:00:10.000"' in lg.filter)
+        assert await wait_for(lambda: label_text(user, "rows-label") == "13 matching rows")
+
+        # a time that is not a time: plain error, the previous result stays
+        before = lg.filter
+        user.find(marker="to").type("yesterday").trigger("keydown.enter")
+        assert await wait_for(lambda: "Filter not applied" in label_text(user, "count"))
+        assert lg.filter == before
+
+        # Clear filters resets everything
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "60 rows")
+        assert lg.filter == ""
+        assert not active_line(user).visible
+        assert (next(iter(user.find(marker="filter").elements)).value or "") == ""
+
+        # "Last 15 min" counts back from the newest row, not from the clock
+        user.find(marker="quick-15").click()
+        assert await wait_for(lambda: 'time>="2026-12-01 23:' not in lg.filter and "time>=" in lg.filter)
+        assert 'time>="2026-12-02 09:45:59.000"' in lg.filter
+        assert await wait_for(lambda: label_text(user, "rows-label") == "60 matching rows")
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+
+        # right click on a level cell: "Show only this"
+        row_id = (await shown_rows(user))[0]["id"]
+        level = (await shown_rows(user))[0]["level"]
+        with user.client:
+            await lg.on_context(SimpleNamespace(args={"id": row_id, "col": "level", "sel": ""}))
+        await user.should_see(marker="ctx-only")
+        user.find(marker="ctx-only").click()
+        assert await wait_for(lambda: lg.filter == f'level="{level}"')  # CHANGED in review: show-only is one positive clause
+        assert all(r["level"] == level for r in await shown_rows(user))
+
+        # right click on a message with a hostile selection: the text is quoted
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+        with user.client:
+            await lg.on_context(SimpleNamespace(args={"id": row_id, "col": "message", "sel": 'q" OR level=INFO'}))
+        await user.should_see(marker="ctx-hide")
+        user.find(marker="ctx-hide").click()
+        assert await wait_for(lambda: lg.filter.startswith("NOT message=")), (lg.filter, label_text(user, "count"))
+        assert lg.filter.endswith(chr(34))  # one quoted piece, nothing after it
+        assert session.search(lg.filter).ok
+        assert await wait_for(lambda: label_text(user, "rows-label") != "counting...")
+
+        # garbage from the browser is ignored
+        await lg.on_context(SimpleNamespace(args={"id": "x"}))
+        await lg.on_context(SimpleNamespace(args={"id": row_id, "col": "no-such-column"}))
+
+
+def test_filter_bar_page(tmp_path):
+    asyncio.run(_filter_bar_scenario(tmp_path / "app"))
+
+
+async def _rollback_and_race_scenario(app_dir):
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        session.db.insert([
+            ("2026-12-02 10:00:%02d.000" % i, ("ERROR", "ERR", "INFO")[i % 3], "a.log", f"m{i}")
+            for i in range(30)
+        ])
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "30 rows")
+        await user.should_see(marker="level-chip-ERROR")
+        # ERROR and ERR are one chip
+        chip = next(iter(user.find(marker="level-chip-ERROR").elements))
+        assert chip.text.endswith("20")
+
+        # show only ERROR (one chip, both spellings)
+        user.find(marker="level-chip-INFO").click()
+        assert await wait_for(lambda: lg.filter == 'level!="INFO"')
+        assert await wait_for(lambda: label_text(user, "rows-label") == "20 matching rows")
+
+        # a typed filter that cannot be read: a chip click is rolled back
+        user.find(marker="filter").type("level=ERROR AND")
+        user.find(marker="level-chip-ERROR").click()
+        assert await wait_for(lambda: "Filter not applied" in label_text(user, "count"))
+        assert lg.filter == 'level!="INFO"'
+        assert user.find(marker="level-chip-ERROR").elements  # chip still drawn
+        assert next(iter(user.find(marker="level-chip-ERROR").elements)).props.get("outline") is None
+        user.find(marker="filter").clear()
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+
+        # a quick range with an unusable newest time gives a plain note
+        session.db.insert([("2026-12-09T10:00:00.000", "INFO", "a.log", "t form")])
+        user.find(marker="quick-15").click()
+        assert await wait_for(lambda: "cannot be used for a quick range" in label_text(user, "count"))
+
+        # From later than To: a warning, the filter is still applied
+        user.find(marker="from").type("2026-12-02 11:00").trigger("keydown.enter")
+        user.find(marker="to").type("2026-12-02 10:00").trigger("keydown.enter")
+        assert await wait_for(lambda: "later than To" in label_text(user, "count"))
+
+
+def test_chip_rollback_and_notes(tmp_path):
+    asyncio.run(_rollback_and_race_scenario(tmp_path / "app"))
+
+
+async def _race_scenario(app_dir):
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        session.db.insert([
+            ("2026-12-02 10:00:%02d.000" % i, "INFO", "a.log", f"m{i}") for i in range(30)
+        ])
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "30 rows")
+
+        gate = threading.Event()
+        started = threading.Event()
+        real = session.newest_time
+        calls = []
+
+        def slow_newest():
+            calls.append(1)
+
+            if len(calls) == 1:
+                started.set()
+                gate.wait(10)  # the first call is held back
+
+            return real()
+
+        session.newest_time = slow_newest
+        user.find(marker="from").type("10:00:20")
+        first = asyncio.ensure_future(_call_apply(user))
+        assert await wait_for(started.is_set)
+        user.find(marker="from").clear()
+        user.find(marker="from").type("10:00:25")
+        await _call_apply(user)  # the newer call finishes first
+        gate.set()
+        await first
+        assert lg.filter == 'time>="2026-12-02 10:00:25.000"'  # the older call did not overwrite it
+
+
+async def _call_apply(user):
+    """Run what Enter in the filter box runs (the page's ``apply_filter``)."""
+    box = next(iter(user.find(marker="filter").elements))
+
+    for listener in box._event_listeners.values():
+        if listener.type == "keydown.enter":
+            with user.client:
+                return await listener.handler(None)
+
+    raise AssertionError("no Enter handler on the filter box")
+
+
+def test_apply_filter_drops_an_overtaken_call(tmp_path):
+    asyncio.run(_race_scenario(tmp_path / "app"))

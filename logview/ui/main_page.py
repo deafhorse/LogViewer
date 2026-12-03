@@ -21,9 +21,10 @@ from pathlib import Path
 
 from nicegui import Client, background_tasks, run, ui
 
+from logview.core.filter import timevalue
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
-from logview.ui import logic
+from logview.ui import filter_logic, logic
 from logview.ui.folder_browser import FolderBrowser
 from logview.ui.log_grid import LogGrid
 
@@ -72,6 +73,20 @@ class MainPage:
         self.count_failed = False
         self._count_after = 0.0  # throttle while a load streams in
         self.log_grid = LogGrid(session, COLUMNS)
+        self.log_grid.context_handler = self.open_cell_menu
+        # the click-built part of the filter (chips, time range, right click)
+        self.level_chips = filter_logic.ChipSet()
+        self.file_chips = filter_logic.ChipSet()
+        self.extras = []  # ready filter pieces from right-click choices
+        self.facet_levels = []  # [(key, name, rows)], most severe first
+        self.facet_files = []  # [(key, path, rows)]
+        self._apply_seq = 0  # numbers the calls of apply_filter
+        self._menu_dialog = None
+        self.file_spelling = {}  # file key -> path, for a file picked by right click
+        self._facets_dirty = False
+        self._facets_busy = False
+        self._facets_after = 0.0
+        self._range_applied = ("", "")  # From / To text of the last apply
 
     @property
     def loading(self):
@@ -112,6 +127,40 @@ class MainPage:
                 )
                 self.cancel_button.set_visibility(False)
 
+            # ---- the filter bar: everything here works by clicking ------------
+            self.level_row = ui.row().classes("w-full items-center gap-1")
+            self.file_row = ui.row().classes("w-full items-center gap-1")
+
+            with ui.row().classes("w-full items-center gap-2"):
+                self.from_input = (
+                    ui.input(label="From", placeholder="10:30  or  2026-12-02 10:30")
+                    .classes("w-56")
+                    .props("dense outlined clearable")
+                    .on("keydown.enter", self.apply_filter)
+                    .on("blur", self.range_blur)
+                    .mark("from")
+                )
+                self.to_input = (
+                    ui.input(label="To", placeholder="10:45  or  2026-12-02 10:45")
+                    .classes("w-56")
+                    .props("dense outlined clearable")
+                    .on("keydown.enter", self.apply_filter)
+                    .on("blur", self.range_blur)
+                    .mark("to")
+                )
+
+                for minutes, label in filter_logic.QUICK_RANGES:
+                    ui.button(
+                        label, on_click=lambda m=minutes: self.quick_range(m)
+                    ).props("dense flat no-caps").mark(f"quick-{minutes}")
+
+                ui.button("Clear filters", on_click=self.clear_filters).props(
+                    "dense flat no-caps"
+                ).mark("clear-filters")
+
+            self.extras_row = ui.row().classes("w-full items-center gap-1")
+            self.extras_row.set_visibility(False)
+
             self.filter_input = (
                 ui.input(label="Filter", placeholder="level=ERROR AND source=*sip*")
                 .classes("w-full")
@@ -120,6 +169,12 @@ class MainPage:
                 .mark("filter")
             )
             ui.label(logic.filter_hint()).classes("text-xs text-gray-500")
+            self.active_line = (
+                ui.label("")
+                .classes("text-xs text-gray-700 break-all")
+                .mark("active-filter")
+            )
+            self.active_line.set_visibility(False)
 
             with ui.row().classes("w-full items-center gap-2"):
                 self.order_toggle = (
@@ -156,6 +211,8 @@ class MainPage:
 
         self.update_rows_label()
         self.sync_cancel_button()
+        self.render_chips()
+        self._facets_dirty = True  # chips for whatever is already loaded
 
         if self.loading:  # a second tab opened while a load is running
             progress = self.session.ingest.progress()
@@ -243,6 +300,8 @@ class MainPage:
                 self.load_notices = []
                 self._count_after = 0.0  # final numbers right away
                 self._count_dirty = True
+                self._facets_dirty = True
+                self._facets_after = 0.0
                 background_tasks.create(
                     run.io_bound(self.session.db.checkpoint),
                     name="checkpoint",
@@ -251,8 +310,12 @@ class MainPage:
                 # everything may have changed (or events were lost): start
                 # again from the top and re-read the count
                 self.restart_view()
+
+                if kind == "sources_cleared" and self.reset_click_filters():
+                    background_tasks.create(self.apply_filter(), name="apply filter")
             elif kind in ("refresh", "source_added"):
                 self._count_dirty = True
+                self._facets_dirty = True
 
         self.sync_cancel_button()
 
@@ -262,8 +325,15 @@ class MainPage:
             # otherwise the total (and the grid) would stay at the size of
             # the first batch until the load ends
             self._count_dirty = True
+            self._facets_dirty = True
 
         now = time.monotonic()
+
+        if self._facets_dirty and not self._facets_busy and now >= self._facets_after:
+            # the chip counts follow the data; while a load streams in they
+            # are read at most every 5 s
+            self._facets_after = now + 5.0 if self.loading else 0.0
+            background_tasks.create(self.run_facets(), name="level and file counts")
 
         if (
             self._count_dirty
@@ -295,6 +365,8 @@ class MainPage:
         self.count_failed = False
         self.log_grid.reset()
         self._count_dirty = True
+        self._facets_dirty = True
+        self._facets_after = 0.0
         self.update_rows_label()
 
     async def run_count(self):
@@ -330,22 +402,122 @@ class MainPage:
 
     # ---- user actions -------------------------------------------------------
 
+    # ---- the filter bar ---------------------------------------------------
+
+    def click_state(self):
+        """What the bar holds besides the typed filter."""
+        return {
+            "levels": self.level_chips,
+            "files": self.file_chips,
+            "time_from": (self.from_input.value or "").strip(),
+            "time_to": (self.to_input.value or "").strip(),
+            "extras": self.extras,
+        }
+
+    def snapshot(self):
+        """A copy of the click-built state, to go back to if a change fails."""
+        return (
+            self.level_chips.copy(),
+            self.file_chips.copy(),
+            list(self.extras),
+            self.from_input.value or "",
+            self.to_input.value or "",
+        )
+
+    def restore(self, snap):
+        self.level_chips, self.file_chips, extras, time_from, time_to = snap
+        self.extras = list(extras)
+        self.from_input.set_value(time_from)
+        self.to_input.set_value(time_to)
+        self.render_chips()
+
+    async def change(self, mutate):
+        """Change the click-built state, show the result - and put the state
+        (and the chips) back if the new filter could not be applied."""
+        snap = self.snapshot()
+        mutate()
+        self.render_chips()
+
+        if await self.apply_filter() is False:
+            self.restore(snap)
+
+    def reset_click_filters(self):
+        """Switch every chip on, empty the time range and the right-click
+        choices (not the typed filter).  True if anything was set."""
+        was_set = filter_logic.has_click_filters(**self.click_state())
+        self.level_chips = filter_logic.ChipSet()
+        self.file_chips = filter_logic.ChipSet()
+        self.extras = []
+        self.from_input.set_value("")
+        self.to_input.set_value("")
+        self.render_chips()
+
+        return was_set
+
+    def file_names(self):
+        """``{file key: path}`` for the file chips' filter pieces."""
+        names = dict(self.file_spelling)
+        names.update({key: source for key, source, _ in self.facet_files})
+
+        return names
+
     async def apply_filter(self, _event=None):
-        text = (self.filter_input.value or "").strip()
+        """Join chips, time range, right-click choices and the typed filter
+        (AND) and show the rows.  Returns True when the filter was applied,
+        False when it could not be (the previous result stays, a plain note
+        says why) and None when a newer call took over."""
+        self._apply_seq += 1
+        seq = self._apply_seq
+        typed = (self.filter_input.value or "").strip()
+        problem = self.session.check_filter(typed)  # the typed part on its own
+
+        if problem:
+            self.set_note(
+                "Filter not applied - still showing the previous result. " + problem,
+                error=True,
+            )
+            return False
+
+        state = self.click_state()
+        newest = None
+
+        if state["time_from"] or state["time_to"]:
+            newest = await run.io_bound(self.session.newest_time)
+
+            if seq != self._apply_seq:
+                return None  # a newer call started meanwhile: it decides
+
+            state = self.click_state()  # read again: it may have changed
+
+        try:
+            text = filter_logic.compose_filter(
+                typed, newest=newest, file_names=self.file_names(), **state
+            )
+        except ValueError as exc:
+            self.set_note(
+                "Filter not applied - still showing the previous result. " + str(exc),
+                error=True,
+            )
+            return False
+
+        self._range_applied = (state["time_from"], state["time_to"])
         result, changed, committed = await self.log_grid.apply(filter_text=text)
 
-        if not committed:
-            return  # a newer request decides
+        if not committed or seq != self._apply_seq:
+            return None  # a newer request decides
 
         if not result.ok:
             self.set_note(
                 "Filter not applied - still showing the previous result. "
-                + result.error,
+                + result.error
+                + (f"\nThe filter was: {text}" if text != typed else ""),
                 error=True,
             )
-            return
+            return False
 
-        self.set_note("")
+        warning = filter_logic.range_warning(state["time_from"], state["time_to"], newest)
+        self.set_note(warning or "", error=bool(warning))
+        self.show_active_filter(text)
 
         if changed:
             self.total = None  # shows "counting..." until the new count
@@ -353,6 +525,356 @@ class MainPage:
             self._count_after = 0.0
             self._count_dirty = True
             self.update_rows_label()
+
+        return True
+
+    def show_active_filter(self, text):
+        """The line under the bar: the whole filter as text (hidden when only
+        the typed filter is in use - it is in its own box)."""
+        if filter_logic.has_click_filters(**self.click_state()) and text:
+            self.active_line.set_text("Active filter: " + text)
+            self.active_line.set_visibility(True)
+        else:
+            self.active_line.set_visibility(False)
+
+    async def range_blur(self, _event=None):
+        """Leaving From / To applies the range when it was edited."""
+        now = (
+            (self.from_input.value or "").strip(),
+            (self.to_input.value or "").strip(),
+        )
+
+        if now != self._range_applied:
+            await self.apply_filter()
+
+    async def quick_range(self, minutes):
+        """Last N minutes, counted back from the newest row (not the clock)."""
+        newest = await run.io_bound(self.session.newest_time)
+
+        if not newest:
+            self.set_note("There are no rows with a date yet.", error=True)
+            return
+
+        try:
+            start = filter_logic.minutes_back(newest, minutes)
+        except (ValueError, OverflowError):
+            self.set_note(
+                f"The newest row's time ({newest}) cannot be used for a quick "
+                "range. Type From and To yourself.",
+                error=True,
+            )
+            return
+
+        def mutate():
+            self.from_input.set_value(start)
+            self.to_input.set_value("")
+
+        await self.change(mutate)
+
+    async def clear_filters(self, _event=None):
+        """Everything back to "show all": chips, range, right-click choices
+        and the typed filter."""
+        self.reset_click_filters()
+        self.filter_input.set_value("")
+        await self.apply_filter()
+
+    async def toggle_level(self, key):
+        await self.change(lambda: self.level_chips.toggle(key, [k for k, _, _ in self.facet_levels]))
+
+    async def toggle_file(self, key):
+        await self.change(lambda: self.file_chips.toggle(key, [k for k, _, _ in self.facet_files]))
+
+    async def remove_extra(self, clause):
+        def mutate():
+            if clause in self.extras:
+                self.extras.remove(clause)
+
+        await self.change(mutate)
+
+    # ---- counts for the chips ----------------------------------------------
+
+    async def run_facets(self):
+        """Read the level and file counts (off the event loop) and redraw the
+        chips when they changed.  Counts are over all loaded rows - they do
+        not follow the other filters, so the chips always show what exists.
+        Spellings the filter treats as one (ERR / error / ERROR; paths that
+        differ only in case) share one chip."""
+        self._facets_busy = True
+
+        try:
+            while self._facets_dirty:
+                self._facets_dirty = False
+                result = await run.io_bound(self.session.facets)
+
+                if not result.ok:
+                    continue
+
+                levels = filter_logic.group_levels(result.levels)
+                files = filter_logic.group_files(result.files)
+
+                if (levels, files) != (self.facet_levels, self.facet_files):
+                    self.facet_levels = levels
+                    self.facet_files = files
+                    self.render_chips()
+        except Exception:  # the chips are a convenience: never break the page
+            pass
+        finally:
+            self._facets_busy = False
+
+    def render_chips(self):
+        """Draw the level chips, file chips and right-click choice chips.  A
+        group that is switched off (or named by "show only") always has its
+        chip, even past the cap or when no row has it any more."""
+        self.level_row.clear()
+        self.file_row.clear()
+        self.extras_row.clear()
+        shown_levels = filter_logic.chip_entries(self.facet_levels, self.level_chips)
+        shown_files = filter_logic.chip_entries(self.facet_files, self.file_chips)
+
+        with self.level_row:
+            ui.label("Levels").classes("text-xs text-gray-600")
+
+            for key, name, count in shown_levels:
+                self.make_chip(
+                    f"{filter_logic.level_label(name)}  {count:,}",
+                    off=not self.level_chips.is_on(key),
+                    color=filter_logic.level_color(key),
+                    marker=f"level-chip-{filter_logic.marker_name(key)}",
+                    click=lambda value=key: self.toggle_level(value),
+                    usable=not filter_logic.has_wildcard(key),
+                )
+
+            more = len({k for k, _, _ in self.facet_levels} - {e[0] for e in shown_levels})
+
+            if more > 0:
+                ui.label(f"+{more} more levels").classes("text-xs text-gray-500")
+
+        self.level_row.set_visibility(bool(shown_levels))
+
+        labels = filter_logic.file_labels([source for _, source, _ in shown_files])
+
+        with self.file_row:
+            ui.label("Files").classes("text-xs text-gray-600")
+
+            for key, source, count in shown_files:
+                label = labels.get(source, source)
+                self.make_chip(
+                    f"{label}  {count:,}",
+                    off=not self.file_chips.is_on(key),
+                    color="primary",
+                    marker=f"file-chip-{filter_logic.marker_name(label)}",
+                    click=lambda value=key: self.toggle_file(value),
+                    tip=source,
+                    usable=not filter_logic.has_wildcard(key),
+                )
+
+            more = len({k for k, _, _ in self.facet_files} - {e[0] for e in shown_files})
+
+            if more > 0:
+                ui.label(
+                    f"+{more} more files (use the filter box: file=...)"
+                ).classes("text-xs text-gray-500")
+
+        self.file_row.set_visibility(bool(shown_files))
+
+        with self.extras_row:
+            ui.label("Also").classes("text-xs text-gray-600")
+
+            for clause in self.extras:
+                shown = clause if len(clause) <= 70 else clause[:67] + "..."
+                self.make_chip(
+                    shown,
+                    off=False,
+                    color="secondary",
+                    marker="extra-chip",
+                    click=lambda value=clause: self.remove_extra(value),
+                    tip="Click to remove this condition",
+                    icon="close",
+                )
+
+        self.extras_row.set_visibility(bool(self.extras))
+
+    @staticmethod
+    def make_chip(text, off, color, marker, click, tip=None, icon=None, usable=True):
+        """One clickable chip.  Filled = shown (white text on a dark colour,
+        dark text on the light ones); outlined = switched off (coloured text
+        on the page background, so it stays readable)."""
+        text_color = filter_logic.chip_text_color(color)
+        props = f"dense clickable color={color}"
+
+        if off:
+            props += " outline text-color=grey-7"
+        else:
+            props += f" text-color={text_color}"
+
+        chip = ui.chip(text, icon=icon, on_click=click).props(props)
+        chip.mark(marker)
+
+        if not usable:
+            chip.props("disable")
+            tip = "This name has * or ? in it, which a filter reads as wildcards - it cannot be switched here."
+
+        if tip:
+            chip.tooltip(tip)
+
+        return chip
+
+    # ---- right click on a cell ------------------------------------------------
+
+    async def open_cell_menu(self, row_id, column, selection=""):
+        """Offer the filters that fit the clicked cell (a small dialog, since
+        the grid has no menu of its own).  A menu that is still open is
+        closed first."""
+        row = await run.io_bound(self.session.row_by_id, row_id)
+
+        if row is None:
+            return
+
+        choices = self.cell_choices(row, column, selection)
+
+        if not choices:
+            return
+
+        if self._menu_dialog is not None:
+            self.discard(self._menu_dialog)
+            self._menu_dialog = None
+
+        with ui.dialog() as dialog, ui.card().classes("gap-1"):
+            ui.label(choices["title"]).classes("text-sm font-medium break-all")
+
+            if choices.get("note"):
+                ui.label(choices["note"]).classes("text-xs text-gray-600")
+
+            for marker, label, action in choices["buttons"]:
+                ui.button(
+                    label,
+                    on_click=lambda a=action: self.run_choice(dialog, a),
+                ).props("dense flat no-caps align=left").classes("w-full").mark(marker)
+
+            ui.button("Cancel", on_click=lambda: self.discard(dialog)).props(
+                "dense flat no-caps"
+            ).classes("w-full")
+
+        dialog.on("hide", dialog.delete)
+        self._menu_dialog = dialog
+        dialog.open()
+
+    def cell_choices(self, row, column, selection=""):
+        """``{"title", "note", "buttons": [(marker, label, action)]}`` for a
+        clicked cell, or None.  An action is ``(kind, value)``."""
+        shorten = lambda text: text if len(text) <= 40 else text[:37] + "..."  # noqa: E731
+        wildcard_note = (
+            "This has * or ? in it - a filter reads those as wildcards, "
+            "so it cannot be switched here."
+        )
+
+        if column == "level":
+            key = filter_logic.level_key(row["level"])
+            name = filter_logic.level_label(key)
+
+            if filter_logic.has_wildcard(key):
+                return {"title": f"Level: {name}", "note": wildcard_note, "buttons": []}
+
+            return {
+                "title": f"Level: {name}",
+                "buttons": [
+                    ("ctx-only", f"Show only {name}", ("only_level", key)),
+                    ("ctx-hide", f"Hide {name}", ("hide_level", key)),
+                ],
+            }
+
+        if column == "file":
+            source = row["source"] if isinstance(row["source"], str) else ""
+            key = filter_logic.file_key(source)
+            name = row["file"] or "(no file)"
+
+            if filter_logic.has_wildcard(key):
+                return {"title": f"File: {name}", "note": wildcard_note, "buttons": []}
+
+            return {
+                "title": f"File: {name}",
+                "buttons": [
+                    ("ctx-only", f"Show only {shorten(name)}", ("only_file", source)),
+                    ("ctx-hide", f"Hide {shorten(name)}", ("hide_file", source)),
+                ],
+            }
+
+        if column == "time":
+            stamp = row["time"]
+
+            if not isinstance(stamp, str) or not timevalue.DATE_START.match(stamp):
+                return None
+
+            return {
+                "title": f"Time: {stamp}",
+                "buttons": [
+                    ("ctx-from", "Show from this time", ("from", stamp)),
+                    ("ctx-until", "Show until this time", ("until", stamp)),
+                ],
+            }
+
+        if column == "message":
+            text = filter_logic.pick_text(row["message"], selection)
+
+            if not text:
+                return None
+
+            chosen = "the selected text" if selection.strip() and text in selection else "the message"
+            note = None
+
+            if filter_logic.has_wildcard(text):
+                note = "The text has * or ? - in a filter these also act as wildcards, so a few more rows may match."
+
+            return {
+                "title": f"Text: {shorten(text)}",
+                "note": note,
+                "buttons": [
+                    ("ctx-only", f"Show only rows with {chosen}", ("only_text", text)),
+                    ("ctx-hide", f"Hide rows with {chosen}", ("hide_text", text)),
+                ],
+            }
+
+        return None
+
+    @staticmethod
+    def discard(dialog):
+        """Close a menu dialog and remove it from the page."""
+        dialog.close()
+        dialog.delete()
+
+    async def run_choice(self, dialog, action):
+        self.discard(dialog)
+
+        if self._menu_dialog is dialog:
+            self._menu_dialog = None
+
+        kind, value = action
+
+        def mutate():
+            if kind == "only_level":
+                self.level_chips.show_only(value)
+            elif kind == "hide_level":
+                self.level_chips.hide(value)
+            elif kind == "only_file":
+                key = filter_logic.file_key(value)
+                self.file_chips.show_only(key)
+            elif kind == "hide_file":
+                self.file_chips.hide(filter_logic.file_key(value))
+            elif kind == "from":
+                self.from_input.set_value(value)
+            elif kind == "until":
+                self.to_input.set_value(value)
+            elif kind in ("only_text", "hide_text"):
+                clause = filter_logic.contains_clause(value, negate=kind == "hide_text")
+
+                if clause not in self.extras:
+                    self.extras.append(clause)
+
+        if kind in ("only_file", "hide_file"):
+            # the filter should spell the path as the log has it
+            self.file_spelling[filter_logic.file_key(value)] = value
+
+        await self.change(mutate)
 
     async def order_changed(self, event):
         order = event.value

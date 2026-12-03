@@ -352,10 +352,14 @@ def level_style_js():
 
     for color, words in LEVEL_COLORS.items():
         test = " || ".join(f"v === '{w}'" for w in words)
-        weight = ", fontWeight: 'bold'" if color == "red" else ""
+        weight = f", fontWeight: '{'bold' if color == 'red' else 'normal'}'"
         parts.append(f"if ({test}) return {{ color: '{color}'{weight} }};")
 
-    return "p => { const v = String(p.value).toUpperCase(); " + " ".join(parts) + " return null; }"
+    # every other level gets an explicit default: the grid recycles cells, and
+    # a cell that is given null keeps the style of the row it showed before
+    default = "return { color: 'inherit', fontWeight: 'normal' };"
+
+    return "p => { const v = String(p.value).toUpperCase(); " + " ".join(parts) + " " + default + " }"
 
 
 def filter_hint():

@@ -247,8 +247,10 @@ def test_error_unknown_level():
 
 
 def test_error_comparison_on_a_field_that_is_not_level():
-    message = err("time>=10")
-    assert "cannot compare" in message and "only level" in message
+    # CHANGED in 3.3b1: "time>=10" used to give "cannot compare"; time can now
+    # be compared, so that text is a time error (see the time tests below)
+    message = err("source>=10")
+    assert "cannot compare" in message and "only level and time" in message
     assert "cannot compare" in err("message<x")
 
 
@@ -402,6 +404,20 @@ FILTERS = [
     "level!=ERROR OR source=*asterisk*",
     "NOT level!=ERROR", "NOT source!=*x.log", "NOT message!=*alice*",
     'NOT time=""', "NOT line=5", "NOT id=3",
+    # time comparisons (3.3b1)
+    'time>="2026-12-02 10:15:05"', "time>=2026-12-02T10:15:05",
+    'time<="2026-12-02 10:15:05"', 'time>"2026-12-02 10:15:05"',
+    'time<"2026-12-02 10:15:05"', 'time<"2026-12-02 10:15:05.000"',
+    'time<="2026-12-02 10:15:05.000"', 'time>="2026-12-02 10:15:03.123"',
+    'time>"2026-12-02 10:15:03.123"', 'time<"2026-12-02 10:15:03.123"',
+    "time<=2026-12-02", "time>=2026-12-03", "time<2026-12-02", "time>2026-12-01",
+    'time>="2026-12-02 10:15" AND time<"2026-12-02 10:15:08"',
+    'time>="2026-12-02 10:15:05" time<="2026-12-02 10:15:08" level=ERROR',
+    'NOT time>="2026-12-02 10:15:08"', 'NOT time<="2026-12-02 10:15:08"',
+    'timestamp>="2026-12-02 10:15:10"', 'date<="2026-12-02 10:15:10"',
+    'time>="2026-12-02 10:15:05" OR level=DEBUG',
+    'time>="2026-12-02 10:15:05" source!="C:\\logs\\syslog.log"',
+    'time>="2026-12-02 10:15:05" level!="ERROR" level!=""',
 ]
 
 
@@ -1005,3 +1021,82 @@ def test_escaped_backslash_inside_quotes():
     assert parse('"a\\"b"') == word('a"b')  # \" still a quote
     assert parse('"C:\\logs\\x"') == word("C:\\logs\\x")  # other backslashes stay
     assert parse('"\\\\\\""') == word('\\"')  # \\ then \" -> backslash, quote
+
+
+# ------------------------------------------------ time comparisons ---------
+
+
+def test_time_value_is_normalised_in_the_tree():
+    assert parse('time>="2026-12-02 10:15"') == cond("time", ">=", "2026-12-02 10:15:00.000")
+    assert parse("time>=2026-12-02T10:15") == cond("time", ">=", "2026-12-02 10:15:00.000")
+    assert parse('time<="2026-12-02 10:15"') == cond("time", "<=", "2026-12-02 10:15:59.999")
+    assert parse('time>"2026-12-02 10:15:30"') == cond("time", ">", "2026-12-02 10:15:30.999")
+    assert parse('time<"2026-12-02 10:15:30"') == cond("time", "<", "2026-12-02 10:15:30.000")
+    assert parse("time<=2026-12-02") == cond("time", "<=", "2026-12-02 23:59:59.999")
+    assert parse("time>=2026-12-02") == cond("time", ">=", "2026-12-02 00:00:00.000")
+    assert parse('time>="2026-12-02 10:15:30,5"') == cond("time", ">=", "2026-12-02 10:15:30.500")
+
+
+@pytest.mark.parametrize(
+    "text, word",
+    [
+        ("time>=10:30", "needs a date"),
+        ('time>="10:30"', "needs a date"),
+        ('time>="yesterday"', "not a date and time"),
+        ('time<="2026-13-40"', "not a date and time"),
+        ('time>="2026-12-02 25:00"', "not a date and time"),
+    ],
+)
+def test_time_errors_are_plain(text, word):
+    message = err(text)
+    assert word in message and "at position 1" in message
+    assert "Traceback" not in message and "Error(" not in message
+
+
+def test_time_comparison_skips_rows_without_a_usable_time():
+    rows = [
+        (1, "2026-12-02 10:00:00.000", "INFO", "a", "dated"),
+        (2, None, "INFO", "a", "no time"),
+        (3, "", "INFO", "a", "empty time"),
+        (4, "10:30:00.000", "INFO", "a", "time only, no date"),
+        (5, "zzz", "INFO", "a", "junk"),
+        (6, "2026-12-02 12:00:00.000", "INFO", "a", "later"),
+    ]
+    db = sqlite3.connect(":memory:")
+    textmatch.register_functions(db)
+    db.execute(
+        "CREATE TABLE logs (id INTEGER PRIMARY KEY, timestamp TEXT, level TEXT,"
+        " source TEXT, message TEXT)"
+    )
+    db.executemany("INSERT INTO logs VALUES (?,?,?,?,?)", rows)
+    dicts = [dict(zip(("id", "timestamp", "level", "source", "message"), r)) for r in rows]
+    expected = {
+        'time>="2026-12-02 00:00"': {1, 6},
+        'time<="2026-12-31"': {1, 6},
+        'time<"2030-01-01"': {1, 6},
+        'time>"2000-01-01"': {1, 6},
+        'time>="2026-12-02 11:00"': {6},
+        'NOT time>="2026-12-02 11:00"': {1, 2, 3, 4, 5},
+    }
+
+    for text, ids in expected.items():
+        where, params = E.compile(text)
+        in_sql = {r[0] for r in db.execute(f"SELECT id FROM logs WHERE {where}", params)}
+        ast = E.parse(text)
+        in_python = {r["id"] for r in dicts if E.matches(ast, r)}
+        assert in_sql == in_python == ids, text
+
+    db.close()
+
+
+def test_session_time_filter_and_error(tmp_path):
+    app_session = LogSession.for_app(tmp_path / "app")
+    app_session.db.insert([
+        ("2026-12-02 10:00:00.000", "INFO", "a.log", "early"),
+        ("2026-12-02 11:00:00.000", "INFO", "a.log", "late"),
+    ])
+    found = app_session.search('time>="2026-12-02 10:30"')
+    assert [r["message"] for r in found.rows] == ["late"]
+    assert app_session.count("time<=2026-12-02").total == 2
+    assert "needs a date" in app_session.search("time>=10:30").error
+    app_session.close()

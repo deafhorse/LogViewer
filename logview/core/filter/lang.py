@@ -34,6 +34,7 @@ import re
 
 from logview.core import levels
 
+from . import timevalue
 from .syntax import FIELDS as BASE_FIELDS
 
 FIELDS = {**BASE_FIELDS, "line": "line"}
@@ -381,6 +382,24 @@ class _Parser:
         return make_condition(token)
 
 
+def _time_error(field, op, value, pos, exc):
+    """Plain message for a time that cannot be compared."""
+    shown = f"{field}{op}{value}"
+
+    if str(exc) == "needs a date as well":
+        return (
+            f"'{shown}' at position {pos} needs a date as well as the time "
+            "- write it like time>=\"2026-12-02 10:30\" (with quotes) or "
+            "time>=2026-12-02T10:30."
+        )
+
+    return (
+        f"'{shown}' at position {pos}: that is not a date and time I "
+        "understand. Write it like time>=\"2026-12-02 10:30\" (with quotes) "
+        "or time>=2026-12-02T10:30[:15]."
+    )
+
+
 def make_condition(token):
     if token.field is None:
         value, field, op = token.text, None, "contains"
@@ -414,15 +433,22 @@ def make_condition(token):
         )
 
     if op in COMPARE_OPS:
-        if FIELDS[field] != "level":
+        column = FIELDS[field]
+
+        if column == "timestamp":
+            try:
+                value = timevalue.bound_text(value, op)
+            except ValueError as exc:
+                raise FilterSyntaxError(_time_error(field, op, value, token.pos, exc), token.pos) from None
+        elif column != "level":
             raise FilterSyntaxError(
                 f"'{field}{op}' at position {token.pos} cannot compare: only "
-                f"level can be used with {op} (example level>=WARNING). "
+                f"level and time can be used with {op} (examples: "
+                "level>=WARNING, time>=\"2026-12-02 10:00\"). "
                 "Use = or != for other fields.",
                 token.pos,
             )
-
-        if levels.ascii_upper(value.strip()) not in levels.RANKS:
+        elif levels.ascii_upper(value.strip()) not in levels.RANKS:
             raise FilterSyntaxError(
                 f"Unknown level '{value}' at position {token.pos} - known "
                 f"levels: {levels.known_levels_text()}.",

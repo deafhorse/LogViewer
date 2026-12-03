@@ -181,6 +181,8 @@ class Database:
         self.count_lock = threading.Lock()
         self.read_db = None
         self.count_db = None
+        self.facet_lock = threading.Lock()
+        self.facet_db = None
 
         self.db = sqlite3.connect(
             path,
@@ -212,6 +214,7 @@ class Database:
             if self.fast:
                 self.read_db = self._open_read_connection(path)
                 self.count_db = self._open_read_connection(path)
+                self.facet_db = self._open_read_connection(path)
         except BaseException:
             self.close()
             raise
@@ -373,6 +376,16 @@ class Database:
         with self.count_lock:
             return self._run_read(self.count_db, sql, params)
 
+    def facet_query(self, sql, params=()):
+        """Like ``read_query`` but on its own read-only connection (the level
+        and file counts of the filter bar), so it never delays a page or a
+        count and a count that is interrupted does not stop it."""
+        if self.facet_db is None:
+            return self.read_query(sql, params)
+
+        with self.facet_lock:
+            return self._run_read(self.facet_db, sql, params)
+
     def interrupt_count(self):
         """Stop a count that is running right now (no effect otherwise)."""
         conn = self.count_db
@@ -407,6 +420,10 @@ class Database:
 
             with self.count_lock:
                 self.count_db.close()
+
+        if self.facet_db is not None:
+            with self.facet_lock:
+                self.facet_db.close()
 
         if self.read_db is not None:
             with self.read_lock:

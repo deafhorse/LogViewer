@@ -14,6 +14,7 @@ import operator as _op
 from logview.core import levels
 
 from . import textmatch
+from .timevalue import DATE_GLOB
 from .lang import BARE_COLUMNS, COMPARE_OPS, FIELDS
 
 _TEXT_COLUMNS = ("timestamp", "level", "source", "message")
@@ -78,6 +79,25 @@ def level_condition(op, value):
     return f"{column} IN ({marks})", inside
 
 
+def time_condition(op, value):
+    """``(sql, params)`` for ``time>="2026-12-02 10:00:00.000"`` and the like:
+    a text comparison of the stored time.  A row without a time (or whose
+    time does not start with a date) never matches; the test is written on
+    the bare column (not ``COALESCE``) so the timestamp index can serve it,
+    and it is still two-valued: a NULL time makes the first part 0.  ``op``
+    is one of the four compare operators (a fixed list, never user text).
+
+    Times are compared as text, so only the canonical form
+    ``YYYY-MM-DD HH:MM:SS.mmm`` (what every built-in parser writes) compares
+    right; a time stored without milliseconds or with a ``T`` may be placed
+    wrongly by a few milliseconds."""
+    return (
+        f"(timestamp IS NOT NULL AND timestamp GLOB '{DATE_GLOB}' "
+        f"AND timestamp {op} ?)",
+        [value],
+    )
+
+
 def compile_node(node):
     kind = node[0]
 
@@ -108,6 +128,9 @@ def compile_condition(node):
         raise ValueError(f"Unknown filter field: {field}")
 
     if operator in COMPARE_OPS:
+        if column == "timestamp":
+            return time_condition(operator, pattern)
+
         return level_condition(operator, pattern)
 
     group = level_group(column, pattern)

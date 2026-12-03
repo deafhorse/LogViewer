@@ -31,6 +31,9 @@ from logview.ui import logic
 
 EVENT_NAME = "logview_rows"
 LOCATE_EVENT = "logview_locate"
+CONTEXT_EVENT = "logview_ctx"
+CONTEXT_COLUMNS = ("time", "level", "file", "message", "line")
+MAX_SELECTION = 1000  # characters of selected text taken from the browser
 ROW_BUFFER = 10  # rows the grid draws above/below the visible ones (its default)
 MAX_IN_FLIGHT = 2  # block reads at once per grid (the grid asks for 2 at most)
 
@@ -135,6 +138,16 @@ window.logview = (() => {
     if ((seen > 0 ? seen + %(buffer)d : 0) !== index) lv.go(a, Math.min(index, a.getDisplayedRowCount() - 1));
   };
 
+  // Right click on a cell: tell the server which row, which column and what
+  // text the user had selected.  Only data, no HTML.
+  lv.context = (p) => {
+    try {
+      if (!p || !p.data || !p.colDef) return;
+      const sel = window.getSelection ? String(window.getSelection()) : "";
+      emitEvent("%(ctx)s", { id: p.data.id, col: p.colDef.field, sel: sel.slice(0, %(maxsel)d) });
+    } catch (e) {}
+  };
+
   lv.refresh = (gridId) => { lv.gridId = gridId; const a = api(); if (a) a.refreshInfiniteCache(); };
   // Jump to row `index` (the row at the time `pin`).  The server found that
   // row in the database, so it exists even if the grid's row count is behind
@@ -161,7 +174,13 @@ window.logview = (() => {
   };
   return lv;
 })();
-""" % {"event": EVENT_NAME, "locate": LOCATE_EVENT, "buffer": ROW_BUFFER}
+""" % {
+    "event": EVENT_NAME,
+    "locate": LOCATE_EVENT,
+    "buffer": ROW_BUFFER,
+    "ctx": CONTEXT_EVENT,
+    "maxsel": MAX_SELECTION,
+}
 
 
 class LogGrid:
@@ -180,6 +199,7 @@ class LogGrid:
         self._want_order = "desc"
         self._seq = 0  # numbers the calls of apply(); only the newest wins
         self._inflight = 0  # block requests being read right now (this view)
+        self.context_handler = None  # async (row_id, column, selection) for a right click
 
     # ---- building ---------------------------------------------------------
 
@@ -188,6 +208,7 @@ class LogGrid:
         ui.add_head_html(f"<script>{_SCRIPT}</script>")
         ui.on(EVENT_NAME, self.on_rows)
         ui.on(LOCATE_EVENT, self.on_locate)
+        ui.on(CONTEXT_EVENT, self.on_context)
 
         self.element = (
             ui.aggrid(
@@ -202,10 +223,15 @@ class LogGrid:
                     "animateRows": False,
                     "overlayNoRowsTemplate": "No rows to show.",
                     "tooltipShowDelay": 300,
+                    # right click: our own menu (AG Grid Community has none);
+                    # the cell text can be selected to pick it
+                    "preventDefaultOnContextMenu": True,
+                    "enableCellTextSelection": True,
+                    ":onCellContextMenu": "(p) => window.logview.context(p)",
                 }
             )
             .classes("w-full")
-            .style("height: calc(100vh - 250px); min-height: 300px")
+            .style("height: calc(100vh - 360px); min-height: 300px")
             .mark("grid")
         )
         # evaluated in the browser when the grid is created
@@ -373,6 +399,28 @@ class LogGrid:
         try:
             self._js(call)
         except Exception:
+            pass
+
+    async def on_context(self, event):
+        """The browser reports a right click on a cell (event ``logview_ctx``)."""
+        args = event.args if isinstance(event.args, dict) else {}
+
+        try:
+            row_id = int(args["id"])
+            column = args["col"]
+            selection = args.get("sel", "")
+        except (KeyError, TypeError, ValueError):
+            return
+
+        if column not in CONTEXT_COLUMNS or self.context_handler is None:
+            return
+
+        if not isinstance(selection, str):
+            selection = ""
+
+        try:
+            await self.context_handler(row_id, column, selection[:MAX_SELECTION])
+        except Exception:  # never show a traceback; the menu just does not open
             pass
 
     async def on_locate(self, event):
