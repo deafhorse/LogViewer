@@ -1,0 +1,252 @@
+# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
+# SPDX-License-Identifier: MIT
+"""Thread bridge: worker threads drop events in, the screen picks them up.
+
+Plain-English picture: loading a log runs on a background thread.  That thread
+must never touch the screen.  Instead it drops small "event" notes into a
+mailbox (``EventQueue``).  A timer on the page (the UI thread) empties the
+mailbox every fraction of a second with ``drain()`` and updates the screen.
+
+Every open browser tab gets its own mailbox from the ``EventHub``; the hub
+hands each event to all mailboxes, so a second tab does not steal events from
+the first.  A tab that is closed calls ``unregister``; the others carry on.
+
+How ``Ingest`` uses the callbacks (see ``logview.services.ingest``):
+
+    on_source_added(source, parser_name)   caller's thread
+    on_sources_cleared()                   caller's thread
+    on_status(text)                        caller's thread
+    on_error(title, message)               worker thread
+    on_loaded(total)                       via ``schedule``, worker thread
+    on_refresh()                           via ``schedule``, worker thread
+    schedule(fn, *args)                    "run fn on the UI thread"
+
+``ingest_callbacks(sink)`` returns keyword arguments for ``Ingest`` /
+``LogSession`` in which every callback only puts an event into ``sink`` and
+``schedule`` just calls the function right away (that function only enqueues,
+so running it on the worker thread is safe).  Nothing ingest does through
+these callbacks touches the UI.
+
+WARNING: ``schedule(fn, *args)`` here runs ``fn`` ON THE WORKER THREAD, not on
+the UI thread.  So these callbacks must never be mixed with callbacks that
+touch UI elements: do not pass your own UI function as ``on_loaded`` etc.
+Put an event in and let the page's timer handle it.
+
+Memory is bounded: a mailbox holds at most ``max_events`` events (default
+1000).  Consecutive "status" events replace each other, and a "refresh" is not
+queued twice while one is still waiting (they carry no data).  If a tab stops
+draining and the mailbox is still full, the oldest status/refresh event (or,
+failing that, the oldest event) is dropped and counted; the next ``drain()``
+starts with a ``dropped`` event telling how many were lost.
+"""
+
+import threading
+from collections import deque
+from dataclasses import dataclass
+
+DEFAULT_MAX_EVENTS = 1000
+
+KINDS = (
+    "status",
+    "error",
+    "loaded",
+    "source_added",
+    "refresh",
+    "sources_cleared",
+    "dropped",
+)
+
+_DISPOSABLE = ("status", "refresh")
+
+
+@dataclass(frozen=True)
+class Event:
+    """One note from a worker thread.  Immutable; only the fields that fit
+    the ``kind`` are filled in.
+
+    kind     one of KINDS
+    text     status text, or the error message
+    title    error title
+    source   source path (source_added)
+    parser   parser name (source_added)
+    total    rows loaded (loaded) or number of lost events (dropped)
+    """
+
+    kind: str
+    text: str = ""
+    title: str = ""
+    source: str = ""
+    parser: str = ""
+    total: int = 0
+
+
+class EventQueue:
+    """A bounded, thread-safe mailbox for one browser tab."""
+
+    def __init__(self, max_events=DEFAULT_MAX_EVENTS):
+        if max_events < 1:
+            raise ValueError("max_events must be at least 1")
+
+        self.max_events = max_events
+        self._lock = threading.Lock()
+        self._events = deque()
+        self._dropped = 0
+        self._closed = False
+
+    def put(self, event):
+        """Add an event (any thread).  Ignored after ``close()``."""
+        with self._lock:
+            if self._closed:
+                return
+
+            events = self._events
+
+            if events:
+                last = events[-1]
+
+                if event.kind == "status" and last.kind == "status":
+                    events[-1] = event
+                    return
+
+                if event.kind == "refresh" and any(
+                    e.kind == "refresh" for e in events
+                ):
+                    return
+
+            if len(events) >= self.max_events:
+                self._drop_one()
+
+            events.append(event)
+
+    def _drop_one(self):
+        # called with the lock held
+        for index, queued in enumerate(self._events):
+            if queued.kind in _DISPOSABLE:
+                del self._events[index]
+                break
+        else:
+            self._events.popleft()
+
+        self._dropped += 1
+
+    def drain(self, max_items=None):
+        """Take pending events out, oldest first (never blocks).
+
+        ``max_items`` limits how many are returned; the rest stay queued.
+        If events were dropped since the last drain, the list starts with an
+        ``Event("dropped", total=N)``.
+        """
+        with self._lock:
+            result = []
+
+            if self._dropped:
+                result.append(Event("dropped", total=self._dropped))
+                self._dropped = 0
+
+            count = len(self._events)
+
+            if max_items is not None:
+                count = min(count, max(0, max_items))
+
+            for _ in range(count):
+                result.append(self._events.popleft())
+
+            return result
+
+    def __len__(self):
+        with self._lock:
+            return len(self._events)
+
+    def close(self):
+        """Stop accepting events and forget the pending ones."""
+        with self._lock:
+            self._closed = True
+            self._events.clear()
+            self._dropped = 0
+
+    @property
+    def closed(self):
+        return self._closed
+
+
+class EventHub:
+    """Hands every event to the mailbox of every registered tab."""
+
+    def __init__(self, max_events=DEFAULT_MAX_EVENTS):
+        self.max_events = max_events
+        self._lock = threading.Lock()
+        self._queues = []
+
+    def register(self):
+        """A tab opens: returns its own new mailbox."""
+        queue = EventQueue(self.max_events)
+
+        with self._lock:
+            self._queues.append(queue)
+
+        return queue
+
+    def unregister(self, queue):
+        """A tab closes: its mailbox is closed and removed; others unaffected."""
+        with self._lock:
+            if queue in self._queues:
+                self._queues.remove(queue)
+
+        queue.close()
+
+    def put(self, event):
+        with self._lock:
+            queues = list(self._queues)
+
+        for queue in queues:
+            queue.put(event)
+
+    def __len__(self):
+        with self._lock:
+            return len(self._queues)
+
+    def callbacks(self):
+        """Keyword arguments for ``LogSession`` / ``Ingest`` feeding this hub.
+
+        WARNING: their ``schedule`` runs on the worker thread; never mix
+        these with callbacks that touch the UI (see ``ingest_callbacks``).
+        """
+        return ingest_callbacks(self)
+
+
+def ingest_callbacks(sink):
+    """Ingest callback keyword arguments that only put events into ``sink``
+    (anything with a ``put(event)`` method: an EventQueue or an EventHub)."""
+
+    def on_source_added(source, parser_name):
+        sink.put(Event("source_added", source=str(source), parser=str(parser_name)))
+
+    def on_sources_cleared():
+        sink.put(Event("sources_cleared"))
+
+    def on_status(text):
+        sink.put(Event("status", text=str(text)))
+
+    def on_error(title, message):
+        sink.put(Event("error", title=str(title), text=str(message)))
+
+    def on_loaded(total):
+        sink.put(Event("loaded", total=int(total)))
+
+    def on_refresh():
+        sink.put(Event("refresh"))
+
+    def schedule(fn, *args):
+        # fn is one of the callbacks above: it only enqueues, so calling it
+        # on the worker thread is safe.
+        fn(*args)
+
+    return {
+        "on_source_added": on_source_added,
+        "on_sources_cleared": on_sources_cleared,
+        "on_status": on_status,
+        "on_error": on_error,
+        "on_loaded": on_loaded,
+        "on_refresh": on_refresh,
+        "schedule": schedule,
+    }

@@ -23,6 +23,15 @@ def db_file(app_dir=None):
     return Path(app_dir if app_dir is not None else default_app_dir()) / "logp.db"
 
 
+LOGVIEW_DB_NAME = "logview.db"
+"""Database file of the NiceGUI app (the old Tk app keeps using logp.db)."""
+
+
+def logview_db_file(app_dir=None):
+    """Path of the NiceGUI app's own database inside app_dir."""
+    return Path(app_dir if app_dir is not None else default_app_dir()) / LOGVIEW_DB_NAME
+
+
 def clean_file(app_dir=None):
     """Path of the clean-shutdown marker inside app_dir."""
     return Path(app_dir if app_dir is not None else default_app_dir()) / "clean.shutdown"

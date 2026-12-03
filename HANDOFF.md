@@ -43,7 +43,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1067 tests, about 12 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1144 tests, about 14 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -100,7 +100,22 @@ silently - each changed expectation is named in the commit message.
      listing) + a NiceGUI smoke test if `nicegui.testing` works without a real browser; then
      look at the running app in the browser with the synthetic sample logs. Report what was
      NOT checked.
-   **Detailed design (planned 2026-12-03, not built yet):**
+   **Step A DONE (2026-12-03, independently reviewed, fixes applied):**
+   `services/events.py` (`EventQueue` per tab, `EventHub` fan-out, `ingest_callbacks()`;
+   bounded 1000, status coalesced, "dropped" event when full), `services/browse.py`
+   (`roots`, `list_dir`, `files_in` = logp.py rule, `BrowseError` plain messages),
+   `services/session.py` (`LogSession.for_app()` = own `logview.db`, emptied at start,
+   guarded by a single-instance lock `logview.lock` -> `AlreadyRunningError`;
+   `search(filter, offset, limit)` -> `SearchResult(rows, error, detail)`, never raises).
+   **Notes for Step B (from the review):** call `search` and `files_in` via
+   `await run.io_bound(...)` (they block; a big LIKE or `C:\` walk would freeze all tabs);
+   warn or cap when a whole drive is chosen; on a "dropped" event re-read full state
+   (sources + new search); never mix UI callbacks with `ingest_callbacks()` (`schedule` runs
+   on the worker thread); create the session so a second start shows the "already running"
+   message instead of a traceback.
+   **Step B NEXT:** the UI (`ui/app.py`, `ui/main_page.py`, `ui/folder_browser.py`,
+   `logview/__main__.py`), smoke test, look at it in the browser.
+   **Detailed design (planned 2026-12-03):**
    - `logview/ui/app.py`: starts the server (`--port`, default 8080; `--no-browser` for
      previews), creates the single `LogSession` on startup, `close()` on shutdown.
    - `logview/ui/main_page.py`: top to bottom - path field, "Browse..." button, parser
@@ -160,7 +175,8 @@ silently - each changed expectation is named in the commit message.
 - DEFAULT (not yet confirmed): the new app uses its own `logview.db` (see item 0).
 - DEFAULT (2026-12-03): Debian check = a second venv on Python 3.13 on Windows (catches
   language-version problems only); a real Debian run (WSL, VM or the user's own Debian PC)
-  at the Phase 4a milestone. OPEN: which of these the user wants for the real run.
+  later. User 2026-12-03: no Debian machine available - real Debian run postponed until
+  one is (WSL, VM or own PC); keep following the Debian rules meanwhile.
 - OPEN: keep the Tk version working, or retire it once the NiceGUI version is equal?
   (Not needed before Phase 5 ends - ask the user then.)
 
