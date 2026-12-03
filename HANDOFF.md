@@ -259,6 +259,33 @@ silently - each changed expectation is named in the commit message.
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10);
        join continuation lines (stack traces, SIP dumps) to the record above instead of
        separate time-less INFO rows; JSON epoch-number timestamps -> canonical format
+       **Plan (2026-12-03, orchestrator defaults, full-auto):**
+       - Switch: like `fast`, the new record behaviour is on only via `LogSession.for_app()`
+         (`records=True` passed down to Database/Ingest); default off keeps logp.py
+         equivalence and the dual-run tests unchanged. Parsers keep returning 4-tuples
+         (plugin contract unchanged); ingest adds the extra fields.
+       - Schema (records mode): new columns `line INTEGER` (1-based line number of the
+         record's first line in its file / archive member) and `extra TEXT` (compact JSON of
+         the JSON-log fields other than time/level/message; NULL otherwise). No raw-line
+         column: message is already the full line for text formats; raw would double the DB.
+         Existing DB without the columns: `ALTER TABLE ADD COLUMN`.
+       - Continuation lines: a non-blank line whose parse gives no time, that is not JSON and
+         not a bad line, is appended (`\n` + line) to the previous record of the same file;
+         lines before the first timed record stay their own rows. A record is closed by the
+         next timed line, end of file, Cancel, or a cap (500 lines or 256 KB -> next line
+         starts a new time-less row). Works across chunk/batch boundaries. Tail: the pending
+         record is flushed at the end of each read (a continuation arriving later becomes its
+         own row - known limit). Line numbers continue across tail reads (saved with position).
+         Filters see the whole joined message (intended: a stack-trace word finds its record).
+       - JSON numbers as time: seconds / ms / us / ns since 1970 are recognised by magnitude
+         (result year 2000-2100 only), converted to **local time** of this PC, canonical
+         `YYYY-MM-DD HH:MM:SS.mmm`; other numbers keep the 3.5b rule (empty time +
+         ` [time: ...]`). Numeric strings are not converted.
+       - UI: new "Line" column (narrow, after File); a multi-line message shows its first
+         line + ` (+N lines)` in the grid (full text later in the detail pane, Phase 5).
+       - Tests: records mode on synthetic Java/Python stack traces, SIP dump, JSON with extra
+         fields and epoch s/ms/us/ns, chunk-boundary join, cap, gz/zip line numbers, tail
+         continuing line numbers; benchmark must stay within +10% (bench uses for_app).
    3.3 one wildcard/match rule for SQL and Python; NOT, implicit AND, unquoted IP:port and
        times; clear errors (B6, B12); level aliases: WARN = WARNING, syslog `err:`,
        `crit:`, `emerg:`, `alert:` recognised as levels
