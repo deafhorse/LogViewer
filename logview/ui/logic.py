@@ -9,8 +9,6 @@ import socket
 import sys
 from pathlib import Path
 
-from logview.core.queries import ROW_LIMIT
-
 CONFIRM_FILE_COUNT = 2000
 """A folder with more files than this needs a confirmation from the user."""
 
@@ -158,18 +156,61 @@ def grid_rows(rows):
     ]
 
 
-def count_text(shown, limit=ROW_LIMIT):
-    """Text for the row count; says so when the row cap was hit."""
-    if shown >= limit:
-        return (
-            f"Showing newest {limit:,} rows - refine the filter to see "
-            "older or fewer rows."
-        )
+PAGE_SIZES = (500, 1000, 5000)
+"""Page sizes offered under the grid (the session allows at most 5000)."""
 
-    if shown == 1:
+DEFAULT_PAGE_SIZE = 1000
+
+
+def last_page(total, size):
+    """Index of the last page (pages count from 0 = newest rows).  0 when
+    there are no rows or the total is not known yet."""
+    if not total or total <= 0 or size <= 0:
+        return 0
+
+    return (total - 1) // size
+
+
+def clamp_page(page, total, size):
+    """``page`` limited to 0 .. last page."""
+    return max(0, min(int(page), last_page(total, size)))
+
+
+def page_offset(page, size):
+    """Number of rows to skip for ``page``."""
+    return max(0, int(page)) * size
+
+
+def can_go_older(page, size, shown, total):
+    """Is there a page after this one?  With a known total it is exact;
+    while the count is still running a full page suggests there is more."""
+    if total is None:
+        return shown >= size
+
+    return page < last_page(total, size)
+
+
+def pager_text(page, size, shown, total, counting=True):
+    """Text under the grid, e.g. ``rows 1–1,000 of 52,310``.  ``total`` is
+    None while the count is still running (or, with ``counting=False``, when it
+    failed: the total is then left out)."""
+    if total is None:
+        of = "counting..." if counting else "?"
+    else:
+        of = f"{total:,}"
+
+    if shown <= 0:
+        if total == 0:
+            return "No rows."
+        return f"No rows on this page (of {of})."
+
+    first = page_offset(page, size) + 1
+    last = first + shown - 1
+
+    if total is not None and total == 1:
         return "1 row."
 
-    return f"{shown:,} rows."
+    return f"rows {first:,}–{last:,} of {of}"
 
 
 def loaded_text(total, error_count, file_count=None):

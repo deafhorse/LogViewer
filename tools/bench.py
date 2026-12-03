@@ -186,9 +186,17 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600):
 
         during = []
 
+        wal_file = app_dir / "logview.db-wal"
+        wal_peak = 0
+
         while not sink.loaded.wait(0.05):
+            try:
+                wal_peak = max(wal_peak, wal_file.stat().st_size)
+            except OSError:
+                pass
+
             t0 = time.perf_counter()
-            res = session.search("")
+            res = session.search("", limit=1000)
             during.append(
                 (time.perf_counter() - load_start,
                  time.perf_counter() - t0, len(res.rows))
@@ -218,27 +226,32 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600):
             db_bytes=db_size,
             peak_bytes=peak,
             during_search=during,
+            wal_peak_bytes=wal_peak,
             errors=len(errors),
         )
 
         deep = min(500_000, max(0, total_rows // 2))
         cases = [
-            ("search('') first page", lambda: session.search("")),
-            ("search level=ERROR", lambda: session.search("level=ERROR")),
-            ("search text 'timeout'", lambda: session.search("timeout")),
+            ("search('') first page", lambda: session.search("", limit=1000)),
+            ("search level=ERROR",
+             lambda: session.search("level=ERROR", limit=1000)),
+            ("search text 'timeout'",
+             lambda: session.search("timeout", limit=1000)),
             ("search source=*syslog*",
-             lambda: session.search("source=*syslog*")),
+             lambda: session.search("source=*syslog*", limit=1000)),
             (f"search('', offset={deep}, limit=1000)",
              lambda: session.search("", offset=deep, limit=1000)),
-            ("COUNT(*) all rows", lambda: count_rows(session)),
-            ("COUNT(*) level=ERROR",
-             lambda: count_rows(session, "level=ERROR")),
+            ("count() all rows", lambda: session.count("")),
+            ("count() level=ERROR", lambda: session.count("level=ERROR")),
         ]
         timings = []
 
         for name, fn in cases:
             seconds, res = timed(fn)
-            size = len(res.rows) if hasattr(res, "rows") else res
+            size = (
+                len(res.rows) if hasattr(res, "rows")
+                else res.total if hasattr(res, "total") else res
+            )
             timings.append((name, seconds, size))
 
         result["timings"] = timings
@@ -251,6 +264,7 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600):
         out(f"database size    : {human_size(db_size)}")
         out(f"Python peak mem  : {human_size(peak)} (tracemalloc, "
             "Python allocations only)")
+        out(f"peak -wal size   : {human_size(wal_peak)} (during the load)")
         out(f"load errors      : {len(errors)}")
 
         out("")

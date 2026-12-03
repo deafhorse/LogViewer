@@ -19,7 +19,7 @@ import pytest
 
 pytest.importorskip("nicegui")
 
-from nicegui import core, ui  # noqa: E402
+from nicegui import core, run, ui  # noqa: E402
 from nicegui.storage import Storage  # noqa: E402
 from nicegui.testing.general import nicegui_reset_globals, prepare_simulation  # noqa: E402
 from nicegui.testing.user import User  # noqa: E402
@@ -122,7 +122,9 @@ async def _scenario(app_dir):
         assert ok, (label_text(user, "status"), label_text(user, "count"), len(grid_rows(user)))
         assert {"time", "level", "file", "message"} <= set(grid_rows(user)[0])
         assert grid_rows(user)[0]["file"] == "asterisk.log"
-        assert "Done: 16 rows" in label_text(user, "status")
+        # (rows can show before the "loaded" note is handled: the search no
+        # longer waits for the loader, so wait for the status text)
+        assert await wait_for(lambda: "Done: 16 rows" in label_text(user, "status"))
 
         # opening the same file again does not load it twice
         user.find(marker="open").click()
@@ -142,6 +144,75 @@ async def _scenario(app_dir):
         assert await wait_for(lambda: len(grid_rows(user)) == 0)
         assert session.ingest.sources == []
         assert "0 files open" in label_text(user, "status")
+
+        # the pager: label, count, Older / Newer / Oldest / Newest
+        assert await wait_for(lambda: label_text(user, "pager-label") == "No rows.")
+        session.db.insert(
+            [
+                (f"2026-12-02 10:{i // 60:02d}:{i % 60:02d}.000", "INFO", "p.log", f"m{i}")
+                for i in range(2500)
+            ]
+        )
+        user.find(marker="filter").trigger("keydown.enter")
+        assert await wait_for(
+            lambda: label_text(user, "pager-label") == "rows 1–1,000 of 2,500"
+        ), label_text(user, "pager-label")
+        assert len(grid_rows(user)) == 1000
+        newest_first = grid_rows(user)[0]["id"]
+
+        user.find(marker="pager-older").click()
+        assert await wait_for(
+            lambda: label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
+        ), label_text(user, "pager-label")
+        assert grid_rows(user)[0]["id"] != newest_first
+
+        user.find(marker="pager-oldest").click()
+        assert await wait_for(
+            lambda: label_text(user, "pager-label") == "rows 2,001–2,500 of 2,500"
+        ), label_text(user, "pager-label")
+        assert len(grid_rows(user)) == 500
+
+        user.find(marker="pager-newer").click()
+        assert await wait_for(
+            lambda: label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
+        )
+
+        user.find(marker="pager-newest").click()
+        assert await wait_for(
+            lambda: label_text(user, "pager-label") == "rows 1–1,000 of 2,500"
+        )
+        assert grid_rows(user)[0]["id"] == newest_first
+
+        # a bad filter leaves page, total and rows as they were
+        user.find(marker="pager-older").click()
+        assert await wait_for(
+            lambda: label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
+        )
+        user.find(marker="filter").clear()
+        user.find(marker="filter").type("level=ERROR AND").trigger("keydown.enter")
+        assert await wait_for(lambda: "Filter not applied" in label_text(user, "count"))
+        assert label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
+        user.find(marker="pager-newest").click()
+        assert await wait_for(
+            lambda: label_text(user, "pager-label") == "rows 1–1,000 of 2,500"
+        )
+        assert label_text(user, "count") == ""
+
+        # a filter jumps back to the newest page and shows its own total
+        user.find(marker="pager-older").click()
+        assert await wait_for(lambda: "1,001" in label_text(user, "pager-label"))
+        user.find(marker="filter").clear()
+        user.find(marker="filter").type("m12").trigger("keydown.enter")
+        assert await wait_for(
+            lambda: label_text(user, "pager-label").startswith("rows 1–")
+            and "of 2,500" not in label_text(user, "pager-label")
+        ), label_text(user, "pager-label")
+
+        user.find(marker="filter").clear()
+        user.find(marker="filter").trigger("keydown.enter")
+        await run.io_bound(session.db.clear)
+        user.find(marker="filter").trigger("keydown.enter")
+        assert await wait_for(lambda: label_text(user, "pager-label") == "No rows.")
 
         # the Explorer-style dialog: type a folder, double click a file
         user.find(marker="path").clear()

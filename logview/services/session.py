@@ -51,6 +51,27 @@ class SearchResult:
         return self.error is None
 
 
+@dataclass
+class CountResult:
+    """Outcome of ``LogSession.count``: number of rows matching a filter.
+
+    total     number of rows (0 when there is an error or it was cancelled)
+    error     None, or a plain-language message
+    detail    technical text for a debug log
+    cancelled True when the count was stopped on purpose (``interrupt_count``);
+              that is not an error and has no message
+    """
+
+    total: int = 0
+    error: str | None = None
+    detail: str | None = None
+    cancelled: bool = False
+
+    @property
+    def ok(self):
+        return self.error is None and not self.cancelled
+
+
 def explain_filter_error(exc):
     """Turn an exception from the filter parser into a plain-language text."""
     text = str(exc)
@@ -100,6 +121,8 @@ def explain_filter_error(exc):
 
 MAX_OFFSET = 2**62
 MAX_LIMIT = 1_000_000
+MAX_PAGE_SIZE = 5000
+"""Largest page of the app (fast mode); the page size comes from the UI."""
 LOCK_NAME = "logview.lock"
 
 
@@ -208,6 +231,7 @@ class LogSession:
         *,
         db_name=None,
         fresh_db=False,
+        fast=False,
         **ingest_callbacks,
     ):
         name = db_name or "logp.db"
@@ -239,7 +263,7 @@ class LogSession:
             if fresh_db:
                 _empty_database_file(db_path)
 
-            self.db = Database(db_path)
+            self.db = Database(db_path, fast=fast)
 
             if fresh_db:
                 self.db.clear()  # in case a leftover file could not be deleted
@@ -259,11 +283,13 @@ class LogSession:
 
     @classmethod
     def for_app(cls, app_dir=None, **ingest_callbacks):
-        """Session of the NiceGUI app: own ``logview.db``, emptied at start."""
+        """Session of the NiceGUI app: own ``logview.db``, emptied at start,
+        fast storage (WAL, own read connection, paging up to 5000 rows)."""
         return cls(
             app_dir,
             db_name=paths.LOGVIEW_DB_NAME,
             fresh_db=True,
+            fast=True,
             **ingest_callbacks,
         )
 
@@ -275,47 +301,20 @@ class LogSession:
         ``offset`` / ``limit`` are clamped to sane maximums.  Filter values
         are bound as SQL parameters.
         """
+        max_limit = MAX_PAGE_SIZE if self.db.fast else MAX_LIMIT
+
         try:
             offset = min(max(0, int(offset)), MAX_OFFSET)
-            limit = min(max(0, int(limit)), MAX_LIMIT)
+            limit = min(max(0, int(limit)), max_limit)
         except (TypeError, ValueError, OverflowError):
             return SearchResult(
                 error="The page position is not valid. Reload the list."
             )
 
-        if filter_text is None:
-            filter_text = ""
-        elif not isinstance(filter_text, str):
-            filter_text = str(filter_text)
+        where, params, error, detail = self._compile(filter_text)
 
-        try:
-            where, params = self.filters.compile(filter_text)
-        except (ValueError, TypeError) as exc:
-            message = explain_filter_error(exc)
-
-            if (
-                str(exc).startswith("Unexpected token")
-                and _doubled_operator(filter_text)
-            ):
-                message = (
-                    "The filter could not be read: AND / OR cannot follow "
-                    "each other; put a condition between them. "
-                    f"Example: {FILTER_EXAMPLE}"
-                )
-
-            return SearchResult(error=message, detail=repr(exc))
-        except RecursionError:
-            return SearchResult(
-                error="The filter could not be read: too many conditions or "
-                f"brackets. Simplify it. Example: {FILTER_EXAMPLE}",
-                detail="RecursionError",
-            )
-        except Exception as exc:
-            return SearchResult(
-                error="The filter could not be read. Check it and try again. "
-                f"Example: {FILTER_EXAMPLE}",
-                detail=repr(exc),
-            )
+        if error:
+            return SearchResult(error=error, detail=detail)
 
         sql = "SELECT id, timestamp, level, source, message FROM logs"
 
@@ -325,7 +324,7 @@ class LogSession:
         sql += " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
 
         try:
-            _, found = self.db.query(sql, [*params, limit, offset])
+            _, found = self.db.read_query(sql, [*params, limit, offset])
         except (sqlite3.Error, OverflowError) as exc:
             return SearchResult(
                 error="The database could not answer this search. Try a "
@@ -347,6 +346,80 @@ class LogSession:
             ]
         )
 
+    def count(self, filter_text=""):
+        """Number of rows matching a filter (same filter language and WHERE
+        as ``search``).  Never raises: a bad filter gives ``error`` text."""
+        where, params, error, detail = self._compile(filter_text)
+
+        if error:
+            return CountResult(error=error, detail=detail)
+
+        sql = "SELECT COUNT(*) FROM logs"
+
+        if where:
+            sql += f" WHERE {where}"
+
+        try:
+            _, found = self.db.count_query(sql, params)
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                return CountResult(cancelled=True, detail=repr(exc))
+
+            return CountResult(
+                error="The database could not count the rows. Try a "
+                "simpler filter.",
+                detail=repr(exc),
+            )
+        except (sqlite3.Error, OverflowError) as exc:
+            return CountResult(
+                error="The database could not count the rows. Try a "
+                "simpler filter.",
+                detail=repr(exc),
+            )
+
+        return CountResult(total=found[0][0])
+
+    def interrupt_count(self):
+        """Stop a count that is running (its result is ``cancelled``)."""
+        self.db.interrupt_count()
+
+    def _compile(self, filter_text):
+        """``(where, params, error, detail)``; error is None when the
+        filter is fine."""
+        if filter_text is None:
+            filter_text = ""
+        elif not isinstance(filter_text, str):
+            filter_text = str(filter_text)
+
+        try:
+            where, params = self.filters.compile(filter_text)
+        except (ValueError, TypeError) as exc:
+            message = explain_filter_error(exc)
+
+            if (
+                str(exc).startswith("Unexpected token")
+                and _doubled_operator(filter_text)
+            ):
+                message = (
+                    "The filter could not be read: AND / OR cannot follow "
+                    "each other; put a condition between them. "
+                    f"Example: {FILTER_EXAMPLE}"
+                )
+
+            return None, None, message, repr(exc)
+        except RecursionError:
+            return None, None, (
+                "The filter could not be read: too many conditions or "
+                f"brackets. Simplify it. Example: {FILTER_EXAMPLE}"
+            ), "RecursionError"
+        except Exception as exc:
+            return None, None, (
+                "The filter could not be read. Check it and try again. "
+                f"Example: {FILTER_EXAMPLE}"
+            ), repr(exc)
+
+        return where, params, None, None
+
     def close(self):
         """Stop background jobs, close the database, release the lock."""
         self.ingest.cancel()
@@ -359,10 +432,17 @@ class LogSession:
 
 def _empty_database_file(db_path):
     """Delete a database file (and its journal files) so a fresh one is made.
-    Only called while holding the instance lock.  A file that cannot be
-    deleted is left; the caller then empties the table instead."""
-    for suffix in ("", "-wal", "-shm", "-journal"):
+    Only called while holding the instance lock.  The journal files go
+    first; the main file is deleted only if all of them are gone (a stale
+    ``-wal`` next to a new main file could be replayed into it).  Otherwise
+    the main file stays and the caller empties the table instead."""
+    for suffix in ("-wal", "-shm", "-journal"):
         try:
             db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
         except OSError:
-            pass
+            return
+
+    try:
+        db_path.unlink(missing_ok=True)
+    except OSError:
+        pass

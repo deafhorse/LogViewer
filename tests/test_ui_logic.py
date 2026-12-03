@@ -77,12 +77,49 @@ def test_grid_rows_keeps_only_grid_fields():
     ]
 
 
-def test_count_text_says_when_capped():
-    assert logic.count_text(0) == "0 rows."
-    assert logic.count_text(1) == "1 row."
-    assert logic.count_text(1234) == "1,234 rows."
-    capped = logic.count_text(logic.ROW_LIMIT)
-    assert "newest 10,000 rows" in capped and "refine the filter" in capped
+def test_last_page_and_clamp():
+    assert logic.last_page(0, 1000) == 0
+    assert logic.last_page(None, 1000) == 0
+    assert logic.last_page(1000, 1000) == 0
+    assert logic.last_page(1001, 1000) == 1
+    assert logic.last_page(5000, 500) == 9
+    assert logic.clamp_page(-3, 2500, 1000) == 0
+    assert logic.clamp_page(1, 2500, 1000) == 1
+    assert logic.clamp_page(99, 2500, 1000) == 2
+    assert logic.clamp_page(5, 0, 1000) == 0
+
+
+def test_page_offset():
+    assert logic.page_offset(0, 1000) == 0
+    assert logic.page_offset(3, 500) == 1500
+    assert logic.page_offset(-1, 500) == 0
+
+
+def test_can_go_older():
+    assert logic.can_go_older(0, 1000, 1000, 2500)
+    assert logic.can_go_older(1, 1000, 1000, 2500)
+    assert not logic.can_go_older(2, 1000, 500, 2500)
+    assert not logic.can_go_older(0, 1000, 1000, 1000)
+    # count still running: a full page suggests there is more
+    assert logic.can_go_older(0, 1000, 1000, None)
+    assert not logic.can_go_older(0, 1000, 20, None)
+
+
+def test_pager_text():
+    assert logic.pager_text(0, 1000, 1000, 52310) == "rows 1–1,000 of 52,310"
+    assert logic.pager_text(2, 1000, 310, 2310) == "rows 2,001–2,310 of 2,310"
+    assert logic.pager_text(0, 1000, 20, None) == "rows 1–20 of counting..."
+    assert logic.pager_text(0, 1000, 20, None, counting=False) == "rows 1–20 of ?"
+    assert logic.pager_text(0, 1000, 0, 0) == "No rows."
+    assert logic.pager_text(0, 1000, 1, 1) == "1 row."
+    assert "No rows on this page" in logic.pager_text(5, 1000, 0, 100)
+
+
+def test_page_sizes_fit_the_session_maximum():
+    from logview.services.session import MAX_PAGE_SIZE
+
+    assert logic.DEFAULT_PAGE_SIZE in logic.PAGE_SIZES
+    assert max(logic.PAGE_SIZES) <= MAX_PAGE_SIZE
 
 
 def test_loaded_text():
