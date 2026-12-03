@@ -296,6 +296,35 @@ silently - each changed expectation is named in the commit message.
    3.3 one wildcard/match rule for SQL and Python; NOT, implicit AND, unquoted IP:port and
        times; clear errors (B6, B12); level aliases: WARN = WARNING, syslog `err:`,
        `crit:`, `emerg:`, `alert:` recognised as levels
+       **Split (2026-12-03): 3.3a filter language (core), 3.3b quick / saved / combined
+       filters, history and context lines (UI + storage of saved filters).**
+       **3.3a plan (orchestrator defaults, full-auto):**
+       - Switch: the new language is used when the session runs in app mode (same switch as
+         records, `LogSession.for_app()`); the old `FilterParser`/`FilterEngine` behaviour stays
+         for the dual-run tests. New code in `logview/core/filter/` (one AST, two back ends:
+         SQL and Python `matches()`, which must agree - prove with a test that runs every
+         example filter both ways over the same synthetic rows).
+       - Syntax: words and `field=value` / `field!=value` terms; `AND`, `OR`, `NOT`
+         (case-insensitive keywords), parentheses; **implicit AND** between neighbours;
+         precedence NOT > AND > OR. A token ends only at whitespace or a parenthesis, so
+         `192.0.2.10:5060`, `10:15:03`, `sip:*@example.com` work unquoted. `x=y` is a field
+         term only if `x` is a known field (level, source/file, message, line); else it is a
+         plain word. `"..."` for text with spaces; `\"` inside quotes.
+       - One wildcard rule: a bare word matches anywhere in the message (substring);
+         `field=value` matches the whole value; `*` = any text, `?` = one character, in both;
+         case-insensitive (Unicode: ASCII needles use LIKE; non-ASCII needles use a
+         registered casefold function - only then pays the cost). `!=` also matches rows
+         where the field is empty (fixes B6 NULL drop).
+       - Levels: `level=WARN` = WARNING; ERR = ERROR, CRIT = CRITICAL; `level>=WARNING`
+         (and `>`, `<`, `<=`) using the 3.2 severity table. In records mode ingest also stores
+         WARN as WARNING, ERR as ERROR, CRIT as CRITICAL; syslog `err:`/`crit:`/`emerg:`/
+         `alert:` at the message start become levels ERROR/CRITICAL/EMERG/ALERT.
+       - Errors in plain words with the position, e.g. "The filter ends with AND - add what
+         should follow, or remove AND.", "Quote opened at position 7 is never closed.",
+         "Missing ')'.", "Unknown level 'WARNNG' - known levels: ...". The UI shows them under
+         the filter box (existing error path) and keeps the old result.
+       - Update the filter hint examples (they are tested to compile) to show NOT and an
+         unquoted IP:port.
    3.4 storage: paging + total count (B4), chart counts via SQL GROUP BY, read-only
        connection for SQL console (B3), stale DB / per-session DB (B7)
    3.5 ingest: no duplicates (B1, B14), working cancel, rotation detection, partial-line
