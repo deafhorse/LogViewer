@@ -1,4 +1,4 @@
-﻿# logp - handoff
+# logp - handoff
 
 ## 0. Current state (update after every finished task)
 
