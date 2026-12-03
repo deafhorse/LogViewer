@@ -44,7 +44,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1344 tests, about 30 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1405 passed + 11 skipped, about 36 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -218,7 +218,12 @@ silently - each changed expectation is named in the commit message.
 0e. **3.5 Ingest, split in two steps. 3.5a DONE 2026-12-03 (commit bbad86b, reviewed):**
    1M lines load alone 10.2 s (was 14.0 s; old "45-77 s" was mostly tracemalloc overhead in
    bench - use `tools\bench.py --no-trace` for real numbers); Ingest = one worker + job
-   queue, busy/progress for all tabs, Cancel. **NEXT: 3.5b.** Plan was:
+   queue, busy/progress for all tabs, Cancel.
+   **3.5b DONE 2026-12-03 (commit fabe33e, reviewed, browser-checked):** bad lines kept as
+   time-less INFO rows + one notice per file; JSON non-time values -> empty time + ` [time: ...]`;
+   BOM/UTF-16 detection; insert never loses a batch; same file under another spelling = already
+   open; tail only with a saved position, rotation -> from 0, partial last line buffered; year
+   from file mtime. Bench --no-trace 18.2 s (+3%). **NEXT: 3.2** (see Phase 3 list). Plan was:
    - **3.5a Speed + busy state.** Measure first: profile a 200k-line bench load (cProfile,
      report the top costs: reading/decoding, Auto Detect per line, regexes, timestamp
      normalisation, executemany/commit). Then fix what dominates, e.g. detect the format once
