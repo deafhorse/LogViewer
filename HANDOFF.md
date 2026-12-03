@@ -44,7 +44,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1171 tests, about 17 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1245 tests, about 20 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -159,7 +159,11 @@ silently - each changed expectation is named in the commit message.
    (no second click on the main Open); recently opened folders (in memory, saved in 3.6).
    `browse.Entry` gets a `modified` time (additive). Tests for new helpers; look at it in the
    browser.
-0c. **3.4 Big-log speed (NEXT; benchmark part DONE: `tools/bench.py`, run with
+0c. **3.4 Big-log speed - DONE 2026-12-03 (commit 4728465, reviewed).** Result: fast mode
+   (WAL, read + count connections, read-only, checkpoint), `count()`, pager, no 10000 cap.
+   1M lines: search during load worst 3.4 s -> 0.18 s, first page 2.6 ms, peak WAL 24 MB.
+   Throttle during load only follows the tab that started the load (ingest has no "busy"
+   state; revisit in 3.5). Plan was (benchmark part: `tools/bench.py`, run with
    `.venv\Scripts\python tools\bench.py [--lines N]`; preview the app with launch config
    `logview-preview` on port 8091 - 8080 may be the user's own instance):** logview only; `logp.py` and the
    dual-run expectations stay as they are (new behaviour behind options that only
@@ -192,7 +196,7 @@ silently - each changed expectation is named in the commit message.
      (ingest speed itself is 3.5). Not in 3.4: chart counts (with the chart, Phase 5), SQL
      tab (Phase 5).
    - Independent review (storage/SQL).
-0d. **3.4b Scroll the whole result (planned 2026-12-03, after 3.4; user request):** users like
+0d. **3.4b Scroll the whole result (NEXT, planned 2026-12-03; user request):** users like
    to "load the whole file and scroll" (LogViewPlus does, then gets slow/hogs memory). Do it
    with **virtual scrolling**: AG Grid infinite row model; the scrollbar spans all N matching
    rows; the browser only holds the visible block plus a small cache (e.g. blocks of 200-500
