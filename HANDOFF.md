@@ -2,10 +2,11 @@
 
 ## 0. Current state (update after every finished task)
 
-**START HERE (2026-12-03): Phase 4a DONE - MILESTONE: waiting for the user** to try the app
-on their own logs (`.venv\Scripts\python -m logview`, opens http://127.0.0.1:8080) and to
-confirm or reorder the roadmap (open list item 1; user asked about saved filters - they are
-in 3.3/3.6). Moved to the new PC (D:\claude_code\LogViewer Project, Python 3.15.2 venv, Git
+**START HERE (2026-12-03): Phase 4a DONE.** Milestone passed: the user tried the app briefly
+(no big log at hand) and said "go on developing" while away -> **full-auto mode**, roadmap order
+kept. User feedback: the "Browse..." dialog feels odd - it does not open the system Explorer.
+-> next step 4a.1 (below). A real Explorer dialog needs a recorded decision changed (see
+"Open decisions") - waits for the user. Moved to the new PC (D:\claude_code\LogViewer Project, Python 3.15.2 venv, Git
 2.56.1); working tree clean after the Step B commit + this HANDOFF update.
 Known limits of the skeleton: newest 10000 rows only (paging = 3.4), no NOT in filters (3.3),
 no live tail, no saved filters; big files not yet measured; not run on Linux / Python 3.13.
@@ -148,6 +149,16 @@ silently - each changed expectation is named in the commit message.
      the pause - treat as the default unless the user says otherwise.)
    - Tests: bridge with several threads, folder listing, folder -> files, DB emptied at start,
      `search` good/bad filters, architecture rule; NiceGUI smoke test if feasible.
+0b. **4a.1 Explorer-like folder dialog (NEXT, planned 2026-12-03):** keep the in-app dialog
+   (a web page cannot open the OS Explorer or see real paths) but make it feel like Explorer:
+   address bar you can type into (Enter = go) + clickable breadcrumb segments; quick links on
+   the left (drives, Home, Desktop, Documents, Downloads where they exist; on Linux `/`, home,
+   `/var/log`); list as a table with icon, name, size (KB/MB), modified date; folders first;
+   single click selects, double click enters a folder / opens a file; a name filter box
+   (e.g. `*.log`); "Open" in the dialog opens the selected file or the current folder directly
+   (no second click on the main Open); recently opened folders (in memory, saved in 3.6).
+   `browse.Entry` gets a `modified` time (additive). Tests for new helpers; look at it in the
+   browser.
 1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
    3.1 DONE (see above)
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10);
@@ -186,6 +197,11 @@ silently - each changed expectation is named in the commit message.
   language-version problems only); a real Debian run (WSL, VM or the user's own Debian PC)
   later. User 2026-12-03: no Debian machine available - real Debian run postponed until
   one is (WSL, VM or own PC); keep following the Debian rules meanwhile.
+- OPEN (2026-12-03, from user feedback): real OS file dialog. Options: (a) `tkinter.filedialog`
+  started by the local server (stdlib, works on Windows; on Debian needs `python3-tk` and a
+  desktop; breaks the "no tkinter in logview/" rule -> limit it to `ui/`), (b) NiceGUI native
+  window mode (pywebview = new package; changes the "browser tab" decision), (c) keep the
+  in-app Explorer-like dialog only (default until the user decides).
 - OPEN: keep the Tk version working, or retire it once the NiceGUI version is equal?
   (Not needed before Phase 5 ends - ask the user then.)
 
