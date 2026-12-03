@@ -78,9 +78,16 @@ class TopToolbar:
                 )
                 self.cancel_button.set_visibility(False)
 
-                # future Export button goes here (step 3.7)
                 with ui.row().classes("items-center gap-1").mark("export-slot"):
-                    pass
+                    self.export_button = (
+                        ui.button("Export...", on_click=page.export_clicked)
+                        .props("dense no-caps")
+                        .mark("export")
+                        .tooltip(
+                            "Save the rows shown now (same filter and order) "
+                            "as a CSV or JSON file"
+                        )
+                    )
 
             # ---- the filter box and its helpers --------------------------
             with ui.row().classes("w-full items-center no-wrap gap-1"):

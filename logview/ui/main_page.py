@@ -37,6 +37,7 @@ from logview.services.settings import SettingsStore
 from logview.ui import chips, filter_logic, logic, native_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
+from logview.ui.export_dialog import ExportDialog
 from logview.ui.folder_browser import FolderBrowser
 from logview.ui.log_grid import LogGrid
 from logview.ui.saved_panel import SavedFiltersPanel
@@ -94,6 +95,7 @@ class MainPage:
         self.settings_state = None  # read in build(), before the first view
         self.log_grid = LogGrid(session, COLUMNS)
         self.cell_menu = CellMenu(self)
+        self.export_dialog = ExportDialog(self)
         self.log_grid.context_handler = self.open_cell_menu
         # the click-built part of the filter (chips, time range, right click)
         self.level_chips = filter_logic.ChipSet()
@@ -947,6 +949,11 @@ class MainPage:
         if result.path:
             self.path_input.set_value(result.path)
             await self.open_folder_path(result.path)
+
+    async def export_clicked(self, _event=None):
+        """Export the rows the grid shows now (CSV or JSON, same filter
+        and order).  The dialog lives in ``export_dialog.py``."""
+        await self.export_dialog.open()
 
     async def open_path(self, _event=None):
         kind, path = await run.io_bound(logic.classify_path, self.path_input.value)

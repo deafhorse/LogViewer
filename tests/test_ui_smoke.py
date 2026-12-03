@@ -8,6 +8,7 @@ simulation itself inside ``asyncio.run`` so no other test is affected.
 """
 
 import asyncio
+import csv
 import json
 import os
 import shutil
@@ -1250,6 +1251,7 @@ class FakeNativePicker:
     def __init__(self):
         self.files = native_dialog.DialogResult.cancel()
         self.folder = native_dialog.DialogResult.cancel()
+        self.save = native_dialog.DialogResult.cancel()
         self.calls = []
 
     def pick_files(self, initial_dir=None, title="Open Log Files"):
@@ -1264,7 +1266,7 @@ class FakeNativePicker:
         self, initial_dir=None, default_name="", filetypes=None, title="Export Logs"
     ):
         self.calls.append(("save", initial_dir, default_name, filetypes, title))
-        return native_dialog.DialogResult.cancel()
+        return self.save
 
 
 async def _close_open_dialog(user):
@@ -1481,3 +1483,182 @@ async def _damaged_settings_scenario(app_dir):
 
 def test_damaged_settings_file_gives_a_notice_and_is_kept(tmp_path):
     asyncio.run(_damaged_settings_scenario(tmp_path / "app"))
+
+
+# ---- Export: streaming CSV / JSON through the native Save As (3.7) ---------
+
+
+def read_csv_rows(path):
+    with open(path, newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+async def _export_scenario(app_dir, export_dir):
+    fake = FakeNativePicker()
+    saved_recent = logic.recent_folders()
+    native_dialog.set_provider(fake)
+
+    try:
+        async with simulated_app(app_dir) as (user, hub, session):
+            await user.open("/")
+            lg = next(iter(user.find(marker="grid").elements)).log_grid
+            lg._js = lambda call: None
+            session.db.insert(
+                [
+                    (
+                        "2026-12-02 10:00:00.000",
+                        "INFO",
+                        "/logs/a.log",
+                        "=1+1",
+                        1,
+                        '{"user": "alice"}',
+                    ),
+                    ("2026-12-02 10:00:01.000", "ERROR", "/logs/a.log", "boom one", 2, None),
+                    ("2026-12-02 10:00:02.000", "ERROR", "/logs/b.log", "+cmd", 3, '{"code": 7}'),
+                    ("2026-12-02 10:00:03.000", "ERROR", "/logs/b.log", "quiet", 4, None),
+                ]
+            )
+            hub.put(Event("refresh"))
+            assert await wait_for(lambda: label_text(user, "rows-label") == "4 rows")
+
+            user.find(marker="filter").type("level=ERROR").trigger("keydown.enter")
+            assert await wait_for(lambda: label_text(user, "rows-label") == "3 matching rows")
+            user.find(marker="order").elements.copy().pop().set_value("asc")
+            assert await wait_for(lambda: lg.order == "asc")
+
+            expected = session.search(lg.filter, order=lg.order).rows
+            assert [r["message"] for r in expected] == ["boom one", "+cmd", "quiet"]
+
+            # A cancelled native Save As stays silent and writes nothing.
+            fake.save = native_dialog.DialogResult.cancel()
+            user.find(marker="export").click()
+            await user.should_see(marker="export-format")
+            user.find(marker="export-go").click()
+            assert await wait_for(lambda: not present(user, "export-format"))
+            assert "cancel" not in label_text(user, "status").lower()
+            assert list(export_dir.iterdir()) == []
+
+            # CSV: the rows on screen, in the order on screen, formula guarded.
+            csv_path = export_dir / "shown.csv"
+            fake.save = native_dialog.DialogResult.picked([str(csv_path)])
+            user.find(marker="export").click()
+            await user.should_see(marker="export-format")
+            user.find(marker="export-go").click()
+            assert await wait_for(
+                lambda: csv_path.is_file()
+                and "Exported 3 rows" in label_text(user, "status")
+            ), (label_text(user, "status"), label_text(user, "export-status"))
+            csv_rows = read_csv_rows(csv_path)
+            assert [row["message"] for row in csv_rows] == [
+                "boom one",
+                "'+cmd",
+                "quiet",
+            ]
+            assert all(row["level"] == "ERROR" for row in csv_rows)
+            assert fake.calls[-1][0] == "save"
+            assert fake.calls[-1][2].endswith(".csv")
+            assert fake.calls[-1][3][0][1] == "*.csv"
+
+            # JSON from the same open dialog.
+            json_path = export_dir / "shown.json"
+            fake.save = native_dialog.DialogResult.picked([str(json_path)])
+            chip_of(user, "export-format").set_value("json")
+            user.find(marker="export-go").click()
+            assert await wait_for(
+                lambda: json_path.is_file()
+                and "Exported 3 rows" in label_text(user, "status")
+            ), (label_text(user, "status"), label_text(user, "export-status"))
+            entries = json.loads(json_path.read_text(encoding="utf-8"))
+            assert [entry["message"] for entry in entries] == [
+                "boom one",
+                "+cmd",
+                "quiet",
+            ]
+            assert entries[1]["extra"] == {"code": 7}
+            assert fake.calls[-1][2].endswith(".json")
+            assert fake.calls[-1][3][0][1] == "*.json"
+            user.find(marker="export-close").click()
+            assert await wait_for(lambda: not present(user, "export-format"))
+
+            # Context entries: the checkbox is shown only when context is on,
+            # is unchecked by default, and adds the grey rows with match flags.
+            context = next(iter(user.find(marker="context").elements))
+            context.set_value(2)
+            assert await wait_for(lambda: lg.context == 2)
+            assert await wait_for(
+                lambda: label_text(user, "rows-label") == "4 matching rows"
+            )
+            context_path = export_dir / "context.csv"
+            fake.save = native_dialog.DialogResult.picked([str(context_path)])
+            user.find(marker="export").click()
+            await user.should_see(marker="export-context")
+            assert chip_of(user, "export-context").visible is True
+            assert not chip_of(user, "export-context").value
+            chip_of(user, "export-context").set_value(True)
+            user.find(marker="export-go").click()
+            assert await wait_for(lambda: context_path.is_file())
+            rows = read_csv_rows(context_path)
+            assert len(rows) == 4
+            assert [row["match"] for row in rows] == [
+                "False",
+                "True",
+                "True",
+                "True",
+            ]
+            assert rows[0]["message"] == "'=1+1"
+    finally:
+        native_dialog.reset_provider()
+        logic._recent_folders[:] = saved_recent
+
+
+def test_export_csv_and_json_from_the_screen(tmp_path):
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    asyncio.run(_export_scenario(tmp_path / "app", export_dir))
+
+
+async def _export_fallback_scenario(app_dir, export_dir):
+    fake = FakeNativePicker()
+    native_dialog.set_provider(fake)
+
+    try:
+        async with simulated_app(app_dir) as (user, hub, session):
+            await user.open("/")
+            lg = next(iter(user.find(marker="grid").elements)).log_grid
+            lg._js = lambda call: None
+            session.db.insert(
+                [
+                    ("2026-12-02 10:00:00.000", "INFO", "/logs/a.log", "hello"),
+                    ("2026-12-02 10:00:01.000", "ERROR", "/logs/a.log", "boom"),
+                ]
+            )
+            hub.put(Event("refresh"))
+            assert await wait_for(lambda: label_text(user, "rows-label") == "2 rows")
+
+            fake.save = native_dialog.DialogResult.not_available("no native picker")
+            user.find(marker="export").click()
+            await user.should_see(marker="export-format")
+            chip_of(user, "export-format").set_value("json")
+            user.find(marker="export-go").click()
+
+            # no native window: the in-app path box takes over
+            await user.should_see(marker="export-path-input")
+            target = export_dir / "fallback.json"
+            user.find(marker="export-path-input").clear()
+            user.find(marker="export-path-input").type(str(target))
+            user.find(marker="export-path-ok").click()
+
+            assert await wait_for(
+                lambda: target.is_file()
+                and "Exported 2 rows" in label_text(user, "status")
+            ), (label_text(user, "status"), label_text(user, "export-status"))
+            entries = json.loads(target.read_text(encoding="utf-8"))
+            assert [entry["message"] for entry in entries] == ["boom", "hello"]
+    finally:
+        native_dialog.reset_provider()
+
+
+def test_export_falls_back_to_the_in_app_path_box(tmp_path):
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    asyncio.run(_export_fallback_scenario(tmp_path / "app", export_dir))
