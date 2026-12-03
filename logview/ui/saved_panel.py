@@ -31,6 +31,7 @@ class SavedFiltersPanel:
         self.saved_active = {}  # name -> True when excluded (NOT); insertion order kept
         self.saved_mode = "all"  # "all" = AND, "any" = OR, for two or more active
         self.history = []  # applied filter texts, newest first
+        self.history_labels = {}  # filter text -> saved filter name(s), if any
         self.row = None  # the sidebar row that holds the chips
         self.history_menu = None  # the menu under the history button
         self._notice = ""  # the last file notice shown in this tab
@@ -70,6 +71,7 @@ class SavedFiltersPanel:
         True when an active filter had to be dropped."""
         self.saved = list(state.filters)
         self.history = list(state.history)
+        self.history_labels = dict(state.history_labels)
         self.saved_errors = {}
 
         for item in self.saved:
@@ -203,14 +205,16 @@ class SavedFiltersPanel:
             else:
                 self.saved_active = {name: False}
 
-        await self.page.change(mutate)
+        if await self.page.change(mutate) is True and self.saved_active:
+            await self.record_applied_saved()
 
     async def toggle_not(self, name):
         """Exclude this filter (NOT), or take the exclusion off again."""
         def mutate():
             self.saved_active[name] = not self.saved_active.get(name, False)
 
-        await self.page.change(mutate)
+        if await self.page.change(mutate) is True and self.saved_active:
+            await self.record_applied_saved()
 
     async def mode_changed(self, mode):
         if mode not in ("all", "any") or mode == self.saved_mode:
@@ -219,7 +223,8 @@ class SavedFiltersPanel:
         def mutate():
             self.saved_mode = mode
 
-        await self.page.change(mutate)
+        if await self.page.change(mutate) is True and self.saved_active:
+            await self.record_applied_saved()
 
     async def edit(self, name):
         """Put the saved text into the filter box to edit it.  If the saved
@@ -372,18 +377,29 @@ class SavedFiltersPanel:
 
     # ---- history ------------------------------------------------------------
 
-    async def record_history(self, text):
-        """Remember a typed filter, one write at a time (a convenience: a
+    async def record_history(self, text, label=""):
+        """Remember an applied filter, one write at a time (a convenience: a
         file problem is ignored, anything else is a bug and is logged by the
-        background task)."""
+        background task).  ``label`` is the saved filter name when a saved
+        filter was applied, empty for a typed filter."""
         async with self._history_lock:
             try:
-                state = await run.io_bound(self.store.remember, text)
+                state = await run.io_bound(self.store.remember, text, label)
             except (SavedFilterError, OSError):
                 return  # the history is a convenience
 
         self.history = list(state.history)
+        self.history_labels = dict(state.history_labels)
         self.render_history()
+
+    async def record_applied_saved(self):
+        """Remember the filter a saved-filter click applied, under the names
+        in use: the history menu shows the names, the tooltip the text."""
+        label = filter_logic.saved_history_label(self.saved_active.items(), self.saved_mode)
+        text = (self.page.log_grid.filter or "").strip()
+
+        if label and text:
+            await self.record_history(text, label)
 
     def render_history(self):
         if self.page.queue is None or self.history_menu is None or self.history_menu.is_deleted:
@@ -396,15 +412,18 @@ class SavedFiltersPanel:
                 ui.menu_item("No filters yet").props("disable")
 
             for i, text in enumerate(self.history):
+                label = self.history_labels.get(text, "")
+                shown = filter_logic.shorten(label) if label else filter_logic.shorten(text)
                 item = ui.menu_item(
-                    filter_logic.shorten(text),
-                    on_click=lambda t=text: self.history_picked(t),
+                    shown,
+                    on_click=lambda t=text, l=label: self.history_picked(t, l),
                 ).mark(f"history-item-{i}")
                 item.tooltip(text)
 
-    async def history_picked(self, text):
+    async def history_picked(self, text, label=""):
         """Use a filter from the history: it goes into the filter box, and
-        chips, time range and saved filters are cleared."""
+        chips, time range and saved filters are cleared.  A named entry keeps
+        its name when it goes back to the top of the history."""
         page = self.page
         typed = page.filter_input.value or ""
         snap = page.snapshot()
@@ -417,4 +436,6 @@ class SavedFiltersPanel:
             page.restore(snap)
             page.filter_input.set_value(typed)
         elif result is True:
-            background_tasks.create(self.record_history(text), name="filter history")
+            background_tasks.create(
+                self.record_history(text, label), name="filter history"
+            )

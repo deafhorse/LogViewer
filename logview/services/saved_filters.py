@@ -8,7 +8,12 @@ filter texts (the history).  Layout::
 
     {"version": 1,
      "filters": [{"name": "...", "text": "..."}],
-     "history": ["...", "..."]}
+     "history": ["...", {"text": "...", "label": "Errors"}]}
+
+A history entry is a plain string for a typed filter (as in older files) or an
+object with ``text`` and ``label`` when it was applied through a saved filter;
+the label is the saved filter's name (or the names combined, e.g.
+``"Errors + Warn"``).  Older files with only strings keep working.
 
 Rules
 -----
@@ -72,6 +77,7 @@ class StoreState:
     filters: list = field(default_factory=list)  # [SavedFilter], in saved order
     history: list = field(default_factory=list)  # [str], newest first
     notice: str = ""  # shown to the user when the file could not be read fully
+    history_labels: dict = field(default_factory=dict)  # filter text -> saved name
 
 
 def clean_name(name):
@@ -106,6 +112,18 @@ def clean_text(text):
         raise SavedFilterError("The filter may not contain NUL characters.")
 
     return text
+
+
+def clean_label(label):
+    """A history label as it will be stored; "" when there is none.  A label
+    is optional (a typed filter has none), so a bad value is dropped instead
+    of raising; it is cut to ``MAX_NAME`` characters."""
+    label = (label if isinstance(label, str) else "").strip()
+
+    if not label or not label.isprintable():
+        return ""
+
+    return label[:MAX_NAME]
 
 
 _LOCKS = {}
@@ -218,16 +236,30 @@ class SavedFilterStore:
             filters.append(SavedFilter(name, text))
 
         history = []
+        history_labels = {}
 
         for entry in data.get("history", []):
+            if isinstance(entry, str):
+                text, label = entry, ""
+            elif isinstance(entry, dict):
+                text = entry.get("text")
+                label = clean_label(entry.get("label"))
+                text = text.strip() if isinstance(text, str) else ""
+            else:
+                continue
+
             if (
-                isinstance(entry, str)
-                and entry.strip()
-                and len(entry) <= MAX_TEXT
-                and entry not in history
+                isinstance(text, str)
+                and text.strip()
+                and len(text) <= MAX_TEXT
+                and "\x00" not in text
+                and text not in history
                 and len(history) < MAX_HISTORY
             ):
-                history.append(entry)
+                history.append(text)
+
+                if label:
+                    history_labels[text] = label
 
         notice = ""
 
@@ -240,7 +272,7 @@ class SavedFilterStore:
 
         extras = {k: v for k, v in data.items() if k not in _KNOWN_KEYS}
 
-        return _Read(StoreState(filters, history, notice), "ok", raw_bad, extras)
+        return _Read(StoreState(filters, history, notice, history_labels), "ok", raw_bad, extras)
 
     def _damaged_notice(self):
         return (
@@ -265,7 +297,7 @@ class SavedFilterStore:
         name = clean_name(name)
         text = clean_text(text)
 
-        def change(filters, history):
+        def change(filters, history, labels):
             for i, entry in enumerate(filters):
                 if _same(entry.name, name):
                     if not replace:
@@ -289,7 +321,7 @@ class SavedFilterStore:
     def rename(self, old, new):
         new = clean_name(new)
 
-        def change(filters, history):
+        def change(filters, history, labels):
             for i, entry in enumerate(filters):
                 if _same(entry.name, old):
                     index = i
@@ -307,26 +339,36 @@ class SavedFilterStore:
         return self._change(change)
 
     def delete(self, name):
-        def change(filters, history):
+        def change(filters, history, labels):
             filters[:] = [f for f in filters if not _same(f.name, name)]
 
         return self._change(change)
 
-    def remember(self, text):
-        """Put an applied filter text first in the history (no empty text, no
-        duplicates, at most ``MAX_HISTORY``; nothing is written when it is
-        already first).  Never writes over a damaged, unreadable or
-        newer-version file: it then skips quietly.  Returns the state."""
+    def remember(self, text, label=""):
+        """Put an applied filter text first in the history, with an optional
+        label (the saved filter's name, or the names in use).  No empty text,
+        no duplicates (the newest label wins), at most ``MAX_HISTORY``;
+        nothing is written when it is already first with the same label.
+        Never writes over a damaged, unreadable or newer-version file: it then
+        skips quietly.  Returns the state."""
         text = (text if isinstance(text, str) else "").strip()
+        label = clean_label(label)
 
         if not text or len(text) > MAX_TEXT or "\x00" in text:
             return self.load()
 
-        def change(filters, history):
-            if history[:1] == [text]:
+        def change(filters, history, labels):
+            if history[:1] == [text] and labels.get(text, "") == label:
                 return False
 
             history[:] = ([text] + [h for h in history if h != text])[:MAX_HISTORY]
+            labels.pop(text, None)
+
+            if label:
+                labels[text] = label
+
+            for stale in [t for t in labels if t not in history]:
+                del labels[stale]
 
         return self._change(change, explicit=False)
 
@@ -344,20 +386,24 @@ class SavedFilterStore:
             damaged = read.status == "damaged"
             filters = list(read.state.filters)
             history = list(read.state.history)
+            labels = dict(read.state.history_labels)
 
-            if apply(filters, history) is False:
-                return StoreState(filters, history, read.state.notice)
+            if apply(filters, history, labels) is False:
+                return StoreState(filters, history, read.state.notice, labels)
 
-            self._write(filters, history, damaged, read.raw_bad, read.extras)
+            self._write(filters, history, labels, damaged, read.raw_bad, read.extras)
 
-            return StoreState(filters, history, "")
+            return StoreState(filters, history, "", labels)
 
-    def _write(self, filters, history, damaged, raw_bad=(), extras=None):
+    def _write(self, filters, history, labels, damaged, raw_bad=(), extras=None):
         folder = self.path.parent
         data = dict(extras or {})
         data["version"] = SCHEMA_VERSION
         data["filters"] = [{"name": f.name, "text": f.text} for f in filters] + list(raw_bad)
-        data["history"] = list(history)
+        data["history"] = [
+            {"text": text, "label": labels[text]} if labels.get(text) else text
+            for text in history
+        ]
         temp = None
 
         try:

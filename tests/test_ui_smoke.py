@@ -8,6 +8,7 @@ simulation itself inside ``asyncio.run`` so no other test is affected.
 """
 
 import asyncio
+import json
 import os
 import shutil
 import threading
@@ -698,6 +699,11 @@ def chip_of(user, marker):
     return next(iter(user.find(marker=marker).elements))
 
 
+def history_text(user, index):
+    """The visible text of a history menu item (a menu item holds a section)."""
+    return chip_of(user, f"history-item-{index}").default_slot.children[0].text
+
+
 async def type_in_dialog(user, name, ok="name-ok"):
     user.find(marker="name-input").clear()
     user.find(marker="name-input").type(name)
@@ -822,37 +828,71 @@ async def _saved_filters_scenario(app_dir):
         user.find(marker="saved-chip-Warn").click()  # the only active one: click switches it off
         assert await wait_for(lambda: lg.filter == "")
 
-        # History: typed filters only (Enter in the filter box), newest first, no duplicates;
-        # chip clicks, saved-chip clicks and range changes are not recorded  # CHANGED in review (item 7)
-        assert await wait_for(lambda: store.load().history == ["m4", "m1", 'level="ERROR"'])
-        assert await wait_for(lambda: present(user, "history-item-0"))
+        # History: typed filters keep their raw text; saved-filter clicks are
+        # recorded under the saved names (newest first, no duplicates)
+        warn_text = '(level!="ERROR" level!="INFO")'
+        assert await wait_for(lambda: store.load().history[0] == warn_text)
+        assert await wait_for(lambda: history_text(user, 0) == "Warn")
+        state = store.load()
+        assert {
+            '(level="ERROR")': "Errors",
+            warn_text: "Warn",
+            '((level!="ERROR" level!="INFO") AND (level="ERROR"))': "Warn + Errors",
+            '((level!="ERROR" level!="INFO") OR (level="ERROR"))': "Warn or Errors",
+            'NOT (level!="ERROR" level!="INFO")': "NOT Warn",
+        }.items() <= state.history_labels.items()
+        assert "m4" not in state.history_labels and "m1" not in state.history_labels
+        assert all(state.history.count(t) == 1 for t in state.history)
 
-        # chip and saved-chip clicks add nothing to the history
+        # a chip click alone adds nothing; a saved-chip click records its name
+        before_chip = list(store.load().history)
         user.find(marker="level-chip-INFO").click()
         assert await wait_for(lambda: lg.filter == 'level!="INFO"')
+        assert store.load().history == before_chip
         user.find(marker="saved-chip-Errors").click()
         assert await wait_for(lambda: lg.filter == '(level="ERROR") level!="INFO"')
-        await asyncio.sleep(0.5)
-        assert store.load().history == ["m4", "m1", 'level="ERROR"']
+        assert await wait_for(
+            lambda: store.load().history[0] == '(level="ERROR") level!="INFO"'
+        )
+        assert store.load().history_labels['(level="ERROR") level!="INFO"'] == "Errors"
+        assert await wait_for(lambda: history_text(user, 0) == "Errors")
 
-        # a typed filter goes on top; the same text again does not repeat
+        # a typed filter goes on top with its raw text; the same text does not repeat
         pick = 'level="WARNING"'
         user.find(marker="filter").type(pick).trigger("keydown.enter")
         assert await wait_for(lambda: lg.filter.startswith("(" + pick + ")"))
         assert await wait_for(lambda: store.load().history[0] == pick)
         assert store.load().history.count(pick) == 1
+        assert pick not in store.load().history_labels
+        assert await wait_for(lambda: history_text(user, 0) == pick)
 
-        # choosing an entry: it goes into the filter box, chips and saved set are cleared
-        user.find(marker="history-item-2").click()  # 'm1'
+        # choosing a legacy raw-text entry: it goes into the filter box,
+        # chips and saved set are cleared, and it moves to the top unchanged
+        before_pick = len(store.load().history)
+        index = store.load().history.index("m1")
+        user.find(marker=f"history-item-{index}").click()
         assert await wait_for(lambda: lg.filter == "m1")
         assert (chip_of(user, "filter").value or "") == "m1"
         assert chip_of(user, "level-chip-INFO").props.get("outline") is None  # chips back on
         assert not present(user, "saved-mode")
         assert chip_of(user, "saved-chip-Errors").props.get("outline") is not None  # no saved in use
         assert await wait_for(lambda: store.load().history[0] == "m1")
-        assert len(store.load().history) == 4
+        assert len(store.load().history) == before_pick
+        assert "m1" not in store.load().history_labels
+
+        # choosing a named entry re-applies its text and keeps its name
+        index = store.load().history.index('(level="ERROR")')
+        user.find(marker=f"history-item-{index}").click()
+        assert await wait_for(lambda: lg.filter == '(level="ERROR")')
+        assert (chip_of(user, "filter").value or "") == '(level="ERROR")'
+        assert await wait_for(lambda: store.load().history[0] == '(level="ERROR")')
+        assert store.load().history_labels['(level="ERROR")'] == "Errors"
+        assert await wait_for(lambda: history_text(user, 0) == "Errors")
 
         # Edit text puts the saved text in the filter box; a chip in use is switched off
+        user.find(marker="filter").clear()
+        user.find(marker="filter").type("m1").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == "m1")
         user.find(marker="saved-chip-Errors").click()
         assert await wait_for(lambda: lg.filter == '(m1) (level="ERROR")')
         user.find(marker="saved-edit-Errors").click()
@@ -925,6 +965,58 @@ async def _saved_filters_file_scenario(app_dir):
 
 def test_saved_filter_that_does_not_compile_is_a_disabled_chip(tmp_path):
     asyncio.run(_saved_filters_file_scenario(tmp_path / "app"))
+
+
+async def _history_names_file_scenario(app_dir):
+    """Named and legacy raw-text history entries loaded from an existing file."""
+    from logview.core import paths
+    from logview.services.saved_filters import SavedFilterStore
+
+    app_dir.mkdir(parents=True)
+    paths.filters_file(app_dir).write_text(
+        json.dumps({
+            "version": 1,
+            "filters": [{"name": "Errors", "text": 'level="ERROR"'}],
+            "history": [
+                'level="WARNING"',
+                {"text": '(level="ERROR")', "label": "Errors"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    store = SavedFilterStore(app_dir)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        assert await wait_for(lambda: present(user, "history-item-1"))
+
+        # the newest entry is first; the named one shows its label, the legacy one its text
+        assert history_text(user, 0) == 'level="WARNING"'
+        assert history_text(user, 1) == "Errors"
+
+        # picking the named entry re-applies its text and keeps its name
+        user.find(marker="history-item-1").click()
+        assert await wait_for(lambda: lg.filter == '(level="ERROR")')
+        assert (chip_of(user, "filter").value or "") == '(level="ERROR")'
+        assert await wait_for(lambda: store.load().history[0] == '(level="ERROR")')
+        assert await wait_for(lambda: history_text(user, 0) == "Errors")
+        assert store.load().history_labels['(level="ERROR")'] == "Errors"
+
+        # picking the legacy raw-text entry re-applies it, with no label
+        user.find(marker="history-item-1").click()
+        assert await wait_for(lambda: lg.filter == 'level="WARNING"')
+        assert (chip_of(user, "filter").value or "") == 'level="WARNING"'
+        assert await wait_for(lambda: store.load().history[0] == 'level="WARNING"')
+        assert 'level="WARNING"' not in store.load().history_labels
+        assert await wait_for(
+            lambda: history_text(user, 0) == 'level="WARNING"'
+        )
+
+
+def test_named_and_legacy_history_entries_page(tmp_path):
+    asyncio.run(_history_names_file_scenario(tmp_path / "app"))
 
 
 async def _saved_filters_damaged_scenario(app_dir):

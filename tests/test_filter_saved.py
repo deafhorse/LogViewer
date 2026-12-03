@@ -96,6 +96,19 @@ def test_shorten():
     assert fl.shorten("x" * 200).endswith("...") and len(fl.shorten("x" * 200)) == 100
 
 
+def test_saved_history_label_names_the_saved_filters():
+    assert fl.saved_history_label([]) == ""
+    assert fl.saved_history_label([("", False)]) == ""
+    assert fl.saved_history_label([("Errors", False)]) == "Errors"
+    assert fl.saved_history_label([("Errors", True)]) == "NOT Errors"
+    two = [("Errors", False), ("Warn", True)]
+    assert fl.saved_history_label(two) == "Errors + NOT Warn"
+    assert fl.saved_history_label(two, "any") == "Errors or NOT Warn"
+    assert fl.saved_history_label([(" Errors ", False), ("Warn", False)], "all") == (
+        "Errors + Warn"
+    )
+
+
 def test_failed_filter_note_names_the_saved_filters_in_use():
     from types import SimpleNamespace
 

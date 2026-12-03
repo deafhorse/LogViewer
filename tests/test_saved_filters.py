@@ -395,6 +395,91 @@ def test_history_ignores_empty_and_oversized_texts(store):
     assert not store.path.exists() or store.load().history == []
 
 
+def test_named_history_entries_round_trip(store):
+    store.remember('level="ERROR"', "Errors")
+    store.remember("message=*x*")
+    state = SavedFilterStore(store.path.parent).load()
+    assert state.history == ["message=*x*", 'level="ERROR"']
+    assert state.history_labels == {'level="ERROR"': "Errors"}
+    data = json.loads(store.path.read_text(encoding="utf-8"))
+    assert data["history"] == [
+        "message=*x*",
+        {"text": 'level="ERROR"', "label": "Errors"},
+    ]
+
+
+def test_legacy_plain_string_history_still_loads_and_stays_plain(store):
+    store.path.parent.mkdir(parents=True)
+    store.path.write_text(
+        json.dumps({
+            "version": 1,
+            "filters": [],
+            "history": ['level="ERROR"', "m1"],
+        }),
+        encoding="utf-8",
+    )
+    state = store.load()
+    assert state.history == ['level="ERROR"', "m1"]
+    assert state.history_labels == {}
+    state = store.remember("m2")
+    assert state.history == ["m2", 'level="ERROR"', "m1"]
+    data = json.loads(store.path.read_text(encoding="utf-8"))
+    assert data["history"] == ["m2", 'level="ERROR"', "m1"]
+
+
+def test_remember_updates_the_label_of_the_newest_use(store):
+    store.remember("a", "First")
+    store.remember("b", "Other")
+    state = store.remember("a", "Second")  # same text: moves up, new label wins
+    assert state.history == ["a", "b"]
+    assert state.history_labels == {"a": "Second", "b": "Other"}
+    state = store.remember("a")  # typed again: the name goes away
+    assert state.history == ["a", "b"]
+    assert state.history_labels == {"b": "Other"}
+
+
+def test_history_labels_stay_with_the_capped_entries(store):
+    store.remember("old", "Old")
+    for i in range(sf.MAX_HISTORY):
+        store.remember(f"f{i}", f"Name {i}")
+    state = store.load()
+    assert len(state.history) == sf.MAX_HISTORY
+    assert "old" not in state.history and "old" not in state.history_labels
+    assert len(state.history_labels) == sf.MAX_HISTORY
+    assert state.history_labels["f19"] == "Name 19"
+
+
+def test_bad_labels_and_duplicate_history_entries_are_read_cleanly(store):
+    store.path.parent.mkdir(parents=True)
+    store.path.write_text(
+        json.dumps({
+            "version": 1,
+            "filters": [],
+            "history": [
+                {"text": "a", "label": "A"},
+                "a",
+                {"text": "b", "label": 5},
+                {"text": "c", "label": "x" * (sf.MAX_NAME + 50)},
+                {"label": "no text"},
+                7,
+            ],
+        }),
+        encoding="utf-8",
+    )
+    state = store.load()
+    assert state.history == ["a", "b", "c"]
+    assert state.history_labels["a"] == "A"  # the newest duplicate wins
+    assert "b" not in state.history_labels
+    assert state.history_labels["c"] == "x" * sf.MAX_NAME
+
+
+def test_remember_does_not_write_when_text_and_label_are_already_first(store):
+    store.remember("same", "Name")
+    stamp = store.path.stat().st_mtime_ns
+    store.remember("same", "Name")
+    assert store.path.stat().st_mtime_ns == stamp
+
+
 def test_file_contents_are_data_only(store):
     # a text that looks like code or markup is kept as plain text
     store.save("__import__('os').system('x')", '<script>alert(1)</script> OR level="ERROR"')

@@ -479,14 +479,19 @@ class MainPage:
 
     async def change(self, mutate):
         """Change the click-built state, show the result - and put the state
-        (and the chips) back if the new filter could not be applied."""
+        (and the chips) back if the new filter could not be applied.  Returns
+        what ``apply_filter`` returned (True / False / None)."""
         snap = self.snapshot()
         mutate()
         self.render_chips()
         self.render_saved()
 
-        if await self.apply_filter() is False:
+        result = await self.apply_filter()
+
+        if result is False:
             self.restore(snap)
+
+        return result
 
     def reset_click_filters(self):
         """Switch every chip on, empty the time range and the right-click
@@ -725,14 +730,14 @@ class MainPage:
     async def delete_saved(self, name):
         await self.saved_panel.delete(name)
 
-    async def record_history(self, text):
-        await self.saved_panel.record_history(text)
+    async def record_history(self, text, label=""):
+        await self.saved_panel.record_history(text, label)
 
     def render_history(self):
         self.saved_panel.render_history()
 
-    async def history_picked(self, text):
-        await self.saved_panel.history_picked(text)
+    async def history_picked(self, text, label=""):
+        await self.saved_panel.history_picked(text, label)
 
     # ---- counts for the chips ----------------------------------------------
 

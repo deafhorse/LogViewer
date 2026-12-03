@@ -430,6 +430,27 @@ def compose_saved(items, mode="all"):
     return "(" + (" OR " if mode == "any" else " AND ").join(pieces) + ")"
 
 
+def saved_history_label(items, mode="all"):
+    """A short name for the saved filters in use, for the history menu:
+    ``"Errors"``, ``"NOT Errors"``, ``"Errors + Warn"`` (AND) or
+    ``"Errors or Warn"`` (OR).  Empty when no names are given."""
+    parts = []
+
+    for name, negate in items:
+        name = (name or "").strip()
+
+        if name:
+            parts.append(f"NOT {name}" if negate else name)
+
+    if not parts:
+        return ""
+
+    if len(parts) == 1:
+        return parts[0]
+
+    return (" or " if mode == "any" else " + ").join(parts)
+
+
 def shorten(text, limit=100):
     """One line of at most ``limit`` characters (for a menu entry or a chip)."""
     text = " ".join(str(text).split())
