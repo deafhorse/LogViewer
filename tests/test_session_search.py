@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
 # SPDX-License-Identifier: MIT
-"""LogSession: own logview.db, fresh start, search with plain-language errors."""
+"""LogSession: own logview.db, opt-in fresh start, search with plain-language errors."""
 
 import sqlite3
 
@@ -45,7 +45,9 @@ def test_for_app_uses_logview_db_not_logp_db(tmp_path):
     assert not (app / "logp.db").exists()
 
 
-def test_fresh_db_empties_old_rows_and_never_touches_logp_db(tmp_path):
+def test_clear_on_start_empties_old_rows_and_never_touches_logp_db(tmp_path):
+    # CHANGED for #6 / ADR-0003: for_app() keeps logview.db across restarts;
+    # a fresh start is now the explicit clear_on_start=True.
     app = tmp_path / "app"
 
     old = LogSession(app)  # the Tk app's database
@@ -57,7 +59,7 @@ def test_fresh_db_empties_old_rows_and_never_touches_logp_db(tmp_path):
     first.db.insert(ROWS)
     first.close()
 
-    second = LogSession.for_app(app)
+    second = LogSession.for_app(app, clear_on_start=True)
     try:
         assert second.db.query("SELECT COUNT(*) FROM logs")[1][0][0] == 0
         assert second.search("").rows == []

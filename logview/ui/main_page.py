@@ -32,8 +32,9 @@ from nicegui import Client, background_tasks, run, ui
 
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
-from logview.services.session import CONTEXT_CHOICES
+from logview.services.session import CONTEXT_CHOICES, ORDERS
 from logview.services.settings import SettingsStore
+from logview.services.workspace import WorkspaceState
 from logview.ui import chips, filter_logic, logic, native_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
@@ -113,6 +114,10 @@ class MainPage:
         self._cap_note = ""  # why context is not shown (too many rows), or ""
         # saved filters and history (the file is shared by all tabs)
         self.saved_panel = SavedFiltersPanel(self)
+        # the active Workspace is auto-saved in the background, one write at a
+        # time; rapid clicks only mark it dirty and the loop saves the latest
+        self._ws_dirty = False
+        self._ws_task = None
 
     @property
     def saved_active(self):
@@ -235,13 +240,15 @@ class MainPage:
                 timeout=0,
             )
 
+        self.restore_workspace_state()
         self.update_rows_label()
         self.sync_cancel_button()
         self.render_chips()
         self.render_saved()
         self.render_history()
         self._facets_dirty = True  # chips for whatever is already loaded
-        ui.timer(0.05, self.reload_saved, once=True)  # read filters.json (off the page build)
+        # read filters.json and show the resumed Workspace (off the page build)
+        ui.timer(0.05, self.resume_workspace, once=True)
 
         if self.loading:  # a second tab opened while a load is running
             progress = self.session.ingest.progress()
@@ -253,7 +260,15 @@ class MainPage:
         self._count_dirty = True  # count whatever is already loaded (second tab)
 
     def close(self):
-        """The tab went away: give back its mailbox."""
+        """The tab went away: keep the latest filter bar, give back the mailbox."""
+        if getattr(self.session, "workspace", None) is not None:
+            try:  # the last typed text may not have been auto-saved yet
+                self.session.save_workspace(
+                    self.workspace_state_from_ui(), time.monotonic_ns()
+                )
+            except Exception:
+                pass
+
         if self.queue is not None:
             self.hub.unregister(self.queue)
             self.queue = None
@@ -269,6 +284,159 @@ class MainPage:
     def toggle_drawer(self, _event=None):
         self.bottom_drawer.toggle()
         self.drawer_button.set_text("Hide details" if self.bottom_drawer.visible else "Details")
+
+    # ---- the auto-saved Workspace ------------------------------------------
+
+    @staticmethod
+    def chips_to_state(chips):
+        """A ``ChipSet`` as the plain dict that is written to disk."""
+        if chips.only is not None:
+            return {"mode": "only", "items": sorted(chips.only)}
+
+        return {"mode": "hide", "items": sorted(chips.hidden)}
+
+    @staticmethod
+    def chips_from_state(value):
+        """A ``ChipSet`` from a Workspace dict (tolerant of older shapes)."""
+        if not isinstance(value, dict):
+            return filter_logic.ChipSet()
+
+        mode = value.get("mode")
+        items = value.get("items")
+
+        if not isinstance(items, list):
+            items = value.get("only") if mode == "only" else value.get("hidden")
+
+        items = [item for item in items if isinstance(item, str)] if isinstance(items, list) else []
+
+        if mode in ("only", "show", "include") or value.get("only") is not None:
+            return filter_logic.ChipSet(only=items)
+
+        return filter_logic.ChipSet(hidden=items)
+
+    def restore_workspace_state(self):
+        """Put the saved Workspace into the widgets, without applying it yet."""
+        state = getattr(self.session, "workspace_state", None)
+
+        if state is None:
+            return
+
+        self.filter_input.set_value(state.filter_text)
+        self.from_input.set_value(state.from_time)
+        self.to_input.set_value(state.to_time)
+        self._range_applied = (state.from_time, state.to_time)
+        self.level_chips = self.chips_from_state(state.level_chips)
+        self.file_chips = self.chips_from_state(state.file_chips)
+        self.extras = [text for text in state.extras if isinstance(text, str)]
+        self.saved_active = {
+            name: bool(negate) for name, negate in state.saved_active.items()
+        }
+        self.saved_mode = state.saved_mode if state.saved_mode in ("all", "any") else "all"
+
+        # The file chips were saved as their keys; map the known sources to
+        # their real paths until the counts arrive.
+        for source in self.session.workspace_sources():
+            self.file_spelling[filter_logic.file_key(source.path)] = source.path
+
+        # If the Workspace is empty (fresh start or after New Workspace), keep
+        # the Global Library's preferred sort order instead of forcing "desc".
+        has_workspace = bool(
+            self.session.workspace_sources()
+            or state.filter_text
+            or state.from_time
+            or state.to_time
+            or state.extras
+            or state.saved_active
+            or state.context
+        )
+        if has_workspace and state.order in ORDERS:
+            order = state.order
+        elif self.settings_state.sort_order in ORDERS:
+            order = self.settings_state.sort_order
+        else:
+            order = state.order if state.order in ORDERS else "desc"
+        context = state.context if state.context in CONTEXT_CHOICES else 0
+        # set the applied state and the widgets together, so the change
+        # handlers see "already applied" and do not start a second filter run
+        self.log_grid.order = order
+        self.log_grid._want_order = order
+        self.log_grid.context = context
+        self.log_grid._want_context = context
+        self.order_toggle.set_value(order)
+        self.context_select.set_value(context)
+
+        if state.notice:
+            ui.notify(
+                state.notice,
+                type="warning",
+                multi_line=True,
+                close_button=True,
+                timeout=0,
+            )
+
+    async def resume_workspace(self):
+        """Read the Global Library, then show the resumed Workspace at once."""
+        await self.reload_saved()
+        await self.apply_filter()
+
+    def workspace_state_from_ui(self):
+        """The current filter bar and view as a saveable Workspace state."""
+        order = self.order_toggle.value
+
+        if order not in ORDERS:
+            order = self.log_grid.order
+
+        return WorkspaceState(
+            sources=self.session.workspace_sources(),
+            filter_text=self.filter_input.value or "",
+            from_time=self.from_input.value or "",
+            to_time=self.to_input.value or "",
+            level_chips=self.chips_to_state(self.level_chips),
+            file_chips=self.chips_to_state(self.file_chips),
+            extras=list(self.extras),
+            saved_active=dict(self.saved_active),
+            saved_mode=self.saved_mode if self.saved_mode in ("all", "any") else "all",
+            context=self.context_value(),
+            order=order,
+        )
+
+    def schedule_workspace_save(self, _event=None):
+        """Ask for a Workspace save; several quick changes share one write."""
+        if getattr(self.session, "workspace", None) is None:
+            return
+
+        self._ws_dirty = True
+
+        if self._ws_task is None or self._ws_task.done():
+            self._ws_task = background_tasks.create(
+                self._save_workspace_loop(), name="save workspace"
+            )
+
+    async def _save_workspace_loop(self):
+        """Write the latest state, again if it changed while writing."""
+        while self._ws_dirty:
+            self._ws_dirty = False
+            state = self.workspace_state_from_ui()
+            stamp = time.monotonic_ns()
+
+            try:
+                await run.io_bound(self.session.save_workspace, state, stamp)
+            except Exception:  # a workspace save must never break the page
+                pass
+
+    async def flush_workspace_save(self):
+        """Finish a pending save before the Workspace is emptied."""
+        if getattr(self.session, "workspace", None) is None:
+            return
+
+        self._ws_dirty = True
+        task = self._ws_task
+
+        if task is not None and not task.done():
+            try:
+                await task
+            except Exception:
+                pass
 
     # ---- status helpers ---------------------------------------------------
 
@@ -365,6 +533,7 @@ class MainPage:
                 self._count_dirty = True
                 self._facets_dirty = True
                 self._facets_after = 0.0
+                self.schedule_workspace_save()
                 background_tasks.create(
                     run.io_bound(self.session.db.checkpoint),
                     name="checkpoint",
@@ -374,11 +543,19 @@ class MainPage:
                 # again from the top and re-read the count
                 self.restart_view()
 
-                if kind == "sources_cleared" and self.reset_click_filters():
+                if kind == "sources_cleared":
+                    # New Workspace in another tab: reset this bar too, or a
+                    # later auto-save would put the old filter back.
+                    self.reset_filter_bar()
                     background_tasks.create(self.apply_filter(), name="apply filter")
+
+                self.schedule_workspace_save()
             elif kind in ("refresh", "source_added"):
                 self._count_dirty = True
                 self._facets_dirty = True
+
+                if kind == "source_added":
+                    self.schedule_workspace_save()
 
         self.sync_cancel_button()
         self.sync_index_status()
@@ -613,6 +790,7 @@ class MainPage:
         self._warning = warning or ""
         self._cap_note = result.context_note
         self.show_notes()
+        self.schedule_workspace_save()
 
         if changed:
             self.total = None  # shows "counting..." until the new count
@@ -851,6 +1029,7 @@ class MainPage:
             run.io_bound(self.settings.set_sort_order, order),
             name="save sort setting",
         )
+        self.schedule_workspace_save()
 
         if self.total is not None:  # same rows, other direction: no recount
             self.log_grid.set_total(self.total)
@@ -1046,21 +1225,48 @@ class MainPage:
 
         return bool(answer)
 
-    async def clear_all(self, _event=None):
-        """Remove all loaded files and their rows (all tabs see it).
+    def reset_filter_bar(self):
+        """Back to a fresh Workspace: no typed filter, chips, range or extras,
+        newest first, no context.  The saved filters (Global Library) stay."""
+        self._range_applied = ("", "")
+        self._warning = ""
+        self._cap_note = ""
+        self.set_note("")
+        self.reset_click_filters()
+        self.file_spelling = {}
+        self.filter_input.set_value("")
+        default_order = (
+            self.settings_state.sort_order
+            if self.settings_state.sort_order in ORDERS
+            else "desc"
+        )
+        self.log_grid.order = default_order
+        self.log_grid._want_order = default_order
+        self.log_grid.context = 0
+        self.log_grid._want_context = 0
+        self.order_toggle.set_value(default_order)
+        self.context_select.set_value(0)
 
-        This clears the current workspace only: the Global Library settings
-        (recent folders, sidebar, order) and the saved filters stay."""
+    async def clear_all(self, _event=None):
+        """Start a new Workspace: empty the Log Store and the Workspace file,
+        and reset the filter bar.  The Global Library (recent folders, sidebar,
+        sort preference, and saved filters) stays intact."""
         if self.loading:
-            self.set_status("Loading is still running - wait until it is done, then clear.")
+            self.set_status(
+                "Loading is still running - wait until it is done, then start "
+                "a new Workspace."
+            )
             return
 
-        await run.io_bound(self.session.db.clear)
-        self.session.ingest.remove_all()
+        await self.flush_workspace_save()
+        await run.io_bound(self.session.clear)
         self.load_errors = []
         self.load_notices = []
-        self.set_status("Cleared. 0 files open.")
+        self.reset_filter_bar()
+        await self.apply_filter()
         self.restart_view()
+        self.set_status("Cleared. 0 files open. A new Workspace is ready.")
+        self.schedule_workspace_save()
 
     def start_load(self, files):
         """Hand the files to the loader (it works in the background)."""

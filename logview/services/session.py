@@ -18,6 +18,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 from array import array
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
@@ -41,11 +42,22 @@ from logview.core.filter.timevalue import (  # noqa: F401  (re-exported)
 from logview.core.parsers import ParserRegistry
 from logview.core.queries import ROW_LIMIT
 from logview.core.storage import Database
-from logview.services.ingest import Ingest
+from logview.services.ingest import DEFAULT_PARSER, Ingest
+from logview.services.workspace import (
+    MAX_SOURCES,
+    WorkspaceSource,
+    WorkspaceState,
+    WorkspaceStore,
+)
 
 FILTER_EXAMPLE = "level=ERROR AND source=*asterisk*"
 
 _NAME_SPLIT = re.compile(r"[\\/]")
+
+
+def _source_key(path):
+    """What makes two spellings of a path the same file (case, slashes)."""
+    return os.path.normcase(os.path.abspath(str(path)))
 
 
 @dataclass
@@ -370,10 +382,17 @@ class LogSession:
     ``db_name`` picks the database file inside ``app_dir`` (default
     ``logp.db``, the file of the old Tk app); it must be a bare file name.
     The NiceGUI app uses ``LogSession.for_app()``, which takes its own
-    ``logview.db`` and empties it at start (``fresh_db=True``).  Emptying is
-    only allowed for ``logview.db``, and only after taking an exclusive lock
-    (``logview.lock``) that is held until ``close()``; if another session
-    holds it, ``AlreadyRunningError`` is raised and nothing is deleted.
+    ``logview.db`` and keeps it across restarts by default, so an
+    investigation resumes at once; ``clear_on_start=True`` empties it for a
+    fresh start.  Emptying is only allowed for ``logview.db``.  App sessions
+    also take an exclusive lock (``logview.lock``) that is held until
+    ``close()``; if another one holds it, ``AlreadyRunningError`` is raised
+    and nothing is deleted.
+
+    ``records=True`` (the app mode) also attaches the auto-saved Workspace
+    (``workspace.json``): the open sources, typed filter, chips, time range,
+    saved filters in use, context size and row order.  The sources are
+    restored at start, so opening an already loaded file is not repeated.
     """
 
     def __init__(
@@ -382,6 +401,7 @@ class LogSession:
         *,
         db_name=None,
         fresh_db=False,
+        instance_lock=False,
         fast=False,
         records=False,
         **ingest_callbacks,
@@ -408,8 +428,13 @@ class LogSession:
         db_path = self.app_dir / name
         self._lock = None
 
-        if fresh_db:
+        if fresh_db or instance_lock:
             self._lock = _InstanceLock(self.app_dir / LOCK_NAME)
+
+        self._workspace_lock = threading.Lock()
+        self._workspace_stamp = 0  # newest state that was handed to save_workspace
+        self.workspace = WorkspaceStore(self.app_dir) if records else None
+        self.workspace_state = WorkspaceState()
 
         try:
             if fresh_db:
@@ -420,6 +445,9 @@ class LogSession:
             if fresh_db:
                 self.db.clear()  # in case a leftover file could not be deleted
 
+                if self.workspace is not None:
+                    self.workspace.clear()  # a fresh start has no old sources
+
             self.parsers = ParserRegistry(paths.parser_dir(self.app_dir))
             # the app (records mode) gets the new filter language; the plain
             # session keeps logp.py's, which the reference tests compare with
@@ -428,30 +456,192 @@ class LogSession:
             self._ctx_sets = OrderedDict()  # see _context_set
             self._ctx_lock = threading.Lock()
             self.highlight_rules = []
+            callbacks = dict(ingest_callbacks)
+            user_source_added = callbacks.get("on_source_added")
+            user_sources_cleared = callbacks.get("on_sources_cleared")
+
+            def on_source_added(source, parser_name):
+                self._note_source(source, parser_name)
+
+                if user_source_added is not None:
+                    user_source_added(source, parser_name)
+
+            def on_sources_cleared():
+                if self.workspace is not None:
+                    with self._workspace_lock:
+                        self.workspace_state.sources = []
+
+                if user_sources_cleared is not None:
+                    user_sources_cleared()
+
+            callbacks["on_source_added"] = on_source_added
+            callbacks["on_sources_cleared"] = on_sources_cleared
             self.ingest = Ingest(
                 self.db,
                 self.parsers,
                 records=records,
-                **ingest_callbacks,
+                **callbacks,
             )
+
+            if self.workspace is not None:
+                self.workspace_state = self.workspace.load()
+
+            self._restore_known_sources()
         except BaseException:
             if self._lock:
                 self._lock.release()
+                self._lock = None
             raise
 
     @classmethod
-    def for_app(cls, app_dir=None, **ingest_callbacks):
-        """Session of the NiceGUI app: own ``logview.db``, emptied at start,
+    def for_app(cls, app_dir=None, *, clear_on_start=False, **ingest_callbacks):
+        """Session of the NiceGUI app: own ``logview.db`` (kept across
+        restarts unless ``clear_on_start`` is true), the auto-saved Workspace,
         fast storage (WAL, own read connection, paging up to 5000 rows) and
         records (line numbers, extra JSON fields, joined continuation lines)."""
         return cls(
             app_dir,
             db_name=paths.LOGVIEW_DB_NAME,
-            fresh_db=True,
+            fresh_db=clear_on_start,
+            instance_lock=True,
             fast=True,
             records=True,
             **ingest_callbacks,
         )
+
+    # ---- the auto-saved Workspace ----------------------------------------
+
+    def _note_source(self, source, parser_name):
+        """Remember one source (with its size and mtime) in the Workspace."""
+        if self.workspace is None:
+            return
+
+        entry = WorkspaceStore.snapshot_source(source, parser_name)
+        key = _source_key(entry.path)
+
+        with self._workspace_lock:
+            sources = list(self.workspace_state.sources)
+
+            for index, old in enumerate(sources):
+                if _source_key(old.path) == key:
+                    sources[index] = entry
+                    break
+            else:
+                if len(sources) < MAX_SOURCES:
+                    sources.append(entry)
+
+            self.workspace_state.sources = sources
+
+    def _restore_known_sources(self):
+        """Put the open sources back into the loader (no re-parsing).
+
+        The Workspace is the first choice; sources the Log Store already
+        holds but the Workspace forgot (e.g. after an upgrade) are added with
+        a fresh snapshot.  Marking them as seen also makes a later reload
+        replace their rows instead of duplicating them.
+        """
+        if self.workspace is None:
+            return
+
+        with self._workspace_lock:
+            remembered = list(self.workspace_state.sources)
+
+        entries = []
+        seen = set()
+
+        for entry in remembered:
+            if not isinstance(entry, WorkspaceSource) or not entry.path:
+                continue
+
+            key = _source_key(entry.path)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+            entries.append(entry)
+
+        try:
+            _, found = self.db.read_query(
+                "SELECT source FROM logs "
+                "WHERE source IS NOT NULL AND source != '' "
+                "GROUP BY source"
+            )
+        except sqlite3.Error:
+            found = []
+
+        for row in found:
+            source = str(row[0])
+            key = _source_key(source)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+            entries.append(self.workspace.snapshot_source(source, DEFAULT_PARSER))
+
+        with self._workspace_lock:
+            self.workspace_state.sources = entries
+            self.ingest.sources[:] = [entry.path for entry in entries]
+            self.ingest.parsers.clear()
+            self.ingest.parsers.update(
+                {entry.path: entry.parser for entry in entries}
+            )
+            # A later reload must replace these rows, never add copies of them.
+            self.ingest._seen.update(self.ingest.sources)
+
+    def workspace_sources(self):
+        """A copy of the source snapshots of the active Workspace."""
+        with self._workspace_lock:
+            return list(self.workspace_state.sources)
+
+    def save_workspace(self, state=None, stamp=None):
+        """Persist the current (or the given) Workspace state.  Never raises;
+        the returned state carries a plain-language notice on a disk problem.
+
+        ``stamp`` orders the calls: a save that was started for an older
+        state (a slow background write, or a tab that is closing) is ignored
+        once a newer state was handed in, so it can never put an older filter
+        or an emptied Workspace back.  Without a stamp the call is taken as
+        the newest.
+        """
+        if self.workspace is None:
+            return None
+
+        if stamp is None:
+            stamp = time.monotonic_ns()
+
+        with self._workspace_lock:
+            if stamp < self._workspace_stamp:
+                return self.workspace_state
+
+            self._workspace_stamp = stamp
+
+            if state is not None:
+                self.workspace_state = state
+
+            self.workspace_state = self.workspace.save(self.workspace_state)
+
+            return self.workspace_state
+
+    def clear(self):
+        """Start a new Workspace: empty the Log Store and the Workspace file.
+
+        Saved filters and settings (the Global Library) are not touched.
+        Returns the empty Workspace state.
+        """
+        self.db.clear()
+        self.ingest.remove_all()
+
+        if self.workspace is None:
+            return WorkspaceState()
+
+        with self._workspace_lock:
+            # Older background saves must not refill the emptied Workspace.
+            self._workspace_stamp = time.monotonic_ns()
+            self.workspace_state = self.workspace.clear()
+
+            return self.workspace_state
 
     @staticmethod
     def _clean_context(context):
@@ -1066,9 +1256,17 @@ class LogSession:
 
     def close(self):
         """Stop background jobs, wait for the loader to stop (up to
-        ``CLOSE_TIMEOUT`` seconds), close the database, release the lock."""
+        ``CLOSE_TIMEOUT`` seconds), save the Workspace, close the database,
+        release the lock."""
         self.ingest.cancel()
         self.ingest.wait_idle()
+
+        if self.workspace is not None:
+            try:
+                self.save_workspace()
+            except Exception:  # closing must never fail on a workspace file
+                pass
+
         self.db.close()
 
         if self._lock:

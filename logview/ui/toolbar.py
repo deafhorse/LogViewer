@@ -68,9 +68,12 @@ class TopToolbar:
                 ui.button("Open", on_click=page.open_path).props(
                     "dense color=primary"
                 ).mark("open")
-                ui.button("Clear all", on_click=page.clear_all).props(
+                ui.button("New Workspace", on_click=page.clear_all).props(
                     "dense flat"
-                ).mark("clear")
+                ).mark("clear").tooltip(
+                    "Clear the open files and the filter bar and start a fresh "
+                    "Workspace (saved filters are kept)"
+                )
                 self.cancel_button = (
                     ui.button("Cancel", on_click=page.cancel_clicked)
                     .props("dense color=negative")
@@ -96,6 +99,7 @@ class TopToolbar:
                     .classes("grow")
                     .props("dense outlined clearable")
                     .on("keydown.enter", page.apply_typed)
+                    .on("blur", page.schedule_workspace_save)
                     .mark("filter")
                 )
                 self.filter_input.tooltip(logic.filter_hint())

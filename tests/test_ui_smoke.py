@@ -1662,3 +1662,117 @@ def test_export_falls_back_to_the_in_app_path_box(tmp_path):
     export_dir = tmp_path / "exports"
     export_dir.mkdir()
     asyncio.run(_export_fallback_scenario(tmp_path / "app", export_dir))
+
+
+# ---- the persistent Log Store and the resumed Workspace (3.6) -------------
+
+
+async def _workspace_resume_scenario(app_dir):
+    from logview.services.saved_filters import SavedFilterStore
+    from logview.services.workspace import WorkspaceState, WorkspaceStore
+
+    # The Global Library: a saved filter that must survive a new Workspace.
+    filters = SavedFilterStore(app_dir)
+    filters.save("Errors", 'level="ERROR"')
+    workspace = WorkspaceStore(app_dir)
+    log = DATA / "asterisk.log"
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        await user.should_see("New Workspace")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+
+        # Open a synthetic log, then leave a filter, an order and context set.
+        user.find(marker="path").type(str(log))
+        user.find(marker="open").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "11 rows")
+        user.find(marker="filter").type("level=ERROR").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == "level=ERROR")
+        assert await wait_for(lambda: label_text(user, "rows-label").endswith("matching rows"))
+
+        chip_of(user, "order").set_value("asc")
+        assert await wait_for(lambda: lg.order == "asc")
+        chip_of(user, "context").set_value(2)
+        assert await wait_for(lambda: lg.context == 2)
+        assert await wait_for(lambda: lg.total is not None)
+        assert await wait_for(lambda: label_text(user, "rows-label").endswith("matching rows"))
+
+        # The auto-save wrote the whole Workspace (off the event loop).
+        def saved():
+            state = workspace.load()
+            return (
+                state.filter_text == "level=ERROR"
+                and state.order == "asc"
+                and state.context == 2
+                and len(state.sources) == 1
+                and state.sources[0].path == str(log)
+            )
+
+        assert await wait_for(saved), workspace.load()
+        assert workspace.load().sources[0].size == log.stat().st_size
+        assert workspace.load().sources[0].mtime_ns == log.stat().st_mtime_ns
+
+    # Reopen the app on the same app_dir: the rows are there at once and the
+    # filter, order and context come back from the Workspace.
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+
+        assert await wait_for(
+            lambda: lg.filter == "level=ERROR" and lg.order == "asc" and lg.context == 2
+        ), (lg.filter, lg.order, lg.context)
+        assert (next(iter(user.find(marker="filter").elements)).value or "") == "level=ERROR"
+        assert chip_of(user, "order").value == "asc"
+        assert chip_of(user, "context").value == 2
+        assert await wait_for(lambda: lg.total is not None)
+        counted = await run.io_bound(session.count, lg.filter, lg.context)
+        assert counted.ok and lg.total == counted.total
+        assert await wait_for(lambda: label_text(user, "rows-label").endswith("matching rows"))
+        # rows, count and the restored source list all came from the Log Store
+        assert session.count("").total == 11
+        assert len(session.ingest.sources) == 1
+        assert session.ingest.is_open(str(log))
+        rows = await shown_rows(user)
+        assert rows and all("level" in row for row in rows)
+        assert await wait_for(lambda: present(user, "saved-chip-Errors"))
+
+        # New Workspace: empty Log Store and Workspace, same saved filters and
+        # Global Library sort preference ("asc" was saved earlier).
+        user.find(marker="clear").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+        assert session.ingest.sources == []
+        assert session.count("").total == 0
+        assert lg.filter == "" and lg.order == "asc" and lg.context == 0
+        assert await wait_for(lambda: workspace.load().sources == [])
+        cleared = workspace.load()
+        assert cleared.filter_text == "" and cleared.context == 0 and cleared.sources == []
+        kept = SavedFilterStore(app_dir).load().filters
+        assert [item.name for item in kept] == ["Errors"]
+        assert kept[0].text == 'level="ERROR"'
+        assert await wait_for(lambda: present(user, "saved-chip-Errors"))
+
+
+def test_workspace_and_rows_resume_after_reopen(tmp_path):
+    asyncio.run(_workspace_resume_scenario(tmp_path / "app"))
+
+
+async def _damaged_workspace_scenario(app_dir):
+    from logview.services.workspace import workspace_file
+
+    app_dir.mkdir(parents=True)
+    workspace_file(app_dir).write_text("{not json", encoding="utf-8")
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        await user.should_see("workspace could not be read")
+        # the first auto-save backs the damaged file up and starts a fresh one
+        assert await wait_for(
+            lambda: bool(list(app_dir.glob("workspace.json.damaged-*")))
+        )
+        assert workspace_file(app_dir).read_text(encoding="utf-8") != "{not json"
+
+
+def test_damaged_workspace_file_gives_a_plain_notice(tmp_path):
+    asyncio.run(_damaged_workspace_scenario(tmp_path / "app"))
