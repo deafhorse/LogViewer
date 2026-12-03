@@ -1084,3 +1084,66 @@ async def _context_state_scenario(app_dir, monkeypatch):
 
 def test_context_view_state(tmp_path, monkeypatch):
     asyncio.run(_context_state_scenario(tmp_path / "app", monkeypatch))
+
+
+# ---- the 4-zone shell (sidebar, grid, bottom drawer) -----------------------
+
+
+async def _shell_scenario(app_dir):
+    from logview.services.saved_filters import SavedFilterStore
+
+    app_dir.mkdir(parents=True, exist_ok=True)
+    SavedFilterStore(app_dir).save("Errors", 'level="ERROR"')
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+
+        with user.client:
+            sidebar = next(iter(ElementFilter(marker="sidebar")))
+            drawer = next(iter(ElementFilter(marker="bottom-drawer")))
+
+        grid = next(iter(user.find(marker="grid").elements))
+
+        # all four zones exist; the sidebar is open and the drawer is hidden
+        await user.should_see(marker="toolbar")
+        await user.should_see(marker="grid")
+        await user.should_see(marker="sidebar-toggle")
+        await user.should_see(marker="bottom-drawer-toggle")
+        await user.should_see("Open Files")
+        await user.should_see("Saved Filters")
+        assert sidebar.visible is True
+        assert drawer.visible is False
+        assert grid.visible is True
+
+        # saved filter chips live in the sidebar
+        assert await wait_for(lambda: present(user, "saved-chip-Errors"))
+        assert any(el is sidebar for el in chip_of(user, "saved-chip-Errors").ancestors())
+
+        # file chips (Open Files) live in the sidebar too
+        session.db.insert([
+            ("2026-12-02 10:00:00.000", "INFO", "a.log", "hello"),
+            ("2026-12-02 10:00:01.000", "ERROR", "a.log", "boom"),
+        ])
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: present(user, "file-chip-a_log"))
+        assert any(el is sidebar for el in chip_of(user, "file-chip-a_log").ancestors())
+
+        # the sidebar hides (the grid gets the width back) and comes back
+        user.find(marker="sidebar-toggle").click()
+        assert await wait_for(lambda: not sidebar.visible)
+        assert grid.visible is True
+        user.find(marker="sidebar-toggle").click()
+        assert await wait_for(lambda: sidebar.visible)
+
+        # the drawer starts hidden, opens and closes again without losing the grid
+        user.find(marker="bottom-drawer-toggle").click()
+        assert await wait_for(lambda: drawer.visible)
+        assert grid.visible is True
+        user.find(marker="bottom-drawer-toggle").click()
+        assert await wait_for(lambda: not drawer.visible)
+        assert grid.visible is True
+        assert user.find(marker="grid").elements
+
+
+def test_four_zone_shell_and_toggles(tmp_path):
+    asyncio.run(_shell_scenario(tmp_path / "app"))

@@ -1,9 +1,18 @@
 # Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
 # SPDX-License-Identifier: MIT
-"""The one page of the app (``/``): open logs, filter, look at the rows.
+"""The one page of the app (``/``), arranged as the 4-zone shell.
 
-Threading, in plain words
--------------------------
+Zones
+-----
+* top: ``toolbar.py`` - compact opening, filter and navigation controls.
+* left: ``sidebar.py`` - Open Files and Saved Filters, collapsible.
+* centre: the log grid (``log_grid.py``) - as much space as possible,
+  collapsible bottom drawer below it (``bottom_drawer.py``).
+* bottom: status line and the drawer toggle.
+
+This module coordinates: it owns the filter state and the loading events and
+delegates the widgets to the modules above.  Threading, in plain words
+---------------------------------------------------------------------
 * Loading a log runs on a background thread inside the services layer.  That
   thread only drops small notes into this tab's mailbox (``EventQueue``).
 * A timer on the page (``ui.timer``, every 0.2 s) empties the mailbox on the
@@ -16,20 +25,22 @@ Threading, in plain words
   is built, ``hub.unregister()`` when the tab goes away).
 """
 
-import asyncio
 import time
 from pathlib import Path
 
 from nicegui import Client, background_tasks, run, ui
 
-from logview.core.filter import timevalue
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES
-from logview.services.saved_filters import NameExistsError, SavedFilterError, SavedFilterStore
-from logview.ui import filter_logic, logic
+from logview.ui import chips, filter_logic, logic
+from logview.ui.bottom_drawer import BottomDrawer
+from logview.ui.cell_menu import CellMenu, cell_choices
 from logview.ui.folder_browser import FolderBrowser
 from logview.ui.log_grid import LogGrid
+from logview.ui.saved_panel import SavedFiltersPanel
+from logview.ui.sidebar import Sidebar
+from logview.ui.toolbar import TopToolbar
 
 COLUMNS = [
     {"headerName": "Time", "field": "time", "width": 190},
@@ -77,6 +88,7 @@ class MainPage:
         self.count_failed = False
         self._count_after = 0.0  # throttle while a load streams in
         self.log_grid = LogGrid(session, COLUMNS)
+        self.cell_menu = CellMenu(self)
         self.log_grid.context_handler = self.open_cell_menu
         # the click-built part of the filter (chips, time range, right click)
         self.level_chips = filter_logic.ChipSet()
@@ -85,7 +97,6 @@ class MainPage:
         self.facet_levels = []  # [(key, name, rows)], most severe first
         self.facet_files = []  # [(key, path, rows)]
         self._apply_seq = 0  # numbers the calls of apply_filter
-        self._menu_dialog = None
         self.file_spelling = {}  # file key -> path, for a file picked by right click
         self._facets_dirty = False
         self._facets_busy = False
@@ -93,15 +104,24 @@ class MainPage:
         self._range_applied = ("", "")  # From / To text of the last apply
         self._warning = ""  # the From / To warning shown in the note line
         self._cap_note = ""  # why context is not shown (too many rows), or ""
-        # saved filters (the file is shared by all tabs; see services/saved_filters.py)
-        self.store = SavedFilterStore(session.app_dir)
-        self.saved = []  # [SavedFilter], in saved order
-        self.saved_errors = {}  # name -> why its text no longer compiles
-        self.saved_active = {}  # name -> True when excluded (NOT); insertion order kept
-        self.saved_mode = "all"  # "all" = AND, "any" = OR, for two or more active
-        self.history = []  # applied filter texts, newest first
-        self._saved_notice = ""  # the last file notice shown in this tab
-        self._history_lock = asyncio.Lock()  # history writes go one at a time, in order
+        # saved filters and history (the file is shared by all tabs)
+        self.saved_panel = SavedFiltersPanel(self)
+
+    @property
+    def saved_active(self):
+        return self.saved_panel.saved_active
+
+    @saved_active.setter
+    def saved_active(self, value):
+        self.saved_panel.saved_active = value
+
+    @property
+    def saved_mode(self):
+        return self.saved_panel.saved_mode
+
+    @saved_mode.setter
+    def saved_mode(self, value):
+        self.saved_panel.saved_mode = value
 
     @property
     def loading(self):
@@ -109,146 +129,80 @@ class MainPage:
         that started the load (the loader keeps this state itself)."""
         return self.session.ingest.busy
 
-    # ---- building the screen -------------------------------------------
+    # ---- building the 4-zone screen -------------------------------------
 
     def build(self, client):
         self.queue = self.hub.register()
         client.on_delete(self.close)
 
-        with ui.column().classes("w-full gap-2 p-2"):
-            with ui.row().classes("w-full items-center no-wrap"):
-                self.path_input = (
-                    ui.input(
-                        label="Log file or folder",
-                        placeholder="Type a path or use Browse...",
+        # the shell fills the viewport; NiceGUI's page padding would clip the
+        # bottom status bar by 16 px on each side
+        ui.add_css(".nicegui-content { padding: 0 !important; }")
+
+        with ui.column().classes("w-full gap-0 p-0").style(
+            "height: 100vh; overflow: hidden;"
+        ):
+            # zone 1: compact top toolbar
+            self.toolbar = TopToolbar(self)
+            self.toolbar.build()
+
+            with ui.row().classes(
+                "w-full grow no-wrap gap-0 items-stretch"
+            ).style("min-height: 0;"):
+                # zone 2: collapsible left sidebar
+                self.sidebar = Sidebar(self)
+                self.sidebar.build()
+
+                with ui.column().classes("grow gap-0 h-full").style(
+                    "min-width: 0; min-height: 0;"
+                ):
+                    # zone 3: maximised log grid
+                    self.log_grid.build()
+                    self.log_grid.element.style(
+                        replace="flex: 1 1 0; min-height: 220px; width: 100%;"
                     )
-                    .classes("grow")
-                    .props("dense outlined")
-                    .on("keydown.enter", self.open_path)
-                    .mark("path")
-                )
-                ui.button("Browse...", on_click=self.browse_clicked).props("dense").mark("browse")
-                self.parser_select = ui.select(
-                    self.session.parsers.names(),
-                    value=DEFAULT_PARSER,
-                    label="Parser",
-                ).props("dense outlined")
-                ui.button("Open", on_click=self.open_path).props("dense color=primary").mark("open")
-                ui.button("Clear all", on_click=self.clear_all).props("dense flat").mark("clear")
-                self.cancel_button = (
-                    ui.button("Cancel", on_click=self.cancel_clicked)
-                    .props("dense color=negative")
-                    .mark("cancel")
-                )
-                self.cancel_button.set_visibility(False)
 
-            # ---- the filter bar: everything here works by clicking ------------
-            self.level_row = ui.row().classes("w-full items-center gap-1")
-            self.file_row = ui.row().classes("w-full items-center gap-1")
+                    # zone 4: collapsible bottom drawer (hidden at start)
+                    self.bottom_drawer = BottomDrawer(self)
+                    self.bottom_drawer.build()
 
-            with ui.row().classes("w-full items-center gap-2"):
-                self.from_input = (
-                    ui.input(label="From", placeholder="10:30  or  2026-12-02 10:30")
-                    .classes("w-56")
-                    .props("dense outlined clearable")
-                    .on("keydown.enter", self.apply_filter)
-                    .on("blur", self.range_blur)
-                    .mark("from")
-                )
-                self.to_input = (
-                    ui.input(label="To", placeholder="10:45  or  2026-12-02 10:45")
-                    .classes("w-56")
-                    .props("dense outlined clearable")
-                    .on("keydown.enter", self.apply_filter)
-                    .on("blur", self.range_blur)
-                    .mark("to")
-                )
-
-                for minutes, label in filter_logic.QUICK_RANGES:
-                    ui.button(
-                        label, on_click=lambda m=minutes: self.quick_range(m)
-                    ).props("dense flat no-caps").mark(f"quick-{minutes}")
-
-                ui.button("Clear filters", on_click=self.clear_filters).props(
-                    "dense flat no-caps"
-                ).mark("clear-filters")
-
-                ui.label("Context").classes("text-xs text-gray-600").tooltip(
-                    "With a filter: also show this many entries before and after "
-                    "each match, in the same file (grey)"
-                )
-                self.context_select = (
-                    ui.toggle(
-                        {n: str(n) for n in CONTEXT_CHOICES},
-                        value=0,
-                        on_change=self.context_changed,
+            # the status bar carries the drawer toggle
+            with ui.row().classes(
+                "w-full items-start no-wrap gap-2 p-1 border-t bg-gray-50"
+            ):
+                with ui.column().classes("grow gap-0"):
+                    self.status = (
+                        ui.label(self.status_text)
+                        .classes("text-sm whitespace-pre-line")
+                        .mark("status")
                     )
-                    .props("dense no-caps")
-                    .mark("context")
+                    self.count = ui.label("").classes("text-xs text-gray-600").mark("count")
+
+                self.drawer_button = (
+                    ui.button("Details", icon="expand_less", on_click=self.toggle_drawer)
+                    .props("dense flat no-caps")
+                    .mark("bottom-drawer-toggle")
+                    .tooltip("Show or hide the Detail / Chart / SQL panel")
                 )
 
-            self.extras_row = ui.row().classes("w-full items-center gap-1")
-            self.extras_row.set_visibility(False)
-
-            self.saved_row = ui.row().classes("w-full items-center gap-1").mark("saved-row")
-
-            with ui.row().classes("w-full items-center no-wrap gap-1"):
-                self.filter_input = (
-                    ui.input(label="Filter", placeholder="level=ERROR AND source=*sip*")
-                    .classes("grow")
-                    .props("dense outlined clearable")
-                    .on("keydown.enter", self.apply_typed)
-                    .mark("filter")
-                )
-
-                with ui.button(icon="history").props("flat dense round").mark("history"):
-                    ui.tooltip("Recent filters")
-                    self.history_menu = ui.menu()
-
-                ui.button(icon="bookmark_add", on_click=self.save_clicked).props(
-                    "flat dense round"
-                ).mark("save-filter").tooltip("Save the filter that is applied now, under a name")
-
-            ui.label(logic.filter_hint()).classes("text-xs text-gray-500")
-            self.active_line = (
-                ui.label("")
-                .classes("text-xs text-gray-700 break-all")
-                .mark("active-filter")
-            )
-            self.active_line.set_visibility(False)
-
-            with ui.row().classes("w-full items-center gap-2"):
-                self.order_toggle = (
-                    ui.toggle(
-                        {"desc": "Newest first", "asc": "Oldest first"},
-                        value="desc",
-                        on_change=self.order_changed,
-                    )
-                    .props("dense no-caps")
-                    .mark("order")
-                )
-                ui.button("Top", on_click=self.log_grid.go_top).props("dense flat").mark("go-top")
-                ui.button("Bottom", on_click=self.log_grid.go_bottom).props("dense flat").mark("go-bottom")
-                self.jump_input = (
-                    ui.input(
-                        label="Jump to time",
-                        placeholder="10:30  or  2026-12-02 10:30:15",
-                    )
-                    .props("dense outlined")
-                    .on("keydown.enter", self.jump_clicked)
-                    .mark("jump")
-                )
-                ui.button("Go", on_click=self.jump_clicked).props("dense flat").mark("jump-go")
-                self.rows_label = ui.label("").classes("text-sm").mark("rows-label")
-
-            self.log_grid.build()
-
-            self.status = (
-                ui.label(self.status_text)
-                .classes("text-sm whitespace-pre-line")
-                .mark("status")
-            )
-            self.count = ui.label("").classes("text-xs text-gray-600").mark("count")
+        # the page logic below uses these names; the widgets live in the modules
+        self.path_input = self.toolbar.path_input
+        self.parser_select = self.toolbar.parser_select
+        self.cancel_button = self.toolbar.cancel_button
+        self.filter_input = self.toolbar.filter_input
+        self.history_menu = self.toolbar.history_menu
+        self.level_row = self.toolbar.level_row
+        self.extras_row = self.toolbar.extras_row
+        self.active_line = self.toolbar.active_line
+        self.from_input = self.toolbar.from_input
+        self.to_input = self.toolbar.to_input
+        self.context_select = self.toolbar.context_select
+        self.order_toggle = self.toolbar.order_toggle
+        self.jump_input = self.toolbar.jump_input
+        self.rows_label = self.toolbar.rows_label
+        self.file_row = self.sidebar.file_row
+        self.saved_row = self.sidebar.saved_row
+        self.saved_panel.bind(self.saved_row, self.history_menu)
 
         self.update_rows_label()
         self.sync_cancel_button()
@@ -272,6 +226,13 @@ class MainPage:
         if self.queue is not None:
             self.hub.unregister(self.queue)
             self.queue = None
+
+    def toggle_sidebar(self, _event=None):
+        self.sidebar.toggle()
+
+    def toggle_drawer(self, _event=None):
+        self.bottom_drawer.toggle()
+        self.drawer_button.set_text("Hide details" if self.bottom_drawer.visible else "Details")
 
     # ---- status helpers ---------------------------------------------------
 
@@ -729,365 +690,49 @@ class MainPage:
 
         await self.change(mutate)
 
-    # ---- saved filters and history ------------------------------------------
+    # ---- saved filters and history (the widgets live in saved_panel) --------
 
     def saved_text(self):
-        """The active saved filters as one filter piece ("" for none)."""
-        by_name = {f.name: f.text for f in self.saved if f.name not in self.saved_errors}
-        items = [
-            (by_name[name], negate)
-            for name, negate in self.saved_active.items()
-            if name in by_name
-        ]
-
-        return filter_logic.compose_saved(items, self.saved_mode)
+        return self.saved_panel.saved_text()
 
     async def reload_saved(self):
-        """Read filters.json again (off the event loop) and redraw."""
-        state = await run.io_bound(self.store.load)
-
-        if self.take_state(state):
-            await self.apply_filter()
+        await self.saved_panel.reload()
 
     def take_state(self, state):
-        """Use a state read from disk: the list, the history, the filters
-        whose text no longer compiles, and the active set without the ones
-        that are gone.  Shows a notice about a damaged file once.  Returns
-        True when an active filter had to be dropped."""
-        self.saved = list(state.filters)
-        self.history = list(state.history)
-        self.saved_errors = {}
-
-        for item in self.saved:
-            problem = self.session.check_filter(item.text)
-
-            if problem:
-                self.saved_errors[item.name] = problem
-
-        usable = {f.name for f in self.saved if f.name not in self.saved_errors}
-        kept = {n: neg for n, neg in self.saved_active.items() if n in usable}
-        dropped = len(kept) != len(self.saved_active)
-        self.saved_active = kept
-
-        if state.notice and state.notice != self._saved_notice:
-            ui.notify(
-                state.notice, type="warning", multi_line=True, close_button=True, timeout=0
-            )
-
-        self._saved_notice = state.notice
-        self.render_saved()
-        self.render_history()
-
-        return dropped
+        return self.saved_panel.take_state(state)
 
     def render_saved(self):
-        """The "Saved" row: one chip per saved filter (filled = in use, red
-        outline with NOT = excluded, grey = its text no longer works) with a
-        small menu, and the Match all / any switch for two or more."""
-        self.saved_row.clear()
-
-        with self.saved_row:
-            ui.label("Saved").classes("text-xs text-gray-600")
-
-            if not self.saved:
-                ui.label(
-                    "none yet - set up a filter, then use the bookmark button next to the filter box"
-                ).classes("text-xs text-gray-500")
-
-            for item in self.saved:
-                self.make_saved_chip(item)
-
-            if len(self.saved_active) >= 2:
-                ui.toggle(
-                    {"all": "Match all", "any": "Match any"},
-                    value=self.saved_mode,
-                    on_change=lambda event: self.mode_changed(event.value),
-                ).props("dense no-caps").mark("saved-mode").tooltip(
-                    "All = a row must fit every active saved filter (AND); "
-                    "any = it may fit just one (OR)"
-                )
-
-    def make_saved_chip(self, item):
-        name = item.name
-        marker = filter_logic.marker_name(name)
-        problem = self.saved_errors.get(name)
-        active = name in self.saved_active
-        negate = self.saved_active.get(name, False)
-        label = "NOT " + name if active and negate else name
-
-        with ui.row().classes("items-center gap-0 no-wrap"):
-            if problem:
-                props = "dense disable outline color=grey-7"
-                tip = "This saved filter no longer works: " + problem
-            elif active and negate:
-                props = "dense clickable outline color=negative text-color=negative"
-                tip = item.text + "\n(excluded - click to switch it off)"
-            elif active:
-                props = "dense clickable color=deep-purple text-color=white"
-                tip = item.text
-            else:
-                props = "dense clickable outline color=deep-purple text-color=deep-purple"
-                tip = item.text + "\n(Ctrl or Shift + click adds it to the filters in use)"
-
-            chip = ui.chip(label).props(props).mark(f"saved-chip-{marker}")
-
-            with chip:
-                ui.tooltip(tip).classes("whitespace-pre-line")
-
-            chip.on(
-                "click",
-                lambda event, n=name: self.saved_clicked(n, event),
-                args=["ctrlKey", "shiftKey", "metaKey"],
-            )
-
-            with ui.button(icon="arrow_drop_down").props(
-                "flat dense round size=sm"
-            ).mark(f"saved-menu-{marker}") as arrow:
-                with ui.menu() as menu:
-                    if not problem:
-                        ui.menu_item(
-                            "Stop excluding (NOT)" if negate else "Exclude (NOT)",
-                            on_click=lambda n=name: self.toggle_saved_not(n),
-                        ).mark(f"saved-not-{marker}")
-
-                    ui.menu_item(
-                        "Rename...", on_click=lambda n=name: self.rename_saved(n)
-                    ).mark(f"saved-rename-{marker}")
-                    ui.menu_item(
-                        "Edit text", on_click=lambda n=name: self.edit_saved(n)
-                    ).mark(f"saved-edit-{marker}")
-                    ui.menu_item(
-                        "Delete...", on_click=lambda n=name: self.delete_saved(n)
-                    ).mark(f"saved-delete-{marker}")
-
-            arrow.tooltip("Menu")
-            chip.on("contextmenu.prevent", lambda _event, m=menu: m.open())
+        self.saved_panel.render()
 
     async def saved_clicked(self, name, event=None):
-        """Click = this filter only (or none, when it already is the only
-        one); Ctrl / Shift + click = add it to or take it out of the set."""
-        if name in self.saved_errors:
-            return
-
-        args = getattr(event, "args", None)
-        args = args if isinstance(args, dict) else {}
-        many = bool(args.get("ctrlKey") or args.get("shiftKey") or args.get("metaKey"))
-
-        def mutate():
-            if many:
-                if name in self.saved_active:
-                    del self.saved_active[name]
-                else:
-                    self.saved_active[name] = False
-            elif list(self.saved_active.items()) == [(name, False)]:
-                self.saved_active = {}
-            else:
-                self.saved_active = {name: False}
-
-        await self.change(mutate)
+        await self.saved_panel.clicked(name, event)
 
     async def toggle_saved_not(self, name):
-        """Exclude this filter (NOT), or take the exclusion off again."""
-        def mutate():
-            self.saved_active[name] = not self.saved_active.get(name, False)
-
-        await self.change(mutate)
+        await self.saved_panel.toggle_not(name)
 
     async def mode_changed(self, mode):
-        if mode not in ("all", "any") or mode == self.saved_mode:
-            return
-
-        def mutate():
-            self.saved_mode = mode
-
-        await self.change(mutate)
+        await self.saved_panel.mode_changed(mode)
 
     async def edit_saved(self, name):
-        """Put the saved text into the filter box to edit it.  If the saved
-        filter was in use it is switched off, so its text is not applied twice."""
-        for item in self.saved:
-            if item.name == name:
-                was_active = self.saved_active.pop(name, None) is not None
-                self.filter_input.set_value(item.text)
-                self.render_saved()
-                self.set_note(
-                    f'"{name}" is in the filter box. Change it and press Enter; '
-                    "save it again under the same name to replace the old one."
-                )
-
-                if was_active:
-                    await self.apply_filter()
-
-                return
+        await self.saved_panel.edit(name)
 
     async def save_clicked(self, _event=None):
-        """Ask for a name and save the filter that is applied now."""
-        typed = (self.filter_input.value or "").strip()
-        applied = await self.apply_filter()  # a typed filter that is not applied yet
-
-        if applied is False:
-            return
-
-        if applied is True and typed:
-            background_tasks.create(self.record_history(typed), name="filter history")
-
-        text = (self.log_grid.filter or "").strip()
-
-        if not text:
-            self.set_note(
-                "There is no filter to save yet. Set one up first (chips, "
-                "time range or the filter box).",
-                error=True,
-            )
-            return
-
-        async def action(name, replace):
-            try:
-                state = await run.io_bound(self.store.save, name, text, replace)
-            except NameExistsError as exc:
-                return f"{exc} Pick another name, or replace the old filter.", True
-            except SavedFilterError as exc:
-                return str(exc), False
-
-            self.take_state(state)
-            ui.notify(f'Saved "{name.strip()}".')
-
-            return None, False
-
-        self.ask_name("Save filter", "", action, offer_replace=True)
+        await self.saved_panel.save_clicked()
 
     async def rename_saved(self, old):
-        async def action(new, _replace):
-            try:
-                state = await run.io_bound(self.store.rename, old, new)
-            except SavedFilterError as exc:
-                return str(exc), False
-
-            new = new.strip()
-            self.saved_active = {
-                (new if key.casefold() == old.casefold() else key): value
-                for key, value in self.saved_active.items()
-            }
-
-            if self.take_state(state):
-                await self.apply_filter()
-
-            return None, False
-
-        self.ask_name("Rename filter", old, action)
-
-    def ask_name(self, title, value, action, offer_replace=False):
-        """A small dialog with one name box.  ``action(name, replace)`` returns
-        ``(message, offer_replace)``: a message keeps the dialog open and shows
-        it; ``None`` closes the dialog."""
-        with ui.dialog() as dialog, ui.card().classes("w-96 gap-2"):
-            ui.label(title).classes("text-base font-medium")
-            box = (
-                ui.input(label="Name", value=value)
-                .props("dense outlined autofocus")
-                .classes("w-full")
-                .mark("name-input")
-            )
-            message = ui.label("").classes("text-xs text-red-700 whitespace-pre-line")
-
-            with ui.row():
-                ok = ui.button("Save" if offer_replace else "OK").props("dense").mark("name-ok")
-                replace = (
-                    ui.button("Replace the old one")
-                    .props("dense color=warning no-caps")
-                    .mark("name-replace")
-                )
-                replace.set_visibility(False)
-                ui.button("Cancel", on_click=lambda: self.discard(dialog)).props("dense flat")
-
-        async def go(replacing=False):
-            text, offer = await action(box.value or "", replacing)
-
-            if text is None:
-                self.discard(dialog)
-                return
-
-            message.set_text(text)
-            replace.set_visibility(bool(offer and offer_replace))
-
-        ok.on_click(lambda: go(False))
-        replace.on_click(lambda: go(True))
-        box.on("keydown.enter", lambda: go(False))
-        dialog.open()
+        await self.saved_panel.rename(old)
 
     async def delete_saved(self, name):
-        with ui.dialog() as dialog, ui.card().classes("gap-2"):
-            ui.label(f'Delete the saved filter "{name}"? This cannot be undone.').classes(
-                "break-all"
-            )
-
-            with ui.row():
-                ui.button("Delete", on_click=lambda: dialog.submit(True)).props(
-                    "dense color=negative"
-                ).mark("delete-ok")
-                ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("dense flat")
-
-        dialog.open()
-        answer = await dialog
-        dialog.delete()
-
-        if not answer:
-            return
-
-        try:
-            state = await run.io_bound(self.store.delete, name)
-        except SavedFilterError as exc:
-            self.set_note(str(exc), error=True)
-            return
-
-        if self.take_state(state):
-            await self.apply_filter()
+        await self.saved_panel.delete(name)
 
     async def record_history(self, text):
-        """Remember a typed filter, one write at a time (a convenience: a
-        file problem is ignored, anything else is a bug and is logged by the
-        background task)."""
-        async with self._history_lock:
-            try:
-                state = await run.io_bound(self.store.remember, text)
-            except (SavedFilterError, OSError):
-                return  # the history is a convenience
-
-        self.history = list(state.history)
-        self.render_history()
+        await self.saved_panel.record_history(text)
 
     def render_history(self):
-        if self.queue is None or self.history_menu.is_deleted:  # the tab is gone
-            return
-
-        self.history_menu.clear()
-
-        with self.history_menu:
-            if not self.history:
-                ui.menu_item("No filters yet").props("disable")
-
-            for i, text in enumerate(self.history):
-                item = ui.menu_item(
-                    filter_logic.shorten(text),
-                    on_click=lambda t=text: self.history_picked(t),
-                ).mark(f"history-item-{i}")
-                item.tooltip(text)
+        self.saved_panel.render_history()
 
     async def history_picked(self, text):
-        """Use a filter from the history: it goes into the filter box, and
-        chips, time range and saved filters are cleared."""
-        typed = self.filter_input.value or ""
-        snap = self.snapshot()
-        self.reset_click_filters()
-        self.filter_input.set_value(text)
-
-        result = await self.apply_filter()
-
-        if result is False:
-            self.restore(snap)
-            self.filter_input.set_value(typed)
-        elif result is True:
-            background_tasks.create(self.record_history(text), name="filter history")
+        await self.saved_panel.history_picked(text)
 
     # ---- counts for the chips ----------------------------------------------
 
@@ -1120,311 +765,29 @@ class MainPage:
             self._facets_busy = False
 
     def render_chips(self):
-        """Draw the level chips, file chips and right-click choice chips.  A
-        group that is switched off (or named by "show only") always has its
-        chip, even past the cap or when no row has it any more."""
-        self.level_row.clear()
-        self.file_row.clear()
-        self.extras_row.clear()
-        shown_levels = filter_logic.chip_entries(self.facet_levels, self.level_chips)
-        shown_files = filter_logic.chip_entries(self.facet_files, self.file_chips)
+        """Draw the level chips (toolbar), file chips (sidebar) and the
+        right-click choice chips (toolbar)."""
+        chips.render_level_chips(
+            self.level_row, self.facet_levels, self.level_chips, self.toggle_level
+        )
+        chips.render_file_chips(
+            self.file_row, self.facet_files, self.file_chips, self.toggle_file
+        )
+        chips.render_extra_chips(self.extras_row, self.extras, self.remove_extra)
 
-        with self.level_row:
-            ui.label("Levels").classes("text-xs text-gray-600")
-
-            for key, name, count in shown_levels:
-                self.make_chip(
-                    f"{filter_logic.level_label(name)}  {count:,}",
-                    off=not self.level_chips.is_on(key),
-                    color=filter_logic.level_color(key),
-                    marker=f"level-chip-{filter_logic.marker_name(key)}",
-                    click=lambda value=key: self.toggle_level(value),
-                    usable=not filter_logic.has_wildcard(key),
-                )
-
-            more = len({k for k, _, _ in self.facet_levels} - {e[0] for e in shown_levels})
-
-            if more > 0:
-                ui.label(f"+{more} more levels").classes("text-xs text-gray-500")
-
-        self.level_row.set_visibility(bool(shown_levels))
-
-        labels = filter_logic.file_labels([source for _, source, _ in shown_files])
-
-        with self.file_row:
-            ui.label("Files").classes("text-xs text-gray-600")
-
-            for key, source, count in shown_files:
-                label = labels.get(source, source)
-                self.make_chip(
-                    f"{label}  {count:,}",
-                    off=not self.file_chips.is_on(key),
-                    color="primary",
-                    marker=f"file-chip-{filter_logic.marker_name(label)}",
-                    click=lambda value=key: self.toggle_file(value),
-                    tip=source,
-                    usable=not filter_logic.has_wildcard(key),
-                )
-
-            more = len({k for k, _, _ in self.facet_files} - {e[0] for e in shown_files})
-
-            if more > 0:
-                ui.label(
-                    f"+{more} more files (use the filter box: file=...)"
-                ).classes("text-xs text-gray-500")
-
-        self.file_row.set_visibility(bool(shown_files))
-
-        with self.extras_row:
-            ui.label("Also").classes("text-xs text-gray-600")
-
-            for clause in self.extras:
-                shown = clause if len(clause) <= 70 else clause[:67] + "..."
-                self.make_chip(
-                    shown,
-                    off=False,
-                    color="secondary",
-                    marker="extra-chip",
-                    click=lambda value=clause: self.remove_extra(value),
-                    tip="Click to remove this condition",
-                    icon="close",
-                )
-
-        self.extras_row.set_visibility(bool(self.extras))
-
-    @staticmethod
-    def make_chip(text, off, color, marker, click, tip=None, icon=None, usable=True):
-        """One clickable chip.  Filled = shown (white text on a dark colour,
-        dark text on the light ones); outlined = switched off (coloured text
-        on the page background, so it stays readable)."""
-        text_color = filter_logic.chip_text_color(color)
-        props = f"dense clickable color={color}"
-
-        if off:
-            props += " outline text-color=grey-7"
-        else:
-            props += f" text-color={text_color}"
-
-        chip = ui.chip(text, icon=icon, on_click=click).props(props)
-        chip.mark(marker)
-
-        if not usable:
-            chip.props("disable")
-            tip = "This name has * or ? in it, which a filter reads as wildcards - it cannot be switched here."
-
-        if tip:
-            chip.tooltip(tip)
-
-        return chip
-
-    # ---- right click on a cell ------------------------------------------------
+    # ---- right click on a cell (the dialog lives in cell_menu) --------------
 
     async def open_cell_menu(self, row_id, column, selection=""):
-        """Offer the filters that fit the clicked cell (a small dialog, since
-        the grid has no menu of its own).  A menu that is still open is
-        closed first."""
-        row = await run.io_bound(self.session.row_by_id, row_id)
-
-        if row is None:
-            return
-
-        choices = self.cell_choices(row, column, selection)
-
-        if not choices:
-            choices = {"title": "Row", "buttons": []}
-
-        # on every cell: forget all filters and show this row among its neighbours
-        choices["buttons"] = [
-            *choices["buttons"],
-            (
-                "ctx-show",
-                "Show in context (clears all filters)",
-                ("show_context", (row_id, row["time"])),
-            ),
-        ]
-
-        if self._menu_dialog is not None:
-            self.discard(self._menu_dialog)
-            self._menu_dialog = None
-
-        with ui.dialog() as dialog, ui.card().classes("gap-1"):
-            ui.label(choices["title"]).classes("text-sm font-medium break-all")
-
-            if choices.get("note"):
-                ui.label(choices["note"]).classes("text-xs text-gray-600")
-
-            for marker, label, action in choices["buttons"]:
-                ui.button(
-                    label,
-                    on_click=lambda a=action: self.run_choice(dialog, a),
-                ).props("dense flat no-caps align=left").classes("w-full").mark(marker)
-
-            ui.button("Cancel", on_click=lambda: self.discard(dialog)).props(
-                "dense flat no-caps"
-            ).classes("w-full")
-
-        dialog.on("hide", dialog.delete)
-        self._menu_dialog = dialog
-        dialog.open()
+        await self.cell_menu.open(row_id, column, selection)
 
     def cell_choices(self, row, column, selection=""):
-        """``{"title", "note", "buttons": [(marker, label, action)]}`` for a
-        clicked cell, or None.  An action is ``(kind, value)``."""
-        shorten = lambda text: text if len(text) <= 40 else text[:37] + "..."  # noqa: E731
-        wildcard_note = (
-            "This has * or ? in it - a filter reads those as wildcards, "
-            "so it cannot be switched here."
-        )
-
-        if column == "level":
-            key = filter_logic.level_key(row["level"])
-            name = filter_logic.level_label(key)
-
-            if filter_logic.has_wildcard(key):
-                return {"title": f"Level: {name}", "note": wildcard_note, "buttons": []}
-
-            return {
-                "title": f"Level: {name}",
-                "buttons": [
-                    ("ctx-only", f"Show only {name}", ("only_level", key)),
-                    ("ctx-hide", f"Hide {name}", ("hide_level", key)),
-                ],
-            }
-
-        if column == "file":
-            source = row["source"] if isinstance(row["source"], str) else ""
-            key = filter_logic.file_key(source)
-            name = row["file"] or "(no file)"
-
-            if filter_logic.has_wildcard(key):
-                return {"title": f"File: {name}", "note": wildcard_note, "buttons": []}
-
-            return {
-                "title": f"File: {name}",
-                "buttons": [
-                    ("ctx-only", f"Show only {shorten(name)}", ("only_file", source)),
-                    ("ctx-hide", f"Hide {shorten(name)}", ("hide_file", source)),
-                ],
-            }
-
-        if column == "time":
-            stamp = row["time"]
-
-            if not isinstance(stamp, str) or not timevalue.DATE_START.match(stamp):
-                return None
-
-            return {
-                "title": f"Time: {stamp}",
-                "buttons": [
-                    ("ctx-from", "Show from this time", ("from", stamp)),
-                    ("ctx-until", "Show until this time", ("until", stamp)),
-                ],
-            }
-
-        if column == "message":
-            text = filter_logic.pick_text(row["message"], selection)
-
-            if not text:
-                return None
-
-            chosen = "the selected text" if selection.strip() and text in selection else "the message"
-            note = None
-
-            if filter_logic.has_wildcard(text):
-                note = "The text has * or ? - in a filter these also act as wildcards, so a few more rows may match."
-
-            return {
-                "title": f"Text: {shorten(text)}",
-                "note": note,
-                "buttons": [
-                    ("ctx-only", f"Show only rows with {chosen}", ("only_text", text)),
-                    ("ctx-hide", f"Hide rows with {chosen}", ("hide_text", text)),
-                ],
-            }
-
-        return None
-
-    @staticmethod
-    def discard(dialog):
-        """Close a menu dialog and remove it from the page."""
-        dialog.close()
-        dialog.delete()
+        return cell_choices(row, column, selection)
 
     async def run_choice(self, dialog, action):
-        self.discard(dialog)
-
-        if self._menu_dialog is dialog:
-            self._menu_dialog = None
-
-        kind, value = action
-
-        if kind == "show_context":
-            await self.show_in_context(*value)
-            return
-
-        def mutate():
-            if kind == "only_level":
-                self.level_chips.show_only(value)
-            elif kind == "hide_level":
-                self.level_chips.hide(value)
-            elif kind == "only_file":
-                key = filter_logic.file_key(value)
-                self.file_chips.show_only(key)
-            elif kind == "hide_file":
-                self.file_chips.hide(filter_logic.file_key(value))
-            elif kind == "from":
-                self.from_input.set_value(value)
-            elif kind == "until":
-                self.to_input.set_value(value)
-            elif kind in ("only_text", "hide_text"):
-                clause = filter_logic.contains_clause(value, negate=kind == "hide_text")
-
-                if clause not in self.extras:
-                    self.extras.append(clause)
-
-        if kind in ("only_file", "hide_file"):
-            # the filter should spell the path as the log has it
-            self.file_spelling[filter_logic.file_key(value)] = value
-
-        await self.change(mutate)
+        await self.cell_menu.run_choice(dialog, action)
 
     async def show_in_context(self, row_id, stamp):
-        """Clear every filter (chips, time range, Also, saved filters and the
-        typed box - same as Clear filters), then jump to the row and flash it."""
-        if not isinstance(stamp, str) or not stamp:
-            # checked first: nothing is cleared for a row that cannot be found
-            self.set_note(
-                "That row has no time, so it cannot be located. "
-                "The filters were left as they are.",
-                error=True,
-            )
-            return
-
-        self.reset_click_filters()
-        self.filter_input.set_value("")
-
-        if await self.apply_filter() is not True:
-            return  # a newer change took over, or the note says why
-
-        key = self.log_grid.key
-        result = await run.io_bound(
-            self.session.position_of_row, "", self.log_grid.order, stamp, row_id, 0
-        )
-
-        if key != self.log_grid.key:
-            return  # the view changed meanwhile: the position is stale
-
-        if not result.ok:
-            self.set_note(result.error, error=True)
-            return
-
-        if self.total is not None and result.index >= self.total:
-            self._count_after = 0.0
-            self._count_dirty = True  # the rows are there, the count is behind
-
-        self.log_grid.jump_to(result.index)
-        self.log_grid.flash_row(row_id)
-        self.set_note("Showing the row among all rows (all filters cleared).")
+        await self.cell_menu.show_in_context(row_id, stamp)
 
     async def order_changed(self, event):
         order = event.value
