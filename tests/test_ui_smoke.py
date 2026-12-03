@@ -10,9 +10,11 @@ simulation itself inside ``asyncio.run`` so no other test is affected.
 import asyncio
 import os
 import shutil
+import threading
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -24,7 +26,7 @@ from nicegui.storage import Storage  # noqa: E402
 from nicegui.testing.general import nicegui_reset_globals, prepare_simulation  # noqa: E402
 from nicegui.testing.user import User  # noqa: E402
 
-from logview.services.events import EventHub  # noqa: E402
+from logview.services.events import Event, EventHub  # noqa: E402
 from logview.services.session import LogSession  # noqa: E402
 from logview.ui import logic  # noqa: E402
 from logview.ui.main_page import register_pages  # noqa: E402
@@ -75,9 +77,12 @@ async def wait_for(check, seconds=10.0):
     return check()
 
 
-def grid_rows(user):
-    grid = next(iter(user.find(marker="grid").elements))
-    return grid.options["rowData"]
+async def shown_rows(user):
+    """The rows the grid would get for its first block (what the browser's
+    datasource asks for), through the server side of the datasource."""
+    lg = next(iter(user.find(marker="grid").elements)).log_grid
+    block = await lg.fetch_block(lg.key, 0, 500)
+    return block["rows"]
 
 
 def label_text(user, marker):
@@ -118,101 +123,257 @@ async def _scenario(app_dir):
         user.find(marker="path").clear()
         user.find(marker="path").type(str(DATA / "asterisk.log"))
         user.find(marker="open").click()
-        ok = await wait_for(lambda: len(grid_rows(user)) == 16)
-        assert ok, (label_text(user, "status"), label_text(user, "count"), len(grid_rows(user)))
-        assert {"time", "level", "file", "message"} <= set(grid_rows(user)[0])
-        assert grid_rows(user)[0]["file"] == "asterisk.log"
-        # (rows can show before the "loaded" note is handled: the search no
-        # longer waits for the loader, so wait for the status text)
+        ok = await wait_for(lambda: label_text(user, "rows-label") == "16 rows")
+        assert ok, (label_text(user, "status"), label_text(user, "count"), label_text(user, "rows-label"))
+        rows = await shown_rows(user)
+        assert len(rows) == 16
+        assert {"time", "level", "file", "message"} <= set(rows[0])
+        assert rows[0]["file"] == "asterisk.log"
+        assert (rows[0]["time"] or "") >= (rows[-1]["time"] or "")  # newest first
         assert await wait_for(lambda: "Done: 16 rows" in label_text(user, "status"))
 
         # opening the same file again does not load it twice
         user.find(marker="open").click()
         assert await wait_for(lambda: "already open" in label_text(user, "status"))
-        assert len(grid_rows(user)) == 16
+        assert len(await shown_rows(user)) == 16
 
         # a filter narrows the rows
         user.find(marker="filter").clear()
         user.find(marker="filter").type("level=ERROR").trigger("keydown.enter")
-        assert await wait_for(lambda: 0 < len(grid_rows(user)) < 16)
-        assert all(r["level"] == "ERROR" for r in grid_rows(user))
+        assert await wait_for(lambda: label_text(user, "rows-label").endswith("matching rows"))
+        rows = await shown_rows(user)
+        assert 0 < len(rows) < 16
+        assert all(r["level"] == "ERROR" for r in rows)
 
         # Clear all empties the grid and the file list
         user.find(marker="filter").clear()
         user.find(marker="filter").trigger("keydown.enter")
         user.find(marker="clear").click()
-        assert await wait_for(lambda: len(grid_rows(user)) == 0)
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+        assert len(await shown_rows(user)) == 0
         assert session.ingest.sources == []
         assert "0 files open" in label_text(user, "status")
 
-        # the pager: label, count, Older / Newer / Oldest / Newest
-        assert await wait_for(lambda: label_text(user, "pager-label") == "No rows.")
+        # the grid asks the server for blocks of rows.  The browser's
+        # JavaScript is not run here, so the server side of the datasource is
+        # called directly and the calls into the browser are recorded.
+        grid_element = next(iter(user.find(marker="grid").elements))
+        lg = grid_element.log_grid
+        sent = []
+        lg._js = sent.append
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
         session.db.insert(
             [
                 (f"2026-12-02 10:{i // 60:02d}:{i % 60:02d}.000", "INFO", "p.log", f"m{i}")
                 for i in range(2500)
             ]
         )
-        user.find(marker="filter").trigger("keydown.enter")
-        assert await wait_for(
-            lambda: label_text(user, "pager-label") == "rows 1–1,000 of 2,500"
-        ), label_text(user, "pager-label")
-        assert len(grid_rows(user)) == 1000
-        newest_first = grid_rows(user)[0]["id"]
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "2,500 rows"), label_text(user, "rows-label")
+        assert lg.total == 2500
+        assert any(c.startswith(f"setTotal({lg.element.id}, 2500, true)") for c in sent)
 
-        user.find(marker="pager-older").click()
-        assert await wait_for(
-            lambda: label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
-        ), label_text(user, "pager-label")
-        assert grid_rows(user)[0]["id"] != newest_first
+        # newest first by default; a block in the middle and the short last block
+        key = lg.key
+        block = await lg.fetch_block(key, 0, logic.BLOCK_SIZE)
+        assert len(block["rows"]) == logic.BLOCK_SIZE
+        assert block["rows"][0]["message"] == "m2499" and block["last"] == -1
+        tail = await lg.fetch_block(key, 2400, 2700)
+        assert [r["message"] for r in tail["rows"]][0] == "m99" and len(tail["rows"]) == 100
+        assert tail["last"] == 2500
+        assert await lg.fetch_block(key + 1, 0, 10) is None  # not the current view
 
-        user.find(marker="pager-oldest").click()
-        assert await wait_for(
-            lambda: label_text(user, "pager-label") == "rows 2,001–2,500 of 2,500"
-        ), label_text(user, "pager-label")
-        assert len(grid_rows(user)) == 500
+        # the browser's request event: answer goes back as a JavaScript call
+        sent.clear()
+        await lg.on_rows(SimpleNamespace(args={"id": 7, "key": key, "start": 0, "end": 3}))
+        assert sent[-1].startswith(f"resolve(7, {key}, [{{") and sent[-1].endswith(", -1)")
+        assert '"m2499"' in sent[-1]
+        await lg.on_rows(SimpleNamespace(args={"id": 8, "key": key + 5, "start": 0, "end": 3}))
+        assert sent[-1] == "fail(8)"
+        await lg.on_rows(SimpleNamespace(args={"id": "x"}))  # garbage: ignored
+        assert sent[-1] == "fail(8)"
 
-        user.find(marker="pager-newer").click()
+        # the order toggle: oldest first, same count, new view
+        sent.clear()
+        user.find(marker="order").elements.copy().pop().set_value("asc")
+        assert await wait_for(lambda: lg.order == "asc")
+        assert lg.key == key + 1
+        assert any(c.startswith("reset(") for c in sent)
+        block = await lg.fetch_block(lg.key, 0, 2)
+        assert [r["message"] for r in block["rows"]] == ["m0", "m1"]
+        assert label_text(user, "rows-label") == "2,500 rows"
+
+        # jump to a time (oldest first: row 30 is 10:00:30)
+        user.find(marker="jump").type("2026-12-02 10:00:30").trigger("keydown.enter")
         assert await wait_for(
-            lambda: label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
+            lambda: f'jump({lg.element.id}, 30, "2026-12-02 10:00:30.000")' in sent
+        ), sent
+        assert "Jumped to 2026-12-02 10:00:30.000" in label_text(user, "count")
+
+        # a bad time gives a plain message and does not move the grid
+        sent.clear()
+        user.find(marker="jump").clear()
+        user.find(marker="jump").type("25:99").trigger("keydown.enter")
+        assert await wait_for(lambda: "not a real time" in label_text(user, "count"))
+        assert not any(c.startswith("jump(") for c in sent)
+
+        # Top / Bottom
+        user.find(marker="go-top").click()
+        user.find(marker="go-bottom").click()
+        assert await wait_for(
+            lambda: f"top({lg.element.id})" in sent and f"bottom({lg.element.id})" in sent
         )
 
-        user.find(marker="pager-newest").click()
-        assert await wait_for(
-            lambda: label_text(user, "pager-label") == "rows 1–1,000 of 2,500"
-        )
-        assert grid_rows(user)[0]["id"] == newest_first
-
-        # a bad filter leaves page, total and rows as they were
-        user.find(marker="pager-older").click()
-        assert await wait_for(
-            lambda: label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
-        )
+        # a bad filter leaves filter, view and count as they were
+        key = lg.key
         user.find(marker="filter").clear()
         user.find(marker="filter").type("level=ERROR AND").trigger("keydown.enter")
         assert await wait_for(lambda: "Filter not applied" in label_text(user, "count"))
-        assert label_text(user, "pager-label") == "rows 1,001–2,000 of 2,500"
-        user.find(marker="pager-newest").click()
-        assert await wait_for(
-            lambda: label_text(user, "pager-label") == "rows 1–1,000 of 2,500"
-        )
-        assert label_text(user, "count") == ""
+        assert lg.filter == "" and lg.key == key
+        assert label_text(user, "rows-label") == "2,500 rows"
 
-        # a filter jumps back to the newest page and shows its own total
-        user.find(marker="pager-older").click()
-        assert await wait_for(lambda: "1,001" in label_text(user, "pager-label"))
+        # a filter starts a new view with its own count
         user.find(marker="filter").clear()
         user.find(marker="filter").type("m12").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == "m12" and lg.key == key + 1)
         assert await wait_for(
-            lambda: label_text(user, "pager-label").startswith("rows 1–")
-            and "of 2,500" not in label_text(user, "pager-label")
-        ), label_text(user, "pager-label")
+            lambda: label_text(user, "rows-label").endswith("matching rows")
+        ), label_text(user, "rows-label")
+        assert lg.total == 111  # m12, m120-m129, m1200-m1299
+        assert label_text(user, "count") == ""
 
+        # race: a filter is still being checked when the order is toggled; the
+        # filter must not be undone.  (Gate the first read of "zz" by hand.)
+        gate = threading.Event()
+        real_search = session.search
+
+        def gated_search(text, *a, **k):
+            if text == "m13" and not gate.is_set():
+                gate.wait(5)
+            return real_search(text, *a, **k)
+
+        session.search = gated_search
+        try:
+            first = asyncio.create_task(lg.apply(filter_text="m13"))
+            await asyncio.sleep(0.2)
+            gate.set()  # (the second call is not held back)
+            second = await lg.apply(order="desc")
+            _res, _chg, committed = await first
+            assert committed is False  # overtaken
+            assert second[2] is True
+            assert (lg.filter, lg.order) == ("m13", "desc")
+        finally:
+            session.search = real_search
+
+        # a jump whose answer arrives after the view changed is dropped
+        sent.clear()
+        jump_gate = threading.Event()
+        real_position = session.position_of_time
+
+        def slow_position(*a, **k):
+            jump_gate.wait(5)
+            return real_position(*a, **k)
+
+        session.position_of_time = slow_position
+        try:
+            user.find(marker="jump").clear()
+            user.find(marker="jump").type("2026-12-02 10:00:30").trigger("keydown.enter")
+            await asyncio.sleep(0.3)
+            await lg.apply(filter_text="m12")  # new view while the jump is computed
+            jump_gate.set()
+            await asyncio.sleep(0.5)
+            assert not any(c.startswith("jump(") for c in sent), sent
+        finally:
+            session.position_of_time = real_position
+            jump_gate.set()
+
+        # "where is this row now?" (keeps the view on the same row while rows arrive)
+        sent.clear()
+        row = (await lg.fetch_block(lg.key, 5, 6))["rows"][0]
+        await lg.on_locate(
+            SimpleNamespace(args={"key": lg.key, "seq": 3, "id": row["id"], "time": row["time"]})
+        )
+        assert sent == [f"relocate({lg.key}, 3, 5)"], sent
+        sent.clear()
+        await lg.on_locate(  # a pinned time (after a jump)
+            SimpleNamespace(args={"key": lg.key, "seq": 5, "pin": row["time"]})
+        )
+        assert len(sent) == 1 and sent[0].startswith(f"relocate({lg.key}, 5, ")
+        sent.clear()
+        await lg.on_locate(  # an old view is ignored
+            SimpleNamespace(args={"key": lg.key - 1, "seq": 4, "id": row["id"], "time": row["time"]})
+        )
+        await lg.on_locate(SimpleNamespace(args={"key": lg.key}))  # garbage
+        assert sent == []
+
+        # at most two block reads at once; the rest is told to fail
+        release = asyncio.Event()
+
+        async def slow_block(key, start, end):
+            await release.wait()
+            return {"rows": [], "last": 0}
+
+        real_fetch = lg.fetch_block
+        lg.fetch_block = slow_block
+        sent.clear()
+        try:
+            tasks = [
+                asyncio.create_task(
+                    lg.on_rows(SimpleNamespace(args={"id": n, "key": lg.key, "start": 0, "end": 10}))
+                )
+                for n in (1, 2, 3)
+            ]
+            await asyncio.sleep(0.2)
+            assert sent == ["fail(3)"]
+            release.set()
+            await asyncio.gather(*tasks)
+            assert sorted(sent) == ["fail(3)", f"resolve(1, {lg.key}, [], 0)", f"resolve(2, {lg.key}, [], 0)"]
+            assert lg._inflight == 0
+        finally:
+            lg.fetch_block = real_fetch
+
+        # a failing read answers fail(id) instead of leaving the grid waiting
+        async def broken_block(key, start, end):
+            raise RuntimeError("boom")
+
+        lg.fetch_block = broken_block
+        sent.clear()
+        try:
+            await lg.on_rows(SimpleNamespace(args={"id": 9, "key": lg.key, "start": 0, "end": 10}))
+            assert sent == ["fail(9)"] and lg._inflight == 0
+        finally:
+            lg.fetch_block = real_fetch
+
+        # back to all rows, then empty the database: the view restarts
         user.find(marker="filter").clear()
         user.find(marker="filter").trigger("keydown.enter")
+        assert await wait_for(lambda: label_text(user, "rows-label") == "2,500 rows")
         await run.io_bound(session.db.clear)
-        user.find(marker="filter").trigger("keydown.enter")
-        assert await wait_for(lambda: label_text(user, "pager-label") == "No rows.")
+        hub.put(Event("sources_cleared"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+
+        # during a load the count (and so the scrollbar) follows the database
+        # by the clock, although the loader sends no note per batch
+        gate = threading.Event()
+        real_loaded = session.ingest.on_loaded
+        session.ingest.on_loaded = lambda total: (gate.wait(15), real_loaded(total))
+        try:
+            user.find(marker="path").clear()
+            user.find(marker="path").type(str(DATA / "asterisk.log"))
+            user.find(marker="open").click()
+            assert await wait_for(lambda: label_text(user, "rows-label") == "16 rows")
+            session.db.insert([("2026-12-02 11:00:00.000", "INFO", "p.log", "late")] * 100)
+            assert await wait_for(
+                lambda: label_text(user, "rows-label") == "116 rows", seconds=8
+            ), label_text(user, "rows-label")
+            assert lg.total == 116
+        finally:
+            gate.set()
+            session.ingest.on_loaded = real_loaded
+
+        assert await wait_for(lambda: "Done:" in label_text(user, "status"))
+        user.find(marker="clear").click()
+        assert await wait_for(lambda: session.ingest.sources == [])
 
         # the Explorer-style dialog: type a folder, double click a file
         user.find(marker="path").clear()

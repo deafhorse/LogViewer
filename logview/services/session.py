@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import sys
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,6 +71,105 @@ class CountResult:
     @property
     def ok(self):
         return self.error is None and not self.cancelled
+
+
+@dataclass
+class PositionResult:
+    """Outcome of ``LogSession.position_of_time``.
+
+    index   0-based row position in the current filter and order (None on
+            error); it can equal the number of rows when the time lies beyond
+            the last row, so callers clamp it
+    target  the full time that was looked for (``YYYY-MM-DD HH:MM:SS.mmm``)
+    error   None, or a plain-language message
+    detail  technical text for a debug log
+    """
+
+    index: int | None = None
+    target: str | None = None
+    error: str | None = None
+    detail: str | None = None
+
+    @property
+    def ok(self):
+        return self.error is None
+
+
+_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*"
+"""Fixed text (no user input) for rows whose time starts with a date."""
+
+ORDERS = ("desc", "asc")
+"""The two row orders: newest first (default) and oldest first."""
+
+_JUMP_TIME = re.compile(
+    r"^(?:([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,3}))?)?)?"
+    r"|([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,3}))?)?)$",
+    re.ASCII,
+)
+
+JUMP_TIME_HELP = (
+    "Type a time like 10:30, 10:30:15 or 2026-12-02 10:30[:15]. "
+    "With only a time, the date of the newest row is used."
+)
+
+
+def parse_jump_time(text):
+    """Read what the user typed for "jump to time".
+
+    Returns ``(date, first, last)``: ``date`` is ``YYYY-MM-DD`` or None (only
+    a time was typed); ``first`` / ``last`` are ``HH:MM:SS.mmm`` - the
+    start and the end of the typed precision ("10:30" = 10:30:00.000 to
+    10:30:59.999).  Raises ``ValueError`` (with a plain message) when the text
+    is not a valid time."""
+    match = _JUMP_TIME.match(str(text or "").strip())
+
+    if not match:
+        raise ValueError("That is not a time I understand. " + JUMP_TIME_HELP)
+
+    g = match.groups()
+
+    if g[0] is not None:
+        date = f"{g[0]}-{g[1]}-{g[2]}"
+        hh, mm, ss, ms = g[3], g[4], g[5], g[6]
+    else:
+        date = None
+        hh, mm, ss, ms = g[7], g[8], g[9], g[10]
+
+    if hh is None:  # a date alone: the whole day
+        hh, mm = "0", "00"
+        last_hh, last_mm = "23", "59"
+        whole_day = True
+    else:
+        last_hh, last_mm = hh, mm
+        whole_day = False
+
+    try:
+        if date:
+            datetime.strptime(date, "%Y-%m-%d")
+
+        h, m = int(hh), int(mm)
+        s_ = int(ss) if ss is not None else None
+
+        if h > 23 or m > 59 or (s_ is not None and s_ > 59):
+            raise ValueError
+    except ValueError:
+        raise ValueError(
+            "That is not a real time or date. " + JUMP_TIME_HELP
+        ) from None
+
+    if ss is None:
+        first = f"{h:02d}:{m:02d}:00.000"
+        last = f"{int(last_hh):02d}:{int(last_mm):02d}:59.999"
+
+        if whole_day:
+            last = "23:59:59.999"
+    elif ms is None:
+        first = f"{h:02d}:{m:02d}:{s_:02d}.000"
+        last = f"{h:02d}:{m:02d}:{s_:02d}.999"
+    else:
+        first = last = f"{h:02d}:{m:02d}:{s_:02d}.{ms.ljust(3, '0')}"
+
+    return date, first, last
 
 
 def explain_filter_error(exc):
@@ -293,14 +393,22 @@ class LogSession:
             **ingest_callbacks,
         )
 
-    def search(self, filter_text="", offset=0, limit=ROW_LIMIT):
-        """Rows matching a filter, newest first (same order and filter
-        language as logp.py).  An empty filter means all rows.
+    def search(self, filter_text="", offset=0, limit=ROW_LIMIT, order="desc"):
+        """Rows matching a filter, newest first (``order="desc"``, the
+        default, same order and filter language as logp.py) or oldest first
+        (``"asc"``).  An empty filter means all rows.
 
-        Never raises: a bad filter or paging value gives ``error`` text.
-        ``offset`` / ``limit`` are clamped to sane maximums.  Filter values
-        are bound as SQL parameters.
+        Never raises: a bad filter, order or paging value gives ``error``
+        text.  ``offset`` / ``limit`` are clamped to sane maximums.  Filter
+        values are bound as SQL parameters; ``order`` is checked against a
+        fixed list and only ever picks one of two fixed SQL texts.
         """
+        if order not in ORDERS:
+            return SearchResult(
+                error="The row order is not valid. Use newest first or "
+                "oldest first."
+            )
+
         max_limit = MAX_PAGE_SIZE if self.db.fast else MAX_LIMIT
 
         try:
@@ -321,7 +429,10 @@ class LogSession:
         if where:
             sql += f" WHERE {where}"
 
-        sql += " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
+        if order == "asc":
+            sql += " ORDER BY timestamp ASC, id ASC LIMIT ? OFFSET ?"
+        else:
+            sql += " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
 
         try:
             _, found = self.db.read_query(sql, [*params, limit, offset])
@@ -378,6 +489,131 @@ class LogSession:
             )
 
         return CountResult(total=found[0][0])
+
+    def position_of_time(self, filter_text="", time_text="", order="desc"):
+        """Row position (0-based) where a time lies in the rows of a filter,
+        in the given order, so the screen can scroll there.
+
+        Newest first: the first row at or before the time (the position is
+        the number of matching rows that are newer).  Oldest first: the first
+        row at or after the time.  A time typed with less precision covers its
+        whole span ("10:30" = the minute: newest first lands on the newest row
+        of that minute, oldest first on the oldest).  With only a time (no
+        date) the date of the newest matching row is used.
+
+        Never raises; errors are plain-language ``error`` text.  The time is
+        bound as an SQL parameter.
+        """
+        if order not in ORDERS:
+            return PositionResult(
+                error="The row order is not valid. Use newest first or "
+                "oldest first."
+            )
+
+        try:
+            date, first, last = parse_jump_time(time_text)
+        except ValueError as exc:
+            return PositionResult(error=str(exc))
+
+        where, params, error, detail = self._compile(filter_text)
+
+        if error:
+            return PositionResult(error=error, detail=detail)
+
+        base = " WHERE " + where if where else ""
+
+        try:
+            if date is None:
+                glue = " AND " if where else " WHERE "
+                _, found = self.db.read_query(
+                    "SELECT MAX(timestamp) FROM logs" + base + glue
+                    + "timestamp GLOB '" + _DATE_GLOB + "'",
+                    params,
+                )
+                newest = found[0][0] if found else None
+
+                if not newest:
+                    return PositionResult(
+                        error="There are no rows with a date to jump to. "
+                        "Type the date too, e.g. 2026-12-02 10:30."
+                    )
+
+                date = str(newest)[:10]
+
+            target = f"{date} {last if order == 'desc' else first}"
+            glue = " AND " if where else " WHERE "
+
+            if order == "desc":
+                # newest first: rows without a time come last, not counted
+                sql = "SELECT COUNT(*) FROM logs" + base + glue + "timestamp > ?"
+            else:
+                # oldest first: rows without a time come first, counted
+                sql = (
+                    "SELECT COUNT(*) FROM logs" + base + glue
+                    + "(timestamp IS NULL OR timestamp < ?)"
+                )
+
+            _, found = self.db.read_query(sql, [*params, target])
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                return PositionResult(
+                    error="The jump was stopped. Try again.", detail=repr(exc)
+                )
+
+            return PositionResult(
+                error="The database could not find that time. Try again.",
+                detail=repr(exc),
+            )
+        except (sqlite3.Error, OverflowError) as exc:
+            return PositionResult(
+                error="The database could not find that time. Try again.",
+                detail=repr(exc),
+            )
+
+        return PositionResult(index=int(found[0][0]), target=target)
+
+    def position_of_row(self, filter_text="", order="desc", timestamp="", row_id=0):
+        """Row position (0-based) of one known row in the rows of a filter,
+        in the given order: the number of matching rows that come before it
+        (same sort as ``search``: time, then id).  Used to keep the same row
+        on screen when rows were added.  Never raises; ``error`` text
+        otherwise.  Rows without a time cannot be located (error)."""
+        if order not in ORDERS:
+            return PositionResult(error="The row order is not valid.")
+
+        try:
+            row_id = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            return PositionResult(error="The row is not valid.")
+
+        if not isinstance(timestamp, str) or not timestamp:
+            return PositionResult(error="That row has no time to locate it by.")
+
+        where, params, error, detail = self._compile(filter_text)
+
+        if error:
+            return PositionResult(error=error, detail=detail)
+
+        glue = " AND (" if where else " WHERE ("
+        base = " WHERE " + where if where else ""
+
+        if order == "desc":
+            cond = "timestamp > ? OR (timestamp = ? AND id > ?)"
+        else:
+            cond = "timestamp IS NULL OR timestamp < ? OR (timestamp = ? AND id < ?)"
+
+        try:
+            _, found = self.db.read_query(
+                "SELECT COUNT(*) FROM logs" + base + glue + cond + ")",
+                [*params, timestamp, timestamp, row_id],
+            )
+        except (sqlite3.Error, OverflowError) as exc:
+            return PositionResult(
+                error="The database could not find that row. Try again.",
+                detail=repr(exc),
+            )
+
+        return PositionResult(index=int(found[0][0]), target=timestamp)
 
     def interrupt_count(self):
         """Stop a count that is running (its result is ``cancelled``)."""

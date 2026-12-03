@@ -142,75 +142,55 @@ def start_folder(typed_folder, recent, home):
     return ""
 
 
+MAX_MESSAGE_CHARS = 2000
+"""Longest message text sent to the browser; the database keeps the full text."""
+
+
+def cap_text(text, limit=MAX_MESSAGE_CHARS):
+    """``text`` cut to ``limit`` characters with a trailing "…" when cut."""
+    if text is None or len(text) <= limit:
+        return text
+
+    return text[:limit] + "…"
+
+
 def grid_rows(rows):
-    """Rows for the grid: only what the four columns and the row id need."""
+    """Rows for the grid: only what the four columns and the row id need
+    (the message is capped, see ``MAX_MESSAGE_CHARS``)."""
     return [
         {
             "id": row["id"],
             "time": row["time"],
             "level": row["level"],
             "file": row["file"],
-            "message": row["message"],
+            "message": cap_text(row["message"]),
         }
         for row in rows
     ]
 
 
-PAGE_SIZES = (500, 1000, 5000)
-"""Page sizes offered under the grid (the session allows at most 5000)."""
+BLOCK_SIZE = 300
+"""Rows the grid asks for at once while scrolling (it keeps about 10 blocks)."""
 
-DEFAULT_PAGE_SIZE = 1000
-
-
-def last_page(total, size):
-    """Index of the last page (pages count from 0 = newest rows).  0 when
-    there are no rows or the total is not known yet."""
-    if not total or total <= 0 or size <= 0:
-        return 0
-
-    return (total - 1) // size
+MAX_CACHED_BLOCKS = 10
 
 
-def clamp_page(page, total, size):
-    """``page`` limited to 0 .. last page."""
-    return max(0, min(int(page), last_page(total, size)))
+def rows_text(total, filtered=False, counting=True):
+    """Text next to the grid: ``52,310 rows`` / ``12 matching rows``.
+    ``total`` is None while the count is still running (or, with
+    ``counting=False``, when it failed)."""
+    word = "matching rows" if filtered else "rows"
 
-
-def page_offset(page, size):
-    """Number of rows to skip for ``page``."""
-    return max(0, int(page)) * size
-
-
-def can_go_older(page, size, shown, total):
-    """Is there a page after this one?  With a known total it is exact;
-    while the count is still running a full page suggests there is more."""
     if total is None:
-        return shown >= size
+        return "counting..." if counting else "The row count is not available."
 
-    return page < last_page(total, size)
+    if total == 0:
+        return "No matching rows." if filtered else "No rows."
 
+    if total == 1:
+        return "1 matching row" if filtered else "1 row"
 
-def pager_text(page, size, shown, total, counting=True):
-    """Text under the grid, e.g. ``rows 1–1,000 of 52,310``.  ``total`` is
-    None while the count is still running (or, with ``counting=False``, when it
-    failed: the total is then left out)."""
-    if total is None:
-        of = "counting..." if counting else "?"
-    else:
-        of = f"{total:,}"
-
-    if shown <= 0:
-        if total == 0:
-            return "No rows."
-        return f"No rows on this page (of {of})."
-
-    first = page_offset(page, size) + 1
-    last = first + shown - 1
-
-    if total is not None and total == 1:
-        return "1 row."
-
-    return f"rows {first:,}–{last:,} of {of}"
+    return f"{total:,} {word}"
 
 
 def loaded_text(total, error_count, file_count=None):
