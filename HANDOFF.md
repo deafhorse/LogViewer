@@ -44,7 +44,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1984 passed + 11 skipped, about 57 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (2502 passed + 11 skipped, about 66 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -231,7 +231,7 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
    time-less INFO rows + one notice per file; JSON non-time values -> empty time + ` [time: ...]`;
    BOM/UTF-16 detection; insert never loses a batch; same file under another spelling = already
    open; tail only with a saved position, rotation -> from 0, partial last line buffered; year
-   from file mtime. Bench --no-trace 18.2 s (+3%). 3.2 and all of 3.3 DONE too; **NEXT: 3.8** (Phase 3 list).
+   from file mtime. Bench --no-trace 18.2 s (+3%). 3.2, all of 3.3 and 3.8 DONE too; **PAUSED for a roadmap review with the user.**
    Plan was:
    - **3.5a Speed + busy state.** Measure first: profile a 200k-line bench load (cProfile,
      report the top costs: reading/decoding, Auto Detect per line, regexes, timestamp
@@ -320,8 +320,11 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
        browser-checked; git log "3.3b3:"). Known limits: context by row id, so tail/reload
        rows (and other files' tail batches during a first load) can leave gaps; during a load
        every batch rebuilds a cached context set (~0.35 s near the cap). **3.3 complete.**
-       **NEXT: 3.8** (FTS5 fast text search - rare-word filters scan 1M rows in ~0.5-0.7 s
-       today; also re-profile ingest, the load budget is 17.2 -> ~18 s).
+       3.8 DONE 2026-12-03 (FTS5 pre-filter; git log "3.8:"): rare word on 1M rows ~0.5 ms;
+       index built in the background after a load (~27 s / 1M rows, +~200 MB DB). Not checked:
+       SQLite 3.46 (Debian), live tail in the browser. **PAUSED here by the user (2026-12-03)
+       to review the roadmap.** Next candidates: 3.8b ingest re-profile, 3.6, 3.7, 4b polish,
+       Phase 5.
        **3.3b plan (orchestrator defaults; shaped by the user feedback "nobody remembers filter
        syntax"):** a filter bar above the grid, all click-driven:
        - Level chips (one per level present, with counts; click toggles; default all on).
