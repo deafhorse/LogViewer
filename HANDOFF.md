@@ -391,6 +391,29 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
    3.6 saved settings (highlight rules, recent folders)
    3.7 export module: CSV with formula guard, JSON
    3.8 optional: SQLite FTS5 full-text search, `--debug` diagnostics
+       **3.8 plan (orchestrator, 2026-12-03):** FTS5 as a *pre-filter only* - results never
+       change, it only skips rows that cannot match.
+       - App/records mode only. External-content FTS5 table over `logs` (content='logs',
+         content_rowid='id') with the `trigram` tokenizer, case-insensitive (no
+         remove_diacritics). Needs SQLite >= 3.34 (Debian 13 has 3.46; venv 3.53); if trigram
+         is missing, no index and everything works as today.
+       - Built in the background *after* a load finishes (status "Indexing for fast search..."),
+         in id chunks so it can be cancelled and never blocks searches; new rows (later loads,
+         tail) are indexed in the same way afterwards. The session remembers up to which id the
+         index is complete. Load time itself must not grow (budget).
+       - Use: for a filter term that is an ASCII text needle with a literal run of >= 3
+         characters (bare word or message/any-column substring), candidates =
+         `id IN (SELECT rowid FROM fts WHERE fts MATCH ?) OR id > indexed_upto`, and the exact
+         3.3a condition is still applied on top. Non-ASCII needles, needles shorter than 3
+         literal characters, `!=`/NOT terms and OR branches without a usable needle -> no
+         pre-filter for that part (correct, just not faster). Bare words also match time/level/
+         source: index those columns too, or only use the pre-filter for message-only terms -
+         builder decides, results must be identical.
+       - Proof: the SQL-vs-Python agreement tests run with and without the index and must give
+         the same rows; search/count/position_of_*/context unchanged; bench: rare-word filter on
+         1M rows from ~0.5-0.7 s to < 50 ms; load time unchanged; report index build time and
+         DB size growth.
+       - Later (separate step 3.8b): re-profile ingest (load 17.2 -> ~18 s over 3.5b-3.3a).
    **Order after 4a (revised 2026-12-03 for the user goals above):** 3.4 (paging, indexes,
    benchmark baseline), 3.5 (ingest robustness), 3.2, 3.3 + the new filter features (quick
    filters, saved and combined filters, context lines), 3.8 FTS5 (fast text search on big
