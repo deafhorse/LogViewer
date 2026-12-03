@@ -2,14 +2,39 @@
 
 ## 0. Current state (update after every finished task)
 
-**START HERE (2026-12-03): Phase 4a DONE.** Milestone passed: the user tried the app briefly
-(no big log at hand) and said "go on developing" while away -> **full-auto mode**, roadmap order
-kept. User feedback: the "Browse..." dialog feels odd - it does not open the system Explorer.
--> next step 4a.1 (below). A real Explorer dialog needs a recorded decision changed (see
-"Open decisions") - waits for the user. Moved to the new PC (D:\claude_code\LogViewer Project, Python 3.15.2 venv, Git
-2.56.1); working tree clean after the Step B commit + this HANDOFF update.
-Known limits of the skeleton: newest 10000 rows only (paging = 3.4), no NOT in filters (3.3),
-no live tail, no saved filters; big files not yet measured; not run on Linux / Python 3.13.
+**START HERE (2026-12-03, end of the full-auto run): PAUSED by the user for a roadmap review.
+Do not start a new step until the user picks a direction (options below).** Working tree clean
+at `8a2f901`; 2502 tests pass, 11 skipped (~66 s).
+
+**Session summary 2026-12-03 (all committed, each step: plan here -> build -> tests ->
+independent review -> browser check -> full suite -> commit; details per step in the open
+list below and in `git log`):**
+| Step | Commit | What the user gets |
+|---|---|---|
+| 4a.1 | 0f049fd | Explorer-like Browse dialog (in-app) |
+| 3.4 | 4728465 | WAL storage, read-only search/count connections, true counts (no 10 000 cap) |
+| 3.4b | 8935106 | scroll the whole result (virtual scrolling), newest first default, order toggle, Top/Bottom, Jump to time |
+| 3.5a | bbad86b | faster loading (1M lines ~10 s load alone), progress in every tab, Cancel |
+| 3.5b | fabe33e | bad lines never abort a file, BOM/UTF-16, no duplicates, tail/rotation, year from file date |
+| 3.2 | d96acf6 | line numbers, stack traces/SIP dumps joined to their record, JSON extras, epoch times |
+| 3.3a | 8f8d198 | filter language: NOT, implicit AND, unquoted IP:port, level>=, Unicode, clear errors |
+| 3.3b1 | da68fc1 | click filters: level/file chips, From/To + Last 15 min/1 h/24 h, right-click Show only/Hide, Active filter line |
+| 3.3b2 | 4f98363 | saved filters (chips, AND/OR/NOT), history of typed filters, filters.json |
+| 3.3b3 | b453683 | context entries around matches (0/2/5/10), right-click "Show in context" |
+| 3.8 | 6b16720 | FTS5 trigram pre-filter: rare word on 1M rows ~0.5 ms (was ~0.6 s) |
+Numbers (1M lines, `tools\bench.py --no-trace`): load ~17.6-18.6 s (budget note: was 17.2 s
+before 3.5b); filters 1-50 ms; index build ~27 s in the background after a load.
+Also: CLAUDE.md now says Opus orchestrates and **all sub-agents use Haiku** (user decision;
+memory note too). Leftover bench folders in %TEMP% deleted with the user's OK; bench data from
+this run lives only in the session scratchpad.
+
+**Directions offered to the user (pick one):** A) user tries the app on real logs first and
+reorders the roadmap (recommended); B) 4b UI polish (top area is crowded; history shows texts
+not saved names); C) Phase 5 daily-use features - highlights, bookmarks, detail pane first;
+D) housekeeping - 3.8b ingest re-profile, 3.6 saved settings, 3.7 export.
+**Open user decisions:** real OS file dialog vs in-app (default in-app); Debian test machine
+(SQLite 3.46 / Python 3.13 untested); keep or retire the Tk app (end of Phase 5).
+How the user starts it: `.venv\Scripts\python -m logview` (opens http://127.0.0.1:8080).
 
 **Version / state (2026-12-02):** Phase 2 done - all non-UI logic of `logp.py` now lives in
 `logview/` (layout: section 3) with **identical behaviour, bugs included**. Proved by the
