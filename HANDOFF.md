@@ -1,4 +1,4 @@
-# logp - handoff
+﻿# logp - handoff
 
 ## 0. Current state (update after every finished task)
 
@@ -44,7 +44,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1467 passed + 11 skipped, about 40 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1743 passed + 11 skipped, about 41 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -231,7 +231,7 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
    time-less INFO rows + one notice per file; JSON non-time values -> empty time + ` [time: ...]`;
    BOM/UTF-16 detection; insert never loses a batch; same file under another spelling = already
    open; tail only with a saved position, rotation -> from 0, partial last line buffered; year
-   from file mtime. Bench --no-trace 18.2 s (+3%). 3.2 DONE too; **NEXT: 3.3** (Phase 3 list).
+   from file mtime. Bench --no-trace 18.2 s (+3%). 3.2 and 3.3a DONE too; **NEXT: 3.3b1** (Phase 3 list).
    Plan was:
    - **3.5a Speed + busy state.** Measure first: profile a 200k-line bench load (cProfile,
      report the top costs: reading/decoding, Auto Detect per line, regexes, timestamp
@@ -245,11 +245,11 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
      the next load; the partially loaded file is marked as such; no saved position for
      unfinished files).
    - **3.5b Correctness:** **one bad line must never abort a file** (found in 3.5a: a line
-     starting with `ſ` + `ep  2 10:15:03 ...` matches the case-insensitive syslog regex and
-     `_MONTH_NUMBER["ſep"]` raises KeyError -> whole file fails; pre-existing in logp.py too ->
+     starting with `Å¿` + `ep  2 10:15:03 ...` matches the case-insensitive syslog regex and
+     `_MONTH_NUMBER["Å¿ep"]` raises KeyError -> whole file fails; pre-existing in logp.py too ->
      split the dual-run expectation): catch per-line parser errors, store the line as an INFO
      row without time, count them, report "N lines could not be read" once per file. Known
-     crash inputs (3.5a review, all pre-existing): `ſep` in syslog/text/Asterisk/JSON times
+     crash inputs (3.5a review, all pre-existing): `Å¿ep` in syslog/text/Asterisk/JSON times
      (fix: `_MONTH_NUMBER.get`); JSON values SQLite cannot store abort the whole *batch*
      (`{"time": {"a":1}}` / `[1]` ProgrammingError, `{"time": 99999999999999999999}`
      OverflowError, `{"msg": "\ud800"}` UnicodeEncodeError) -> keep timestamp only if str /
@@ -273,7 +273,7 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
        line without time stays findable by level). Known limits: tooltip shows line breaks as
        spaces (detail pane, Phase 5); a continuation arriving in a later tail read becomes
        its own row; live tail thread only tested via single polls.
-       **NEXT: 3.3** (filter language + quick/saved/combined filters, context lines).
+       3.3 then split into 3.3a/3.3b (below).
        **Plan (2026-12-03, orchestrator defaults, full-auto):**
        - Switch: like `fast`, the new record behaviour is on only via `LogSession.for_app()`
          (`records=True` passed down to Database/Ingest); default off keeps logp.py
@@ -306,6 +306,10 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
        `crit:`, `emerg:`, `alert:` recognised as levels
        **Split (2026-12-03): 3.3a filter language (core), 3.3b quick / saved / combined
        filters, history and context lines (UI + storage of saved filters).**
+       **3.3a DONE 2026-12-03 (reviewed, browser-checked; git log "3.3a:").** Load time
+       budget nearly used: 1M lines 17.2 -> 18.6 s over 3.5b/3.2/3.3a (each within +10%) -
+       before adding more per-row work, profile ingest again (candidate: a perf pass with
+       3.8). **NEXT: 3.3b1.**
        **3.3b plan (orchestrator defaults; shaped by the user feedback "nobody remembers filter
        syntax"):** a filter bar above the grid, all click-driven:
        - Level chips (one per level present, with counts; click toggles; default all on).
@@ -482,7 +486,7 @@ UI: LineGraph 817, ParserDialog 2028, LogP 2129 (~1400-line god object), main 35
 - B12 Filter: values with `:` must be quoted (`192.0.2.10:5060`, `10:15:03`, `sip:*@` fail
   or misparse); unterminated quote silently searches for the quote char; lone `AND`/`)`
   become search words; `NOT` unsupported; SQL LIKE is ASCII-only case-insensitive while
-  `matches()` is Unicode (`MÜLLER`).
+  `matches()` is Unicode (`MÃœLLER`).
 - B13 Sorting: `ORDER BY timestamp` is text order, so `T` vs space separators and mixed
   formats misorder.
 - B14 `SourceManager.add` (1858-1872) re-loads a source that is already listed -> doubled rows
