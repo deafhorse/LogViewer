@@ -210,6 +210,25 @@ silently - each changed expectation is named in the commit message.
    the browser. Needs a check of NiceGUI 4.1 support for a server-side datasource (JS
    `getRows` -> server event -> rows back); if impossible without new packages, stop and
    report.
+0e. **3.5 Ingest, split in two steps (planned 2026-12-03, after 3.4b):**
+   - **3.5a Speed + busy state.** Measure first: profile a 200k-line bench load (cProfile,
+     report the top costs: reading/decoding, Auto Detect per line, regexes, timestamp
+     normalisation, executemany/commit). Then fix what dominates, e.g. detect the format once
+     per file from the first lines instead of per line where safe (keep per-line fallback for
+     mixed files - behaviour must stay identical, prove with the existing parser tests), larger
+     insert batches inside one transaction, pre-compiled regexes, avoid per-row allocations.
+     Target: 1M lines in well under 30 s on this PC (baseline 45-77 s). Also add a session-wide
+     "loading" state (ingest busy flag + progress: files done / total, rows so far) so every
+     tab throttles and shows progress, and a working **Cancel** button (cancel flag cleared for
+     the next load; the partially loaded file is marked as such; no saved position for
+     unfinished files).
+   - **3.5b Correctness:** no duplicate rows when the same file is opened again or on reload
+     (B1, B14); `LogSession.close` waits for worker threads; partial last line kept in a
+     buffer until its newline arrives (for tail later); BOM / encoding detection (UTF-8 with
+     BOM, UTF-16 LE/BE BOM, fallback with replacement characters - never crash) (B10, B11);
+     rotation detection (file got smaller -> start from 0); year for year-less dates from the
+     file's modification time instead of "today"; tail toggle off/on cannot start two
+     threads. Each with tests on synthetic files. Independent review for both steps.
 1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
    3.1 DONE (see above)
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10);
