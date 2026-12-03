@@ -33,7 +33,7 @@ from nicegui import Client, background_tasks, run, ui
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES
-from logview.ui import chips, filter_logic, logic
+from logview.ui import chips, filter_logic, logic, native_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
 from logview.ui.folder_browser import FolderBrowser
@@ -846,7 +846,9 @@ class MainPage:
         self.log_grid.jump_to(result.index, result.target)
         self.set_note(f"Jumped to {result.target}.")
 
-    async def browse_clicked(self, _event=None):
+    async def dialog_start_folder(self):
+        """Where a native picker or the in-app dialog starts: the folder of
+        the typed path if it exists, else the newest recent folder, else Home."""
         kind, path = await run.io_bound(logic.classify_path, self.path_input.value)
         start = path
 
@@ -855,15 +857,52 @@ class MainPage:
         elif kind != "folder":
             start = ""
 
-        start = await run.io_bound(
+        return await run.io_bound(
             logic.start_folder, start, logic.recent_folders(), str(Path.home())
         )
 
+    async def browse_clicked(self, _event=None):
+        start = await self.dialog_start_folder()
         chosen = await FolderBrowser().pick(start)
 
         if chosen:
             self.path_input.set_value(chosen)
             await self.open_path()  # same checks as the Open button
+
+    async def open_files_clicked(self, _event=None):
+        """Native "Open Files..." - selected files load into this workspace."""
+        start = await self.dialog_start_folder()
+        result = await run.io_bound(native_dialog.pick_files, start)
+
+        if result.cancelled:
+            return
+
+        if result.unavailable:
+            await self.browse_clicked()  # seamless in-app fallback
+            return
+
+        files = list(result.paths)
+
+        if files:
+            logic.add_recent_folder(str(Path(files[0]).parent))
+            self.start_load(files)
+
+    async def open_folder_clicked(self, _event=None):
+        """Native "Open Folder..." - the folder goes through the same checks
+        as a typed path (drive refusal, the 2,000-file question, the cap)."""
+        start = await self.dialog_start_folder()
+        result = await run.io_bound(native_dialog.pick_folder, start)
+
+        if result.cancelled:
+            return
+
+        if result.unavailable:
+            await self.browse_clicked()  # seamless in-app fallback
+            return
+
+        if result.path:
+            self.path_input.set_value(result.path)
+            await self.open_folder_path(result.path)
 
     async def open_path(self, _event=None):
         kind, path = await run.io_bound(logic.classify_path, self.path_input.value)
@@ -883,6 +922,11 @@ class MainPage:
             self.start_load([path])
             return
 
+        await self.open_folder_path(path)
+
+    async def open_folder_path(self, path):
+        """Load a folder after the same safety checks everywhere (typed path,
+        in-app browser, native folder picker)."""
         if await run.io_bound(logic.is_root_path, path):
             self.set_status(
                 f"{path} is a whole drive (or the top of the file system) - "

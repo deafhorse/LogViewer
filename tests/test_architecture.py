@@ -12,8 +12,11 @@ core but not the user interface.
     logview.core      <- standard library + logview.core only
     logview.services  <- standard library + logview.core + logview.services
     logview.ui        <- anything, except logp (the old script) and tkinter
+                         (tkinter only in the isolated native-dialog adapter)
 
-Nothing in the package may import ``logp`` or ``tkinter``.
+Nothing in the package may import ``logp``.  ``tkinter`` is allowed in exactly
+one place - the native-dialog adapter ``logview.ui.native_dialog`` (ADR-0002);
+it stays forbidden in ``core``, ``services`` and every other ``ui`` module.
 
 The check is static: every ``.py`` file is parsed with ``ast`` and its import
 statements are collected; no module is actually imported or run.
@@ -29,6 +32,9 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_DIR = ROOT / "logview"
 
 FORBIDDEN_EVERYWHERE = ("logp", "tkinter")
+
+TKINTER_ALLOWED = {"logview.ui.native_dialog"}
+"""The single isolated adapter allowed to import tkinter (ADR-0002)."""
 
 ALLOWED_PREFIXES = {
     "core": ("logview.core",),
@@ -87,7 +93,14 @@ def violations(source, module, is_package=False):
             continue
         seen.add(name)
         if top in FORBIDDEN_EVERYWHERE:
-            bad.append((name, f"{top} is forbidden anywhere in logview"))
+            if top == "tkinter" and module in TKINTER_ALLOWED:
+                continue
+            if top == "tkinter":
+                bad.append(
+                    (name, "tkinter is allowed only in logview.ui.native_dialog")
+                )
+            else:
+                bad.append((name, f"{top} is forbidden anywhere in logview"))
             continue
         if allowed is None or top in sys.stdlib_module_names:
             continue
@@ -139,3 +152,27 @@ def test_checker_catches_violations():
 
     # a clean core file passes (stdlib + relative core import)
     assert not violations("import os\nfrom .paths import COMPRESSED\n", "logview.core.demo")
+
+
+def test_tkinter_only_in_the_native_dialog_adapter():
+    """ADR-0002: the adapter may import tkinter; nobody else may."""
+    adapter = PACKAGE_DIR / "ui" / "native_dialog.py"
+    assert adapter.is_file(), "the isolated native-dialog adapter is missing"
+    source = adapter.read_text(encoding="utf-8")
+    assert "tkinter" in source  # the Windows provider really uses it
+    assert not violations(source, "logview.ui.native_dialog")
+
+    for module in (
+        "logview.core.demo",
+        "logview.services.demo",
+        "logview.ui.main_page",
+        "logview.ui.toolbar",
+    ):
+        assert violations("import tkinter\n", module), module
+
+    assert violations("from tkinter import filedialog\n", "logview.ui.main_page")
+
+    # other ui modules may use the adapter without gaining tkinter access
+    assert not violations(
+        "from logview.ui import native_dialog\n", "logview.ui.main_page"
+    )

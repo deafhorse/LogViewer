@@ -29,7 +29,7 @@ from nicegui.testing.user import User  # noqa: E402
 
 from logview.services.events import Event, EventHub  # noqa: E402
 from logview.services.session import LogSession  # noqa: E402
-from logview.ui import logic  # noqa: E402
+from logview.ui import logic, native_dialog  # noqa: E402
 from logview.ui.main_page import register_pages  # noqa: E402
 
 DATA = Path(__file__).resolve().parent / "data"
@@ -1239,3 +1239,132 @@ async def _shell_scenario(app_dir):
 
 def test_four_zone_shell_and_toggles(tmp_path):
     asyncio.run(_shell_scenario(tmp_path / "app"))
+
+
+# ---- native OS dialogs and the in-app fallback (4b, ADR-0002) --------------
+
+
+class FakeNativePicker:
+    """A provider that never opens a window; each call returns what we set."""
+
+    def __init__(self):
+        self.files = native_dialog.DialogResult.cancel()
+        self.folder = native_dialog.DialogResult.cancel()
+        self.calls = []
+
+    def pick_files(self, initial_dir=None, title="Open Log Files"):
+        self.calls.append(("files", initial_dir, title))
+        return self.files
+
+    def pick_folder(self, initial_dir=None, title="Open Log Folder"):
+        self.calls.append(("folder", initial_dir, title))
+        return self.folder
+
+    def pick_save_path(
+        self, initial_dir=None, default_name="", filetypes=None, title="Export Logs"
+    ):
+        self.calls.append(("save", initial_dir, default_name, filetypes, title))
+        return native_dialog.DialogResult.cancel()
+
+
+async def _close_open_dialog(user):
+    """Click the newest "Cancel" button (the folder dialog's own)."""
+    from nicegui import events as nicegui_events
+
+    with user.client:
+        cancel = max(
+            (b for b in ElementFilter(kind=ui.button) if b.text == "Cancel"),
+            key=lambda b: b.id,
+        )
+
+    for listener in list(cancel._event_listeners.values()):
+        if listener.type == "click":
+            with user.client:
+                nicegui_events.handle_event(
+                    listener.handler,
+                    nicegui_events.GenericEventArguments(
+                        sender=cancel, client=user.client, args=None
+                    ),
+                )
+
+    await asyncio.sleep(0.3)
+
+
+async def _native_dialogs_scenario(app_dir, logs_dir):
+    fake = FakeNativePicker()
+    saved_recent = logic.recent_folders()
+    logic._recent_folders[:] = []
+    native_dialog.set_provider(fake)
+
+    try:
+        async with simulated_app(app_dir) as (user, hub, session):
+            await user.open("/")
+            lg = next(iter(user.find(marker="grid").elements)).log_grid
+            lg._js = lambda call: None
+            alpha = str(logs_dir / "alpha.log")
+            beta = str(logs_dir / "beta.log")
+            ready = label_text(user, "status")
+
+            # Cancel does nothing at all: no load, no note, no dialog.
+            fake.files = native_dialog.DialogResult.cancel()
+            user.find(marker="open-files").click()
+            await asyncio.sleep(0.3)
+            assert session.ingest.sources == []
+            assert label_text(user, "status") == ready
+            assert label_text(user, "count") == ""
+            assert not present(user, "fb-table")
+
+            fake.folder = native_dialog.DialogResult.cancel()
+            user.find(marker="open-folder").click()
+            await asyncio.sleep(0.3)
+            assert session.ingest.sources == []
+            assert label_text(user, "status") == ready
+            assert not present(user, "fb-table")
+
+            # Open Files...: both selected synthetic files load.
+            fake.files = native_dialog.DialogResult.picked([alpha, beta])
+            user.find(marker="open-files").click()
+            assert await wait_for(lambda: len(session.ingest.sources) == 2)
+            assert await wait_for(lambda: label_text(user, "rows-label") == "22 rows")
+            assert {Path(p).name for p in session.ingest.sources} == {
+                "alpha.log",
+                "beta.log",
+            }
+            assert logic.recent_folders()[0] == str(logs_dir)
+            assert fake.calls[-1][0] == "files"
+
+            user.find(marker="clear").click()
+            assert await wait_for(lambda: session.ingest.sources == [])
+            assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+
+            # Open Folder...: the folder is loaded and remembered.
+            fake.folder = native_dialog.DialogResult.picked([str(logs_dir)])
+            user.find(marker="open-folder").click()
+            assert await wait_for(lambda: len(session.ingest.sources) == 2)
+            assert await wait_for(lambda: label_text(user, "rows-label") == "22 rows")
+            assert logic.recent_folders()[0] == str(logs_dir)
+            assert fake.calls[-1][0] == "folder"
+            assert fake.calls[-1][1] == str(logs_dir)  # starts in the right folder
+
+            user.find(marker="clear").click()
+            assert await wait_for(lambda: session.ingest.sources == [])
+
+            # No native picker here: the in-app Explorer opens by itself.
+            fake.folder = native_dialog.DialogResult.not_available("no picker")
+            user.find(marker="open-folder").click()
+            await user.should_see(marker="fb-table")
+            await user.should_see(marker="fb-address")
+            await _close_open_dialog(user)
+            assert not present(user, "fb-table")
+            assert session.ingest.sources == []  # the dialog was only cancelled
+    finally:
+        native_dialog.reset_provider()
+        logic._recent_folders[:] = saved_recent
+
+
+def test_native_open_and_in_app_fallback(tmp_path):
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    shutil.copyfile(DATA / "asterisk.log", logs_dir / "alpha.log")
+    shutil.copyfile(DATA / "asterisk.log", logs_dir / "beta.log")
+    asyncio.run(_native_dialogs_scenario(tmp_path / "app", logs_dir))

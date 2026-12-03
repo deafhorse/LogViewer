@@ -45,9 +45,21 @@ class TopToolbar:
                     .on("keydown.enter", page.open_path)
                     .mark("path")
                 )
+                ui.button(
+                    "Open Files...", on_click=page.open_files_clicked
+                ).props("dense").mark("open-files").tooltip(
+                    "Pick one or more files in the operating system's own window"
+                )
+                ui.button(
+                    "Open Folder...", on_click=page.open_folder_clicked
+                ).props("dense").mark("open-folder").tooltip(
+                    "Pick a folder in the operating system's own window"
+                )
                 ui.button("Browse...", on_click=page.browse_clicked).props(
                     "dense"
-                ).mark("browse")
+                ).mark("browse").tooltip(
+                    "Use the built-in file and folder picker instead"
+                )
                 self.parser_select = ui.select(
                     page.session.parsers.names(),
                     value=DEFAULT_PARSER,
