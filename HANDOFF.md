@@ -37,7 +37,8 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
 - Auto Detect per line: JSON -> Asterisk -> Syslog -> Text. Registry order: Auto Detect,
   Text, JSON, Asterisk, Syslog.
 - `text.LOG_RE` is still the OLD logp.py regex, kept only for plugins; built-ins don't use it.
-- Needs Python 3.11+ (atomic regex groups); `.venv` has 3.15.
+- Needs Python 3.11+ (atomic regex groups); target minimum is 3.13 (Debian stable, see user
+  goals); `.venv` has 3.15.2.
 - Still open (not in 3.1): stack-trace / SIP-dump continuation lines stay separate INFO rows
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
@@ -60,6 +61,21 @@ behaviour on logview only; keep the old expectation for logp.py. Never edit expe
 silently - each changed expectation is named in the commit message.
 
 **Setup:** `py -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt`.
+
+**User goals (2026-12-03, binding for all later steps):**
+- **Robust and no lag with big logs.** Rows live in SQLite, never all in memory or in the
+  browser; the grid pages from the database; loading runs in the background and the screen
+  stays usable. Targets (check with a generated synthetic benchmark, not committed):
+  1 million lines load without freezing the page; a filter shows its first page in under 1 s;
+  app memory does not grow with file size. Measure a baseline first (with 3.4), then tune.
+- **Good filtering** (ideas from LogViewPlus, own implementation): quick filters (level
+  check boxes, time range from/to, file, text or regex), saved named filters, **combine filters**
+  (AND / OR / NOT of saved filters), filter history, show N context lines around a match,
+  several files merged into one timeline (sorted by time, file column shows the source).
+- **Runs on Debian stable too** (Debian 13, Python 3.13): minimum Python is **3.13**; no
+  language features newer than 3.13; no Windows-only code without a Linux path (drive letters
+  only on Windows, `/` and home on Linux; `pathlib` everywhere); file names are case-sensitive
+  on Linux. Development stays on Windows / Python 3.15 (`.venv`, rebuilt 2026-12-03).
 
 **Open list (in order):** (target architecture: section 3)
 0. **NEXT: Phase 4a - NiceGUI walking skeleton** (user decision 2026-12-03: before the rest of
@@ -95,10 +111,11 @@ silently - each changed expectation is named in the commit message.
      ("loading", "error in file X", "done, N rows") into a thread-safe queue. **One queue per
      open browser tab** (so a second tab does not steal events); a `ui.timer` (0.2 s) per tab
      drains it and updates status line + grid.
-   - `logview/services/browse.py`: list a folder (folders first, then files; drive letters at
-     the top), folder -> file list (same rule as logp.py: all files, recursive), plain-language
+   - `logview/services/browse.py`: list a folder (folders first, then files; roots at the top:
+     drive letters on Windows, `/` and the home folder on Linux), folder -> file list (same rule as logp.py: all files, recursive), plain-language
      errors for "not found" / "access denied".
-   - `logview/services/session.py`: option to empty the DB at start; `search(filter)` that
+   - `logview/services/session.py`: option to empty the DB at start; `search(filter, offset=0,
+     limit=...)` (paging-ready signature; the skeleton still uses the 10000-row cap) that
      returns grid rows or a plain-language error, e.g. "The filter could not be read: an
      operator at the end has nothing after it. Example: level=ERROR AND source=*asterisk*".
    - **Own database file `logview.db`** (same folder `~/.local/share/logp/`), so emptying it
@@ -127,7 +144,10 @@ silently - each changed expectation is named in the commit message.
    3.6 saved settings (highlight rules, recent folders)
    3.7 export module: CSV with formula guard, JSON
    3.8 optional: SQLite FTS5 full-text search, `--debug` diagnostics
-   Suggested order after 4a (each visible in the app): 3.2, 3.5, 3.4, 3.3, then 3.6-3.8.
+   **Order after 4a (revised 2026-12-03 for the user goals above):** 3.4 (paging, indexes,
+   benchmark baseline), 3.5 (ingest robustness), 3.2, 3.3 + the new filter features (quick
+   filters, saved and combined filters, context lines), 3.8 FTS5 (fast text search on big
+   files), then 3.6, 3.7.
 2. Phase 4 - rest of the shell after 4a: paging in the grid (with 3.4), cancel button for a
    running load (with 3.5), layout polish.
 3. Phase 5 - Port features: highlights, chart (ECharts), SQL tab (read-only, row cap),
@@ -138,6 +158,9 @@ silently - each changed expectation is named in the commit message.
 - DECIDED 2026-12-03: browser tab (not native window) - can switch later.
 - DECIDED 2026-12-03: empty the database at every start of the new app.
 - DEFAULT (not yet confirmed): the new app uses its own `logview.db` (see item 0).
+- DEFAULT (2026-12-03): Debian check = a second venv on Python 3.13 on Windows (catches
+  language-version problems only); a real Debian run (WSL, VM or the user's own Debian PC)
+  at the Phase 4a milestone. OPEN: which of these the user wants for the real run.
 - OPEN: keep the Tk version working, or retire it once the NiceGUI version is equal?
   (Not needed before Phase 5 ends - ask the user then.)
 
