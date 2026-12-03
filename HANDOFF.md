@@ -44,7 +44,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1743 passed + 11 skipped, about 41 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1895 passed + 11 skipped, about 46 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -231,7 +231,7 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
    time-less INFO rows + one notice per file; JSON non-time values -> empty time + ` [time: ...]`;
    BOM/UTF-16 detection; insert never loses a batch; same file under another spelling = already
    open; tail only with a saved position, rotation -> from 0, partial last line buffered; year
-   from file mtime. Bench --no-trace 18.2 s (+3%). 3.2 and 3.3a DONE too; **NEXT: 3.3b1** (Phase 3 list).
+   from file mtime. Bench --no-trace 18.2 s (+3%). 3.2, 3.3a, 3.3b1 DONE too; **NEXT: 3.3b2** (Phase 3 list).
    Plan was:
    - **3.5a Speed + busy state.** Measure first: profile a 200k-line bench load (cProfile,
      report the top costs: reading/decoding, Auto Detect per line, regexes, timestamp
@@ -309,7 +309,11 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
        **3.3a DONE 2026-12-03 (reviewed, browser-checked; git log "3.3a:").** Load time
        budget nearly used: 1M lines 17.2 -> 18.6 s over 3.5b/3.2/3.3a (each within +10%) -
        before adding more per-row work, profile ingest again (candidate: a perf pass with
-       3.8). **NEXT: 3.3b1.**
+       3.8). 3.3b1 DONE 2026-12-03 (reviewed, browser-checked; git log "3.3b1:").
+       Known limits 3.3b1: facet counts cover all data (not the active filter); times
+       stored without ms or with `T` (plugins) compare as text; a level/file name with
+       `*`/`?` gets a disabled chip; >~190 hidden files in hide mode hits the 200-condition
+       cap (Show only avoids it). **NEXT: 3.3b2** (saved filters + history).
        **3.3b plan (orchestrator defaults; shaped by the user feedback "nobody remembers filter
        syntax"):** a filter bar above the grid, all click-driven:
        - Level chips (one per level present, with counts; click toggles; default all on).
