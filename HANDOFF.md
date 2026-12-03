@@ -2,13 +2,13 @@
 
 ## 0. Current state (update after every finished task)
 
-**START HERE (2026-12-03): project paused for a move to another computer.**
-Last commit before the move: see `git log -1`. Working tree was clean. No step is half done:
-Phase 3.1 is finished and committed; Phase 4a (NiceGUI skeleton) is planned (open list item 0,
-full plan there) but **nothing of it is built**. The earlier parallel sessions ("lanes") do not
-exist on the new machine - this file is the only source of truth.
-On the new computer: follow section 4 (setup + full-auto rules), run the tests, then continue
-with open list item 0.
+**START HERE (2026-12-03): Phase 4a DONE - MILESTONE: waiting for the user** to try the app
+on their own logs (`.venv\Scripts\python -m logview`, opens http://127.0.0.1:8080) and to
+confirm or reorder the roadmap (open list item 1; user asked about saved filters - they are
+in 3.3/3.6). Moved to the new PC (D:\claude_code\LogViewer Project, Python 3.15.2 venv, Git
+2.56.1); working tree clean after the Step B commit + this HANDOFF update.
+Known limits of the skeleton: newest 10000 rows only (paging = 3.4), no NOT in filters (3.3),
+no live tail, no saved filters; big files not yet measured; not run on Linux / Python 3.13.
 
 **Version / state (2026-12-02):** Phase 2 done - all non-UI logic of `logp.py` now lives in
 `logview/` (layout: section 3) with **identical behaviour, bugs included**. Proved by the
@@ -43,7 +43,7 @@ stays untouched as the reference until the NiceGUI version replaces it. It does 
   without time (multi-line, with 3.2); syslog words `err:`/`crit:`/`emerg:`/`alert:` are not
   levels; WARN vs WARNING not unified (3.3).
 
-**How to verify:** `.venv\Scripts\python -m pytest -q` (1144 tests, about 14 s, all must pass).
+**How to verify:** `.venv\Scripts\python -m pytest -q` (1171 tests, about 17 s, all must pass).
 `tests/test_parsers_phase3.py` holds the logview-only tests for 3.1.
 `tests/conftest.py` redirects HOME/USERPROFILE to a temp folder before importing `logp`
 (import creates `~/.local/share/logp`). Compressed fixtures are built at test time from
@@ -113,8 +113,17 @@ silently - each changed expectation is named in the commit message.
    (sources + new search); never mix UI callbacks with `ingest_callbacks()` (`schedule` runs
    on the worker thread); create the session so a second start shows the "already running"
    message instead of a traceback.
-   **Step B NEXT:** the UI (`ui/app.py`, `ui/main_page.py`, `ui/folder_browser.py`,
-   `logview/__main__.py`), smoke test, look at it in the browser.
+   **Step B DONE (2026-12-03):** `logview/__main__.py`, `ui/app.py` (127.0.0.1 only, plain
+   "already running" / "port in use" messages), `ui/main_page.py` (Open adds files and skips
+   ones already open, Clear all, filter, AG Grid with level colours + hover for full message,
+   status/count line, per-tab queue + 0.2 s timer, `run.io_bound` for search/browse; drives
+   refused, >2000 files asks, >20000 refused), `ui/folder_browser.py`, `ui/logic.py` (pure
+   helpers), `.claude/launch.json` (preview "logview"). Tests: `test_ui_logic.py`,
+   `test_ui_smoke.py` (NiceGUI simulated user inside `asyncio.run`; pytest-asyncio not
+   installed). Checked in the built-in browser with `tests/data`: load, merge, filter, bad
+   filter, browse dialog, clear all, colours, tooltip, console clean. NOT checked: two tabs at
+   once, big files, port-busy start end to end, dark mode, Ctrl+C shutdown, Linux.
+   Lesson: the smoke test does not run grid JavaScript - always check the browser console.
    **Detailed design (planned 2026-12-03):**
    - `logview/ui/app.py`: starts the server (`--port`, default 8080; `--no-browser` for
      previews), creates the single `LogSession` on startup, `close()` on shutdown.
