@@ -192,6 +192,20 @@ silently - each changed expectation is named in the commit message.
      (ingest speed itself is 3.5). Not in 3.4: chart counts (with the chart, Phase 5), SQL
      tab (Phase 5).
    - Independent review (storage/SQL).
+0d. **3.4b Scroll the whole result (planned 2026-12-03, after 3.4; user request):** users like
+   to "load the whole file and scroll" (LogViewPlus does, then gets slow/hogs memory). Do it
+   with **virtual scrolling**: AG Grid infinite row model; the scrollbar spans all N matching
+   rows; the browser only holds the visible block plus a small cache (e.g. blocks of 200-500
+   rows, max ~10 blocks); blocks are fetched from SQLite on demand via `search(offset, limit)`
+   (off the event loop). Replaces the pager buttons. Extras: "Jump to time" (find the row
+   position of the first row at/before a given time with a COUNT on the indexed timestamp,
+   then scroll there), Top / Bottom buttons. Filter change -> scroll to top, new row count.
+   New rows during a load: keep the user's scroll position; refresh N.
+   **DECIDED (user 2026-12-03): newest at top by default**, one-click toggle to oldest-first
+   (file order). Memory must stay flat for any file size; check with the 1M benchmark data in
+   the browser. Needs a check of NiceGUI 4.1 support for a server-side datasource (JS
+   `getRows` -> server event -> rows back); if impossible without new packages, stop and
+   report.
 1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
    3.1 DONE (see above)
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10);
