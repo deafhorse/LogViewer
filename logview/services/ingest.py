@@ -19,12 +19,30 @@ run them on its UI thread.
 import os
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
+from itertools import islice
+from time import monotonic as _monotonic
 
 from logview.core.paths import COMPRESSED
 from logview.core.readers import SourceReader
 
-BATCH_SIZE = 5000
+BATCH_SIZE = 10000
 """Rows collected before they are written to the database during a load."""
+
+FLUSH_SECONDS = 0.5
+"""A load writes what it has at least this often, so the screen fills up
+progressively even when parsing is slow."""
+
+CHUNK_SIZE = 1000
+"""Rows parsed between two checks of the cancel flag, the clock and the
+progress report (the flag is checked per chunk, never per row)."""
+
+PROGRESS_INTERVAL = 0.25
+"""At most one progress report per this many seconds (4 per second)."""
+
+CLOSE_TIMEOUT = 5.0
+"""How long ``wait_idle`` (and so ``LogSession.close``) waits for the loader."""
 
 TAIL_INTERVAL = 1
 """Seconds between two polling passes of the tail loop."""
@@ -38,6 +56,46 @@ def _noop(*args, **kwargs):
 
 def _call_directly(fn, *args):
     return fn(*args)
+
+
+@dataclass(frozen=True)
+class LoadProgress:
+    """A snapshot of what the loader is doing (all loads together).
+
+    busy         a load is queued or running
+    files_total  files in this busy period (every ``add`` while busy adds)
+    files_done   files finished (a file that failed or was cut short does not
+                 count as done)
+    current      path of the file being read ("" when idle)
+    rows         rows written to the database so far in this busy period
+    """
+
+    busy: bool = False
+    files_total: int = 0
+    files_done: int = 0
+    current: str = ""
+    rows: int = 0
+
+
+@dataclass(frozen=True)
+class LoadResult:
+    """How a load job ended (sent with ``on_cancelled`` when it was stopped).
+
+    total       rows written by this job
+    cancelled   the job was stopped before it was finished
+    cut_source  the file that was stopped half way ("" if none); its rows up
+                to the last written batch stay in the database, and it has no
+                saved end position (it stays in the source list, unless no
+                row of it was written: then it leaves the list)
+    cut_rows    rows of ``cut_source`` that were written
+    not_started files that were never started (dropped from the source list)
+    """
+
+    total: int = 0
+    cancelled: bool = False
+    cut_source: str = ""
+    cut_rows: int = 0
+    not_started: int = 0
 
 
 class Ingest:
@@ -65,11 +123,25 @@ class Ingest:
     live_tail        ``() -> bool`` - keep tailing while true
                      (1951: ``app.live_tail``); default: always false
 
-    Cancel slot: ``cancel_event`` (a ``threading.Event``) and ``cancel()``.
-    The load loop checks it before every row and between sources, the tail
-    loop before every source and at the top of each tick.  It is new in
-    logview (logp.py cannot stop a job); while it is never set, behaviour is
-    identical to logp.py.  It only becomes meaningful in Phase 3.
+    Additive callbacks (logp.py has no equivalent; default: do nothing):
+
+    on_progress      ``(LoadProgress)`` - worker thread, at most 4 per second
+    on_cancelled     ``(LoadResult)`` - a load was stopped; called (via
+                     ``schedule``) just before ``on_loaded``
+
+    Stopping: ``cancel()`` (sets ``cancel_event``) stops everything for good;
+    ``LogSession.close`` uses it.  ``cancel_load()`` is the Cancel button: it
+    stops the running load at the next chunk of rows, and the flag clears
+    itself, so the next load works.  The tail loop checks ``cancel_event``
+    before every source and at the top of each tick.
+
+    Loads run one after the other on one background thread (a second ``add``
+    while loading is queued behind the first).  (A second thread that writes
+    the batches while the first parses was measured: no gain, the GIL ties
+    the two together.)  ``busy`` / ``progress()`` tell every caller what is
+    going on.  Loads that Cancel drops from the queue get no ``on_loaded`` of
+    their own: the job that was running reports for all of them
+    (``LoadResult.not_started``).
     """
 
     def __init__(
@@ -85,6 +157,8 @@ class Ingest:
         on_refresh=_noop,
         schedule=_call_directly,
         live_tail=lambda: False,
+        on_progress=_noop,
+        on_cancelled=_noop,
     ):
         self.db = db
         self.parser_registry = parser_registry
@@ -97,23 +171,86 @@ class Ingest:
         self.on_refresh = on_refresh
         self.schedule = schedule
         self.live_tail = live_tail
+        self.on_progress = on_progress
+        self.on_cancelled = on_cancelled
         self.cancel_event = threading.Event()
         self.sources = []
         self.parsers = {}
         self.positions = {}
 
+        self._state = threading.Lock()
+        self._load_cancel = threading.Event()
+        self._jobs = deque()
+        self._thread = None
+        self._busy = False
+        self._files_total = 0
+        self._files_done = 0
+        self._current = ""
+        self._rows = 0
+        self._last_progress = float("-inf")
+
     def cancel(self):
-        """Ask running load / tail jobs to stop at their next check."""
+        """Ask running load / tail jobs to stop at their next check, for
+        good (``cancel_event`` stays set).  The Cancel button uses
+        ``cancel_load`` instead."""
         self.cancel_event.set()
 
+    # ---- busy state -------------------------------------------------------
+
+    @property
+    def busy(self):
+        """True while a load is queued or running."""
+        return self._busy
+
+    def progress(self):
+        """A thread-safe snapshot of the loader (see ``LoadProgress``)."""
+        with self._state:
+            return LoadProgress(
+                busy=self._busy,
+                files_total=self._files_total,
+                files_done=self._files_done,
+                current=self._current,
+                rows=self._rows,
+            )
+
+    def cancel_load(self):
+        """Stop the running load (and the loads queued behind it) at the
+        next chunk of rows.  Rows already written stay; the file that was cut
+        short gets no saved end position.  The flag clears itself when the
+        loader has stopped.  Returns False when nothing was loading."""
+        with self._state:
+            if not self._busy:
+                return False
+
+            self._load_cancel.set()
+
+            return True
+
+    def wait_idle(self, timeout=CLOSE_TIMEOUT):
+        """Wait until the loader thread has stopped; True if it has."""
+        thread = self._thread
+
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+        return not self._busy
+
+    def _stopping(self):
+        return self.cancel_event.is_set() or self._load_cancel.is_set()
+
     def add(self, sources, parser_name):
-        for source in sources:
-            if source in self.sources:
-                continue
+        added = []
 
-            self.sources.append(source)
-            self.parsers[source] = parser_name
+        with self._state:  # shared with ``_drop_unstarted``
+            for source in sources:
+                if source in self.sources:
+                    continue
 
+                self.sources.append(source)
+                self.parsers[source] = parser_name
+                added.append(source)
+
+        for source in added:
             self.on_source_added(source, parser_name)
 
         if sources:
@@ -127,57 +264,115 @@ class Ingest:
         self.on_sources_cleared()
 
     def load(self, sources):
-        def worker():
-            total = 0
+        sources = list(sources)
 
-            for source in sources:
-                if self.cancel_event.is_set():
-                    break
+        self.on_status(
+            f"Loading {len(sources)} source(s)..."
+        )
+
+        with self._state:
+            self._jobs.append(sources)
+            self._files_total += len(sources)
+            self._busy = True
+
+            if self._thread is None:
+                self._files_total = len(sources)
+                self._files_done = 0
+                self._rows = 0
+                self._current = ""
+                self._last_progress = float("-inf")
+                self._thread = threading.Thread(
+                    target=self._run,
+                    daemon=True,
+                )
+                self._thread.start()
+
+    # ---- the loader thread ---------------------------------------------
+
+    def _run(self):
+        """Work through the queued load jobs, one after the other."""
+        finished = False
+
+        try:
+            while True:
+                with self._state:
+                    if not self._jobs:
+                        finished = True
+                        self._reset_idle()
+                        return
+
+                    job = self._jobs.popleft()
 
                 try:
-                    parser = self.parser_registry.get(
-                        self.parsers.get(
-                            source,
-                            DEFAULT_PARSER,
-                        )
-                    )
+                    self._run_job(job)
+                except Exception as exc:  # never let the thread die silently
+                    try:
+                        self.on_error("Load Error", str(exc))
+                    except Exception:
+                        pass  # a broken callback must not stop the loader
+        finally:
+            if not finished:
+                # abnormal exit: never leave the loader "busy" for ever
+                with self._state:
+                    self._jobs.clear()
+                    self._reset_idle()
 
-                    batch = []
-                    lines = self.reader.lines(source)
+    def _reset_idle(self):
+        """Back to idle (call with ``_state`` held)."""
+        self._thread = None
+        self._busy = False
+        self._current = ""
+        self._load_cancel.clear()
 
-                    if callable(
-                        getattr(parser, "parse_lines", None)
-                    ):
-                        rows = parser.parse_lines(
-                            lines,
-                            source,
-                        )
-                    else:
-                        rows = (
-                            parser.parse(line, source)
-                            for line in lines
-                        )
+    def _run_job(self, sources):
+        total = 0
+        cut_source = ""
+        cut_rows = 0
+        not_started = 0
+        cancelled = False
 
-                    for row in rows:
-                        if self.cancel_event.is_set():
-                            break
+        for index, source in enumerate(sources):
+            if self._stopping():
+                cancelled = True
+                not_started = self._drop_unstarted(sources[index:])
+                break
 
-                        if not row:
-                            continue
+            self._current = source
+            self._notify_progress()
+            written = [0]
 
-                        batch.append(row)
+            try:
+                cut = self._load_file(source, written)
 
-                        if len(batch) >= BATCH_SIZE:
-                            self.db.insert(batch)
-                            total += len(batch)
-                            batch.clear()
+                total += written[0]
 
-                    self.db.insert(batch)
-                    total += len(batch)
+                if cut:
+                    cancelled = True
+                    cut_source = source
+                    cut_rows = written[0]
+                    rest = sources[index + 1:]
 
-                    self.save_position(source)
+                    if not cut_rows:
+                        # no row of it was written: it is as good as never
+                        # opened, so it leaves the list and can be opened again
+                        rest = [source, *rest]
 
-                except Exception as exc:
+                    not_started = self._drop_unstarted(rest)
+
+                    if not cut_rows:
+                        not_started -= 1
+
+                    break
+
+                self.save_position(source)
+
+                with self._state:
+                    self._files_done += 1
+
+            except Exception as exc:
+                total += written[0]
+
+                try:
                     self.on_error(
                         "Load Error",
                         f"{source}\n\n"
@@ -185,17 +380,125 @@ class Ingest:
                         f"{self.parsers.get(source)}\n\n"
                         f"{exc}",
                     )
+                except Exception:
+                    pass  # a broken callback must not stop the load
 
-            self.schedule(self.on_loaded, total)
+        if cancelled:
+            self.schedule(
+                self.on_cancelled,
+                LoadResult(
+                    total=total,
+                    cancelled=True,
+                    cut_source=cut_source,
+                    cut_rows=cut_rows,
+                    not_started=not_started,
+                ),
+            )
 
-        self.on_status(
-            f"Loading {len(sources)} source(s)..."
+        self.schedule(self.on_loaded, total)
+
+    def _drop_unstarted(self, rest):
+        """The load was stopped: files that never started, and the jobs queued
+        behind this one, leave the source list (they have no rows, so
+        opening them again later must not be refused).  Clears the cancel
+        flag.  Returns how many files were dropped."""
+        with self._state:
+            for job in self._jobs:
+                rest = [*rest, *job]
+                self._files_total -= len(job)
+
+            self._jobs.clear()
+            self._load_cancel.clear()
+
+            for source in rest:
+                if source in self.sources:
+                    self.sources.remove(source)
+
+                self.parsers.pop(source, None)
+                self.positions.pop(source, None)
+
+        return len(rest)
+
+    def _notify_progress(self):
+        now = _monotonic()
+
+        if now - self._last_progress < PROGRESS_INTERVAL:
+            return
+
+        self._last_progress = now
+        self.on_progress(self.progress())
+
+    def _load_file(self, source, written):
+        """Read, parse and store one file.  ``written[0]`` counts the rows
+        written to the database (also when an error follows).  Returns True
+        when the load was stopped half way through the file."""
+        parser = self.parser_registry.get(
+            self.parsers.get(
+                source,
+                DEFAULT_PARSER,
+            )
         )
 
-        threading.Thread(
-            target=worker,
-            daemon=True,
-        ).start()
+        lines = self.reader.lines(source)
+
+        if callable(
+            getattr(parser, "parse_lines", None)
+        ):
+            rows = parser.parse_lines(
+                lines,
+                source,
+            )
+        else:
+            rows = (
+                parser.parse(line, source)
+                for line in lines
+            )
+
+        batch = []
+        last_flush = _monotonic()
+        rows = iter(rows)
+
+        while True:
+            if self._stopping():
+                # rows not written yet are dropped: the database then holds
+                # exactly the batches written before the stop
+                return True
+
+            chunk = list(islice(rows, CHUNK_SIZE))
+
+            if not chunk:
+                break
+
+            if self._stopping():  # stopped while this chunk was read
+                return True
+
+            batch.extend([row for row in chunk if row])
+            self._notify_progress()
+            now = _monotonic()
+
+            if len(batch) >= BATCH_SIZE or (
+                batch and now - last_flush >= FLUSH_SECONDS
+            ):
+                self._write(batch, written)
+                batch = []
+                last_flush = now
+
+        if self._stopping():
+            return True
+
+        self._write(batch, written)
+
+        return False
+
+    def _write(self, batch, written):
+        if not batch:
+            return
+
+        self.db.insert(batch)
+        written[0] += len(batch)
+
+        with self._state:
+            self._rows += len(batch)
 
     def save_position(self, source):
         if source.endswith(COMPRESSED):

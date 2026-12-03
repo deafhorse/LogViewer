@@ -40,6 +40,11 @@ def read_only_uri(path):
     return uri_from_posix_path(Path(path).resolve().as_posix())
 
 
+WAL_CHECKPOINT_PAGES = 16384
+"""Fast mode: the WAL is folded into the database after this many pages
+(16384 x 4 KB = 64 MB, the same size ``WAL_SIZE_LIMIT`` cuts it back to)."""
+
+
 class Database:
     """SQLite storage.
 
@@ -84,6 +89,9 @@ class Database:
 
             self.db.execute("PRAGMA synchronous=NORMAL")
             self.db.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
+            # fewer, bigger checkpoints: a big load wrote every page twice as
+            # often with SQLite's default (every 1000 pages = 4 MB)
+            self.db.execute(f"PRAGMA wal_autocheckpoint={WAL_CHECKPOINT_PAGES}")
 
         try:
             self.create_schema()

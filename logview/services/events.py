@@ -19,6 +19,8 @@ How ``Ingest`` uses the callbacks (see ``logview.services.ingest``):
     on_error(title, message)               worker thread
     on_loaded(total)                       via ``schedule``, worker thread
     on_refresh()                           via ``schedule``, worker thread
+    on_progress(LoadProgress)              worker thread, at most 4 per second
+    on_cancelled(LoadResult)               via ``schedule``, worker thread
     schedule(fn, *args)                    "run fn on the UI thread"
 
 ``ingest_callbacks(sink)`` returns keyword arguments for ``Ingest`` /
@@ -54,9 +56,11 @@ KINDS = (
     "refresh",
     "sources_cleared",
     "dropped",
+    "progress",
+    "cancelled",
 )
 
-_DISPOSABLE = ("status", "refresh")
+_DISPOSABLE = ("status", "refresh", "progress")
 
 
 @dataclass(frozen=True)
@@ -69,7 +73,13 @@ class Event:
     title    error title
     source   source path (source_added)
     parser   parser name (source_added)
-    total    rows loaded (loaded) or number of lost events (dropped)
+    total    rows loaded (loaded), rows so far (progress), rows written by
+             the stopped job (cancelled) or number of lost events (dropped)
+    files_done / files_total   progress: files finished / files in this load
+    source   (also) progress: the file being read; cancelled: the file that
+             was cut short ("" if none)
+    count    cancelled: rows of the cut file that were written
+    skipped  cancelled: files that were never started
     """
 
     kind: str
@@ -78,6 +88,10 @@ class Event:
     source: str = ""
     parser: str = ""
     total: int = 0
+    files_done: int = 0
+    files_total: int = 0
+    count: int = 0
+    skipped: int = 0
 
 
 class EventQueue:
@@ -104,7 +118,7 @@ class EventQueue:
             if events:
                 last = events[-1]
 
-                if event.kind == "status" and last.kind == "status":
+                if event.kind in ("status", "progress") and last.kind == event.kind:
                     events[-1] = event
                     return
 
@@ -236,12 +250,36 @@ def ingest_callbacks(sink):
     def on_refresh():
         sink.put(Event("refresh"))
 
+    def on_progress(progress):
+        sink.put(
+            Event(
+                "progress",
+                source=str(progress.current),
+                total=int(progress.rows),
+                files_done=int(progress.files_done),
+                files_total=int(progress.files_total),
+            )
+        )
+
+    def on_cancelled(result):
+        sink.put(
+            Event(
+                "cancelled",
+                source=str(result.cut_source),
+                total=int(result.total),
+                count=int(result.cut_rows),
+                skipped=int(result.not_started),
+            )
+        )
+
     def schedule(fn, *args):
         # fn is one of the callbacks above: it only enqueues, so calling it
         # on the worker thread is safe.
         fn(*args)
 
     return {
+        "on_progress": on_progress,
+        "on_cancelled": on_cancelled,
         "on_source_added": on_source_added,
         "on_sources_cleared": on_sources_cleared,
         "on_status": on_status,

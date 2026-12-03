@@ -154,7 +154,7 @@ def human_size(size):
         size /= 1024
 
 
-def run(lines=1_000_000, keep=False, out=print, timeout=3600):
+def run(lines=1_000_000, keep=False, out=print, timeout=3600, trace_memory=True):
     """Run the benchmark; returns a dict of the measurements."""
     data_dir = Path(tempfile.mkdtemp(prefix="logp_bench_data_"))
     app_dir = Path(tempfile.mkdtemp(prefix="logp_bench_app_"))
@@ -176,7 +176,8 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600):
             f"{human_size(sys_path.stat().st_size)}")
 
         sink = Sink()
-        tracemalloc.start()
+        if trace_memory:
+            tracemalloc.start()
         session = LogSession.for_app(
             app_dir=app_dir, **ingest_callbacks(sink)
         )
@@ -206,8 +207,11 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600):
                 raise TimeoutError("Load did not finish in time.")
 
         load_time = time.perf_counter() - load_start
-        _, peak = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
+        peak = None
+
+        if tracemalloc.is_tracing():
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
 
         errors = [e for e in sink.events if e.kind == "error"]
         total_rows = count_rows(session)
@@ -262,8 +266,11 @@ def run(lines=1_000_000, keep=False, out=print, timeout=3600):
         out(f"load time        : {load_time:.2f} s")
         out(f"lines/s          : {result['lines_per_second']:,.0f}")
         out(f"database size    : {human_size(db_size)}")
-        out(f"Python peak mem  : {human_size(peak)} (tracemalloc, "
-            "Python allocations only)")
+        if peak is None:
+            out("Python peak mem  : not measured (--no-trace)")
+        else:
+            out(f"Python peak mem  : {human_size(peak)} (tracemalloc, "
+                "Python allocations only; slows the load about 3x)")
         out(f"peak -wal size   : {human_size(wal_peak)} (during the load)")
         out(f"load errors      : {len(errors)}")
 
@@ -320,12 +327,15 @@ def main(argv=None):
                         help="lines in the main synthetic log")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temp folders")
+    parser.add_argument("--no-trace", action="store_true",
+                        help="do not trace Python memory (tracemalloc "
+                        "slows the load about 3x; this gives the real speed)")
     args = parser.parse_args(argv)
 
     if args.lines < 100:
         parser.error("--lines must be at least 100")
 
-    run(args.lines, args.keep)
+    run(args.lines, args.keep, trace_memory=not args.no_trace)
 
     return 0
 

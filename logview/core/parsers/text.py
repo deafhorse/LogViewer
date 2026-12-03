@@ -52,17 +52,24 @@ _LEVEL_SET = frozenset(LEVEL_WORDS)
 _MAX_WORDS = 4
 
 
-def find_level(text):
-    """The level word (upper-case) among the first 4 words of ``text``, or None."""
+def find_level(text, start=0):
+    """The level word (upper-case) among the first 4 words of ``text`` (read
+    from index ``start``), or None."""
     count = 0
 
-    for token in _WORD_RE.finditer(text):
-        found = _NAME_RE.search(token.group())
+    for token in _WORD_RE.finditer(text, start):
+        chunk = token.group()
 
-        if not found:
-            continue                      # separators ("-", "[", "|") are no words
+        if chunk.isalnum():
+            word = chunk                  # the common case: the token is the word
+        else:
+            found = _NAME_RE.search(chunk)
 
-        word = found.group()
+            if not found:
+                continue                  # separators ("-", "[", "|") are no words
+
+            word = found.group()
+
         count += 1
 
         if (count == 1 or word.isupper()) and word.upper() in _LEVEL_SET:
@@ -86,15 +93,14 @@ class TextLogParser:
         if not line:
             return None
 
-        pos = len(line) - len(line.lstrip())
+        # most lines start with a non-blank: no stripped copy of the line
+        pos = len(line) - len(line.lstrip()) if line[0].isspace() else 0
         match = _LEAD_RE.match(line, pos)
 
         timestamp = None
 
         if match:
             timestamp = timestamps.from_match(match, self.now)
-            rest = line[match.end():]
-        else:
-            rest = line[pos:]
+            pos = match.end()
 
-        return timestamp, find_level(rest) or "INFO", source, line
+        return timestamp, find_level(line, pos) or "INFO", source, line

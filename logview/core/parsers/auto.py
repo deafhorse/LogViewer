@@ -1,7 +1,14 @@
 # Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
 # SPDX-License-Identifier: MIT
 """Auto-detecting parser, decided per line:
-JSON (line starts with '{' and parses) -> Asterisk -> Syslog -> plain text."""
+JSON (line starts with '{' and parses) -> Asterisk -> Syslog -> plain text.
+
+Speed: the detection stays per line (so a mixed file gives exactly the same
+rows as before), but a line only reaches a parser when a cheap test says the
+parser could possibly accept it: the JSON parser needs a first non-blank
+character '{', the Asterisk expression starts with '['.  Everything else goes
+straight on, so a plain text line costs one syslog test and the text parser.
+"""
 
 from .asterisk import AsteriskParser
 from .jsonlog import JSONLogParser
@@ -19,16 +26,20 @@ class AutoParser:
         self.text = TextLogParser(now)
 
     def parse(self, line, source):
-        if line.lstrip().startswith("{"):
+        first = line[:1]
+
+        # str.lstrip() strips exactly the characters for which isspace() is true
+        if first == "{" or (first.isspace() and line.lstrip().startswith("{")):
             result = self.json.parse(line, source)
 
             if result:
                 return result
 
-        result = self.asterisk.parse_strict(line, source)
+        if first == "[":
+            result = self.asterisk.parse_strict(line, source)
 
-        if result:
-            return result
+            if result:
+                return result
 
         result = self.syslog.parse_strict(line, source)
 
@@ -36,3 +47,15 @@ class AutoParser:
             return result
 
         return self.text.parse(line, source)
+
+    def parse_lines(self, lines, source):
+        """Rows for many lines (blank / unreadable lines give no row).  Same
+        rows as calling ``parse`` per line; it only saves the call overhead
+        in the loader."""
+        parse = self.parse
+
+        for line in lines:
+            row = parse(line, source)
+
+            if row:
+                yield row

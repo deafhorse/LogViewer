@@ -657,8 +657,10 @@ class LogSession:
         return where, params, None, None
 
     def close(self):
-        """Stop background jobs, close the database, release the lock."""
+        """Stop background jobs, wait for the loader to stop (up to
+        ``CLOSE_TIMEOUT`` seconds), close the database, release the lock."""
         self.ingest.cancel()
+        self.ingest.wait_idle()
         self.db.close()
 
         if self._lock:

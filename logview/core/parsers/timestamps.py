@@ -78,12 +78,52 @@ def _fraction(text):
 
 
 def _canonical(dt, fraction):
+    if dt.year >= 1000:
+        # the same text as the strftime below, but several times faster;
+        # years before 1000 keep strftime (its padding differs by platform)
+        return dt.isoformat(" ", "seconds") + "." + fraction
+
     return dt.strftime("%Y-%m-%d %H:%M:%S") + "." + fraction
+
+
+_ISO_GROUPS = ("y", "mo", "d", "h", "mi", "s", "f")
+
+_FAST = {}
+"""Per compiled pattern: does it have all the ISO groups, so the quick path
+below may read them in one call?  (``match.re.groupindex`` builds a new
+mapping on every access, which is too slow for every line.)  Patterns that
+have only some of the groups (a plugin's own regex) use the general path."""
 
 
 def from_match(match, now=None):
     """Canonical string for a regex match that used TIMESTAMP_PATTERN,
     ISO_PATTERN or SYSLOG_PATTERN; None if the date or time does not exist."""
+    pattern = match.re
+    fast = _FAST.get(pattern)
+
+    if fast is None:
+        names = pattern.groupindex
+        fast = _FAST[pattern] = all(name in names for name in _ISO_GROUPS)
+
+    if not fast:
+        return _from_match_general(match, now)
+
+    try:
+        year, month, day, hour, minute, second, fraction = match.group(*_ISO_GROUPS)
+
+        if year is not None:
+            dt = datetime(
+                int(year), int(month), int(day),
+                int(hour), int(minute), int(second),
+            )
+            return _canonical(dt, _fraction(fraction))
+    except ValueError:
+        return None
+
+    return _from_match_general(match, now)
+
+
+def _from_match_general(match, now):
     groups = match.groupdict()
 
     try:

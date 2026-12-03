@@ -208,6 +208,42 @@ def loaded_text(total, error_count, file_count=None):
     return text
 
 
+def progress_text(source, files_done, files_total, rows):
+    """Status text while loading: ``Loading app.log (2 of 5) - 312,000 rows...``.
+    ``source`` is the path of the file being read (only its name is shown)."""
+    name = Path(str(source or "")).name
+    total = max(int(files_total), 1)
+    number = min(int(files_done) + 1, total)
+    where = f" {name}" if name else ""
+
+    return f"Loading{where} ({number} of {total}) - {int(rows):,} rows..."
+
+
+def cancelled_text(cut_source, cut_rows, total, not_started):
+    """Status text after Cancel: what is loaded, which file was cut short."""
+    text = f"Cancelled. {total:,} rows were loaded."
+
+    if cut_source:
+        name = Path(str(cut_source)).name
+
+        if cut_rows:
+            text += (
+                f" {name} was cut short ({cut_rows:,} of its rows are loaded). "
+                "To load it completely, use Clear all and open it again."
+            )
+        else:
+            text += (
+                f" {name} was cut short before any row was loaded; "
+                "open it again to retry."
+            )
+
+    if not_started:
+        word = "file was" if not_started == 1 else "files were"
+        text += f" {not_started:,} {word} never started and not opened."
+
+    return text
+
+
 def port_is_free(port, host=LISTEN_HOST):
     """True if nothing is listening on ``host:port`` yet."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

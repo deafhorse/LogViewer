@@ -234,3 +234,34 @@ def test_start_folder_order(tmp_path):
     assert logic.start_folder("", [gone, str(recent)], str(home)) == str(recent)
     assert logic.start_folder(gone, [], str(home)) == str(home)
     assert logic.start_folder("", [], gone) == ""
+
+
+# ---- step 3.5a: progress and cancel texts ------------------------------------
+
+
+def test_progress_text_names_the_file_position_and_rows():
+    assert (
+        logic.progress_text("/var/log/app.log", 1, 5, 312000)
+        == "Loading app.log (2 of 5) - 312,000 rows..."
+    )
+    assert logic.progress_text("/tmp/a.log", 0, 1, 0) == "Loading a.log (1 of 1) - 0 rows..."
+
+
+def test_progress_text_copes_with_odd_numbers_and_no_file():
+    assert logic.progress_text("", 0, 0, 5) == "Loading (1 of 1) - 5 rows..."
+    assert logic.progress_text("/x/a.log", 9, 3, 1) == "Loading a.log (3 of 3) - 1 rows..."
+
+
+def test_cancelled_text_says_which_file_was_cut_short():
+    text = logic.cancelled_text("/var/log/app.log", 120000, 312000, 0)
+    assert text.startswith("Cancelled. 312,000 rows were loaded.")
+    assert "app.log was cut short (120,000 of its rows are loaded)" in text
+    assert "Clear all" in text
+    assert "never started" not in text
+
+
+def test_cancelled_text_for_files_not_started_and_empty_cut():
+    assert "2 files were never started and not opened." in logic.cancelled_text("", 0, 10, 2)
+    assert "1 file was never started" in logic.cancelled_text("", 0, 10, 1)
+    text = logic.cancelled_text("/x/big.log", 0, 0, 0)
+    assert "big.log was cut short before any row was loaded" in text

@@ -57,11 +57,19 @@ class MainPage:
         self.status_text = "Ready. Open a log file or a folder."
         self._counting = False
         self._count_dirty = False  # the match count must be read again
-        self.loading = False
+        self._cancelling = False  # Cancel was clicked, the loader has not stopped yet
+        self._cancel_note = ""  # what the loader said when it was stopped
+        self._cancel_shown = False
         self.total = None  # None while the count is running
         self.count_failed = False
         self._count_after = 0.0  # throttle while a load streams in
         self.log_grid = LogGrid(session, COLUMNS)
+
+    @property
+    def loading(self):
+        """True while the loader is busy - for every tab, not only the one
+        that started the load (the loader keeps this state itself)."""
+        return self.session.ingest.busy
 
     # ---- building the screen -------------------------------------------
 
@@ -89,6 +97,12 @@ class MainPage:
                 ).props("dense outlined")
                 ui.button("Open", on_click=self.open_path).props("dense color=primary").mark("open")
                 ui.button("Clear all", on_click=self.clear_all).props("dense flat").mark("clear")
+                self.cancel_button = (
+                    ui.button("Cancel", on_click=self.cancel_clicked)
+                    .props("dense color=negative")
+                    .mark("cancel")
+                )
+                self.cancel_button.set_visibility(False)
 
             self.filter_input = (
                 ui.input(label="Filter", placeholder="level=ERROR AND source=*sip*")
@@ -133,6 +147,14 @@ class MainPage:
             self.count = ui.label("").classes("text-xs text-gray-600").mark("count")
 
         self.update_rows_label()
+        self.sync_cancel_button()
+
+        if self.loading:  # a second tab opened while a load is running
+            progress = self.session.ingest.progress()
+            self.set_status(logic.progress_text(
+                progress.current, progress.files_done, progress.files_total, progress.rows
+            ))
+
         ui.timer(0.2, self.tick)
         self._count_dirty = True  # count whatever is already loaded (second tab)
 
@@ -184,13 +206,28 @@ class MainPage:
                     close_button=True,
                     timeout=0,
                 )
+            elif kind == "progress":
+                if not self._cancelling:
+                    self.set_status(logic.progress_text(
+                        event.source, event.files_done, event.files_total, event.total
+                    ))
+            elif kind == "cancelled":
+                self._cancel_note = logic.cancelled_text(
+                    event.source, event.count, event.total, event.skipped
+                )
             elif kind == "loaded":
-                self.loading = False
-                self.set_status(logic.loaded_text(
+                self._cancelling = False
+
+                if self._cancel_note:
+                    self.set_status(self._cancel_note)
+                    self._cancel_note = ""
+                else:
+                    self.set_status(logic.loaded_text(
                         event.total,
                         len(self.load_errors),
                         len(self.session.ingest.sources),
                     ))
+
                 self.load_errors = []
                 self._count_after = 0.0  # final numbers right away
                 self._count_dirty = True
@@ -204,6 +241,8 @@ class MainPage:
                 self.restart_view()
             elif kind in ("refresh", "source_added"):
                 self._count_dirty = True
+
+        self.sync_cancel_button()
 
         if self.loading:
             # the loader sends no note per batch, so while it runs the count
@@ -224,6 +263,19 @@ class MainPage:
             # the grid re-reads its rows when the count changes
             self._count_after = now + 2.0 if self.loading else 0.0
             background_tasks.create(self.run_count(), name="count rows")
+
+    def sync_cancel_button(self):
+        """The Cancel button shows only while the loader is busy."""
+        busy = self.loading
+
+        if busy != self._cancel_shown:
+            self._cancel_shown = busy
+            self.cancel_button.set_visibility(busy)
+
+    def cancel_clicked(self, _event=None):
+        if self.session.ingest.cancel_load():
+            self._cancelling = True
+            self.set_status("Cancelling... (rows already loaded stay)")
 
     def restart_view(self):
         """Same filter and order, empty cache, top of the list, new count."""
@@ -450,7 +502,6 @@ class MainPage:
 
         self.load_errors = []
         note = f" ({skipped:,} already open, skipped)" if skipped else ""
-        self.loading = True
         self.set_status(f"Loading {len(new):,} file(s){note}...")
         self.session.ingest.add(new, self.parser_select.value or DEFAULT_PARSER)
 

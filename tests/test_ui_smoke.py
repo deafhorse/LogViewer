@@ -21,7 +21,7 @@ import pytest
 
 pytest.importorskip("nicegui")
 
-from nicegui import core, run, ui  # noqa: E402
+from nicegui import ElementFilter, core, run, ui  # noqa: E402
 from nicegui.storage import Storage  # noqa: E402
 from nicegui.testing.general import nicegui_reset_globals, prepare_simulation  # noqa: E402
 from nicegui.testing.user import User  # noqa: E402
@@ -401,3 +401,79 @@ async def _scenario(app_dir):
 
 def test_page_smoke(tmp_path):
     asyncio.run(scenario(tmp_path / "app"))
+
+
+class _GatedParser:
+    """Test parser that waits for ``gate`` after ``stop_at`` rows."""
+
+    name = "Gated"
+
+    def __init__(self, total, stop_at=None):
+        self.total, self.stop_at = total, stop_at
+        self.reached, self.gate = threading.Event(), threading.Event()
+
+        if stop_at is None:
+            self.gate.set()
+
+    def parse(self, line, source):
+        return ("2026-12-02 10:00:00.000", "INFO", source, line)
+
+    def parse_lines(self, lines, source):
+        for number in range(self.total):
+            if number == self.stop_at:
+                self.reached.set()
+                self.gate.wait(15)
+
+            yield ("2026-12-02 10:00:%02d.000" % (number % 60), "INFO", source, f"row {number}")
+
+
+async def _cancel_scenario(app_dir, tmp_path):
+    parser = _GatedParser(total=40000, stop_at=25000)
+    first = tmp_path / "first.log"
+    second = tmp_path / "second.log"
+    first.write_text("x\n", encoding="utf-8")
+    second.write_text("x\n", encoding="utf-8")
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        session.parsers.register(parser)
+        await user.open("/")
+        select = next(iter(user.find(kind=ui.select).elements))
+        select.set_value("Gated")
+        with user.client:
+            cancel = next(iter(ElementFilter(marker="cancel")))
+
+        assert cancel.visible is False  # nothing is loading
+
+        user.find(marker="path").type(str(first))
+        user.find(marker="open").click()
+
+        # progress text and the Cancel button follow the loader
+        assert await wait_for(lambda: parser.reached.is_set())
+        assert await wait_for(lambda: label_text(user, "status").startswith("Loading first.log (1 of 1) - "))
+        assert await wait_for(lambda: cancel.visible is True)
+
+        assert session.ingest.busy
+
+        user.find(marker="cancel").click()
+        assert await wait_for(lambda: "Cancelling" in label_text(user, "status"))
+        parser.gate.set()
+        assert await wait_for(lambda: label_text(user, "status").startswith("Cancelled. "))
+        status = label_text(user, "status")
+        assert "first.log was cut short" in status
+        assert await wait_for(lambda: cancel.visible is False)
+        loaded_rows = session.db.query("SELECT COUNT(*) FROM logs")[1][0][0]
+        assert 0 < loaded_rows < 40000
+        assert await wait_for(lambda: label_text(user, "rows-label") == f"{loaded_rows:,} rows")
+        assert session.ingest.positions == {}  # the cut file has no saved end position
+
+        # the next load works (the cancel flag is gone)
+        parser.total, parser.stop_at = 100, None
+        user.find(marker="path").clear()
+        user.find(marker="path").type(str(second))
+        user.find(marker="open").click()
+        assert await wait_for(lambda: "Done: 100 rows" in label_text(user, "status"))
+        assert str(second) in session.ingest.positions
+
+
+def test_cancel_button_and_progress(tmp_path):
+    asyncio.run(_cancel_scenario(tmp_path / "app", tmp_path))
