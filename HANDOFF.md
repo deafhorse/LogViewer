@@ -159,6 +159,29 @@ silently - each changed expectation is named in the commit message.
    (no second click on the main Open); recently opened folders (in memory, saved in 3.6).
    `browse.Entry` gets a `modified` time (additive). Tests for new helpers; look at it in the
    browser.
+0c. **3.4 Big-log speed (planned 2026-12-03, after 4a.1):** logview only; `logp.py` and the
+   dual-run expectations stay as they are (new behaviour behind options that only
+   `LogSession.for_app()` turns on).
+   - **Benchmark first:** `tools/bench.py` (not a test) generates a synthetic log
+     (RFC 5737 addresses, mixed levels/sources; default 1,000,000 lines) in a temp folder,
+     loads it through a `LogSession` in a temp app folder and prints: load time, lines/s, DB
+     size, Python peak memory (tracemalloc), and timings of: first page, `level=ERROR`, a
+     text search, a source filter, a page deep in the result, the total count, plus a search
+     while a load is running. Record the baseline numbers here.
+   - **Storage (for the new app only):** WAL journal + `synchronous=NORMAL`; index on
+     `(timestamp, id)` so "newest first" pages come straight from the index; a **second,
+     read-only connection** for searches so a search does not wait for the loader's commits
+     (today one connection + one lock: every search queues behind each 5000-row insert).
+     The read-only connection is also the base for the SQL tab later (B3).
+   - **Paging (B4):** keyset paging instead of OFFSET (fast at any depth): `search_page(
+     filter, after=cursor, direction, limit)` -> rows + cursors; `count(filter)` separately
+     (runs in the background, the UI shows it when ready). The 10000 cap goes away in the app.
+   - **UI:** pager under the grid: Newest / Newer / Older / Oldest, page size (1000 default),
+     "rows X-Y of N"; filter change jumps to newest.
+   - Then re-run the benchmark, record before/after; tune only what the numbers show
+     (ingest speed itself is 3.5). Not in 3.4: chart counts (with the chart, Phase 5), SQL
+     tab (Phase 5).
+   - Independent review (storage/SQL).
 1. Phase 3 - Improvements, one step each, each with tests for the new behaviour:
    3.1 DONE (see above)
    3.2 LogRecord instead of 4-tuple: line number, raw line, extra JSON fields (B10);
