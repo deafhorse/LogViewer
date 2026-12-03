@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "logview",
+      "runtimeExecutable": "D:\\claude_code\\LogViewer Project\\.venv\\Scripts\\python.exe",
+      "runtimeArgs": ["-m", "logview", "--no-browser", "--port", "8080"],
+      "port": 8080
+    }
+  ]
+}

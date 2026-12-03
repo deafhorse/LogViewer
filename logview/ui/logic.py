@@ -1,0 +1,189 @@
+# Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
+# SPDX-License-Identifier: MIT
+"""Small decisions of the screens, kept free of NiceGUI so tests can run them.
+
+Everything here is plain Python: given some text or a list, return an answer.
+"""
+
+import socket
+import sys
+from pathlib import Path
+
+from logview.core.queries import ROW_LIMIT
+
+CONFIRM_FILE_COUNT = 2000
+"""A folder with more files than this needs a confirmation from the user."""
+
+MAX_FILE_COUNT = 20000
+"""A folder with more files than this is refused outright."""
+
+MAX_LISTED_ENTRIES = 500
+"""The folder browser shows at most this many entries of one folder."""
+
+LISTEN_HOST = "127.0.0.1"
+"""The app only ever listens on this address (this PC only)."""
+
+
+def classify_path(text):
+    """What did the user type?  Returns ``(kind, path)`` where kind is
+    ``"empty"``, ``"file"``, ``"folder"`` or ``"missing"``.  Surrounding
+    spaces and quote marks (as copied from Explorer) are removed."""
+    cleaned = (text or "").strip().strip('"').strip()
+
+    if not cleaned:
+        return "empty", ""
+
+    try:
+        path = Path(cleaned).expanduser()
+
+        if path.is_file():
+            return "file", str(path)
+
+        if path.is_dir():
+            return "folder", str(path)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+    return "missing", cleaned
+
+
+def is_root_path(path):
+    """True for a whole drive (``C:\\``) or the top of the file system (``/``),
+    which is far too big to load as a log folder."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+    return resolved == Path(resolved.anchor)
+
+
+def folder_file_decision(count):
+    """What to do with a folder that holds ``count`` files:
+    ``"empty"``, ``"ok"``, ``"confirm"`` (ask first) or ``"refuse"``."""
+    if count <= 0:
+        return "empty"
+
+    if count > MAX_FILE_COUNT:
+        return "refuse"
+
+    if count > CONFIRM_FILE_COUNT:
+        return "confirm"
+
+    return "ok"
+
+
+def parent_of(path):
+    """Folder above ``path``, or None when ``path`` is already a top
+    (drive root / ``/``) or empty."""
+    if not path:
+        return None
+
+    current = Path(path)
+    parent = current.parent
+
+    if parent == current:
+        return None
+
+    return str(parent)
+
+
+def limit_entries(entries, cap=MAX_LISTED_ENTRIES):
+    """``(shown, hidden_count)`` for a long folder listing."""
+    entries = list(entries)
+
+    return entries[:cap], max(0, len(entries) - cap)
+
+
+def grid_rows(rows):
+    """Rows for the grid: only what the four columns and the row id need."""
+    return [
+        {
+            "id": row["id"],
+            "time": row["time"],
+            "level": row["level"],
+            "file": row["file"],
+            "message": row["message"],
+        }
+        for row in rows
+    ]
+
+
+def count_text(shown, limit=ROW_LIMIT):
+    """Text for the row count; says so when the row cap was hit."""
+    if shown >= limit:
+        return (
+            f"Showing newest {limit:,} rows - refine the filter to see "
+            "older or fewer rows."
+        )
+
+    if shown == 1:
+        return "1 row."
+
+    return f"{shown:,} rows."
+
+
+def loaded_text(total, error_count, file_count=None):
+    """Status text when a load has finished."""
+    text = f"Done: {total:,} rows loaded."
+
+    if file_count is not None:
+        word = "file" if file_count == 1 else "files"
+        text += f" {file_count:,} {word} open."
+
+    if error_count:
+        word = "file" if error_count == 1 else "files"
+        text += f" {error_count} {word} could not be read (see the message)."
+
+    return text
+
+
+def port_is_free(port, host=LISTEN_HOST):
+    """True if nothing is listening on ``host:port`` yet."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+    try:
+        if sys.platform != "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+FILTER_EXAMPLES = (
+    "level=ERROR",
+    "error AND source=*asterisk*",
+    "(warning OR error) AND source=*sip*",
+)
+"""Filter examples shown as a hint; a test checks each one is accepted."""
+
+LEVEL_COLORS = {
+    "red": ("FATAL", "CRITICAL", "ERROR", "EMERG", "ALERT"),
+    "#d97706": ("WARNING", "WARN"),
+    "#2563eb": ("NOTICE",),
+}
+"""Text colour per level word (plain mid-tone colours, readable on light and
+dark backgrounds).  Other levels keep the normal text colour."""
+
+LEVEL_COLUMN_WIDTH = 120
+"""Wide enough for the longest level word (CRITICAL, WARNING, VERBOSE, SECURITY)."""
+
+
+def level_style_js():
+    """JavaScript (arrow function text) that gives a cell its level colour."""
+    parts = []
+
+    for color, words in LEVEL_COLORS.items():
+        test = " || ".join(f"v === '{w}'" for w in words)
+        weight = ", fontWeight: 'bold'" if color == "red" else ""
+        parts.append(f"if ({test}) return {{ color: '{color}'{weight} }};")
+
+    return "p => { const v = String(p.value).toUpperCase(); " + " ".join(parts) + " return null; }"
+
+
+def filter_hint():
+    return "Filter examples: " + "   |   ".join(FILTER_EXAMPLES) + ". Press Enter to apply."
