@@ -18,7 +18,9 @@ run them on its UI thread.
 
 import io
 import os
+import sys
 import threading
+import zipfile
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -29,7 +31,7 @@ from time import monotonic as _monotonic
 from logview.core.parsers import timestamps
 from logview.core.parsers.base import plain_text_row
 from logview.core.paths import COMPRESSED
-from logview.core.readers import SourceReader, plain_file_encoding
+from logview.core.readers import SourceReader, plain_file_encoding, text_stream
 
 BATCH_SIZE = 10000
 """Rows collected before they are written to the database during a load."""
@@ -55,6 +57,15 @@ TAIL_READ_BYTES = 16 * 1024 * 1024
 """One tail pass reads at most this much of a file at a time."""
 
 DEFAULT_PARSER = "Auto Detect"
+
+MAX_RECORD_LINES = 500
+"""Records mode: a record that has this many lines takes no more; the next
+line starts a new row without time."""
+
+MAX_RECORD_CHARS = 256 * 1024
+"""Records mode: the same for the size of a joined message (characters)."""
+
+_ZIP_MEMBER_SUFFIXES = (".log", ".txt", ".out", ".json")
 
 
 def mtime_reference(path):
@@ -178,6 +189,208 @@ def _parse_lines_guarded(parser, lines, source, on_bad_line):
     yield from _parse_each(parser, iterator, source, on_bad_line)
 
 
+def _record_parser(parser):
+    """``(line, source) -> (row, extra, structured)`` for any parser: the
+    parser's own ``parse_record`` if it has one (the built-in JSON and Auto
+    Detect parsers), else ``parse`` (no extra fields; never structured)."""
+    parse_record = getattr(parser, "parse_record", None)
+
+    if callable(parse_record):
+        return parse_record
+
+    parse = parser.parse
+
+    def adapted(line, source):
+        return parse(line, source), None, False
+
+    return adapted
+
+
+def _is_line_parser(parser):
+    """True if records mode can read a file line by line with ``parse`` /
+    ``parse_record``.  A plugin that has its own ``parse_lines`` (multi-line
+    formats, it decides what a row is) is not: its rows are taken as they come,
+    without line numbers or joining.  Only a parser with ``parse_record`` (the
+    built-in Auto Detect and JSON) is fed line by line in spite of its
+    ``parse_lines``."""
+    return callable(getattr(parser, "parse_record", None)) or not callable(
+        getattr(parser, "parse_lines", None)
+    )
+
+
+_SEVERITY = {
+    "TRACE": 0, "VERBOSE": 0, "DEBUG": 1, "DTMF": 1,
+    "INFO": 2, "NOTICE": 2, "SECURITY": 3,
+    "WARNING": 3, "WARN": 3, "ERROR": 4,
+    "CRITICAL": 5, "FATAL": 5, "ALERT": 5, "EMERG": 5, "EMERGENCY": 5,
+}
+"""Order of the level words the parsers know; an unknown word ranks like INFO."""
+
+_INFO_RANK = _SEVERITY["INFO"]
+
+
+def _joined(record, parts, level=None):
+    return (
+        record[0],
+        record[1] if level is None else level,
+        record[2],
+        "\n".join(parts),
+        record[4],
+        record[5],
+    )
+
+
+def _record_rows(parse_record, members, source, on_bad_line, state):
+    """Records mode: 6-value rows ``(time, level, source, message, line,
+    extra)`` from the lines of one file.  ``members`` is a list of line
+    iterables (a zip file has one per member; line numbers restart in each).
+
+    A line with a time (or a JSON line) starts a record.  Lines after it that
+    have no time and are no JSON (stack traces, SIP dumps ...) are appended to
+    its message with a newline, until the next record, the end of the member,
+    or ``MAX_RECORD_LINES`` / ``MAX_RECORD_CHARS``; the line that would go
+    over the limit starts a new row without time, which takes the lines after
+    it the same way.  Lines before the first record are rows of their own, a
+    JSON line is never joined to, and blank lines inside a record are dropped.
+    A line the parser cannot read is a plain INFO row of its own (it also ends
+    the record above).  ``state[0]`` is the line number to start from and, when
+    the rows are used up, the number of the last line read."""
+    n = state[0]
+    partial = False
+
+    try:
+        for index, lines in enumerate(members):
+            if index:
+                n = 0  # line numbers restart in every member
+
+            member_start = n
+            line = ""
+            pending = None  # the open record (a row), not yet handed on
+            parts = None  # its message pieces once lines were joined to it
+            top = None  # the most severe level of the joined lines (None: its own)
+            top_rank = _INFO_RANK
+            count = size = 0
+
+            try:
+                for line in lines:
+                    n += 1
+
+                    try:
+                        row, extra, structured = parse_record(line, source)
+
+                        if row is not None:
+                            timestamp, level, src, message = row
+                    except Exception:
+                        row = plain_text_row(line, source)
+                        on_bad_line()
+
+                        if pending is not None:
+                            yield pending if parts is None else _joined(pending, parts, top)
+                            pending = None
+
+                        if row:
+                            yield (*row, n, None)
+
+                        continue
+
+                    if row is None:
+                        continue
+
+                    if timestamp is None and not structured:
+                        if pending is not None and isinstance(message, str):
+                            if not message.strip():
+                                continue  # a blank line inside the record
+
+                            if parts is None:
+                                parts = [pending[3]]
+                                count = 1
+                                size = len(pending[3])
+                                top = None
+                                top_rank = (
+                                    _SEVERITY.get(pending[1], _INFO_RANK)
+                                    if isinstance(pending[1], str)
+                                    else _INFO_RANK
+                                )
+
+                            if (
+                                count >= MAX_RECORD_LINES
+                                or size + len(message) >= MAX_RECORD_CHARS
+                            ):
+                                yield _joined(pending, parts, top)
+                                pending = (None, level, src, message, n, None)
+                                parts = None
+                            else:
+                                parts.append(message)
+                                count += 1
+                                size += len(message) + 1
+
+                                # the record is as severe as its worst line
+                                if level != "INFO" and isinstance(level, str):
+                                    rank = _SEVERITY.get(level)
+
+                                    if rank is not None and rank > top_rank:
+                                        top_rank = rank
+                                        top = level
+
+                            continue
+
+                        if pending is None:
+                            yield (None, level, src, message, n, None)
+
+                            continue
+
+                    if pending is not None:
+                        yield pending if parts is None else _joined(pending, parts, top)
+                        pending = None
+
+                    if structured or timestamp is None or not isinstance(message, str):
+                        # a JSON line is complete; a time-less row of an odd
+                        # kind, or one whose message is no text (a plugin's),
+                        # has nothing to join to or to take lines
+                        yield (timestamp, level, src, message, n, extra)
+                    else:
+                        pending = (timestamp, level, src, message, n, extra)
+                        parts = None
+            except GeneratorExit:
+                raise
+            except BaseException:
+                # the file could not be read to its end: keep what was read
+                if pending is not None:
+                    yield pending if parts is None else _joined(pending, parts, top)
+
+                raise
+
+            if pending is not None:
+                yield pending if parts is None else _joined(pending, parts, top)
+
+            # a last line without a line ending is not finished: whatever is
+            # read after it (tail) continues that same line number
+            partial = n > member_start and not line.endswith(("\n", "\r"))
+    finally:
+        state[0] = n - 1 if partial else n
+
+def _zip_members(source):
+    """One line iterable per readable member of a .zip (the same members and
+    the same message for a damaged one as ``SourceReader.zip_lines``)."""
+    def member_lines(archive, info):
+        try:
+            with archive.open(info, "r") as binary:
+                yield from text_stream(binary)
+        except Exception as exc:
+            print(
+                f"LogP: failed to read {source}!{info.filename}: {exc}",
+                file=sys.stderr,
+            )
+
+    with zipfile.ZipFile(source, "r") as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+
+            if info.filename.lower().endswith(_ZIP_MEMBER_SUFFIXES):
+                yield member_lines(archive, info)
+
+
 def _noop(*args, **kwargs):
     return None
 
@@ -292,6 +505,14 @@ class Ingest:
       from 0.
     * Only one tail loop runs: ``tail()`` returns at once when one is running.
 
+    Records mode (``records=True``, the app only; the database must be made
+    with ``records=True`` too): rows have 6 values - the line number of the
+    record's first line in its file (or zip member) and the extra fields of a
+    JSON line - and lines without time that follow a record are joined to it
+    (see ``_record_rows``).  Tail numbers its lines on from the saved line
+    count and closes the open record at the end of each read (a continuation
+    that arrives in a later read is a row of its own).
+
     Stopping: ``cancel()`` (sets ``cancel_event``) stops everything for good;
     ``LogSession.close`` uses it.  ``cancel_load()`` is the Cancel button: it
     stops the running load at the next chunk of rows, and the flag clears
@@ -323,8 +544,10 @@ class Ingest:
         on_progress=_noop,
         on_cancelled=_noop,
         on_notice=_noop,
+        records=False,
     ):
         self.db = db
+        self.records = bool(records)
         self.parser_registry = parser_registry
         self.reader = reader if reader is not None else SourceReader()
         self.on_source_added = on_source_added
@@ -342,7 +565,11 @@ class Ingest:
         self.sources = []
         self.parsers = {}
         self.positions = {}
+        self.line_counts = {}
+        """Records mode: source -> lines read up to ``positions[source]``
+        (the next tail read numbers its lines from there)."""
 
+        self._loaded_lines = {}  # records mode: lines of a file just loaded
         self._cut = set()  # cut short or failed: ``add`` reloads them
         self._seen = set()  # sources a load was started for (rows may exist)
         self._io_lock = threading.Lock()  # tail pass / loader start per file
@@ -458,6 +685,8 @@ class Ingest:
         self.sources.clear()
         self.parsers.clear()
         self.positions.clear()
+        self.line_counts.clear()
+        self._loaded_lines.clear()
         self._cut.clear()
 
         self.on_sources_cleared()
@@ -661,6 +890,7 @@ class Ingest:
 
                 self.parsers.pop(source, None)
                 self.positions.pop(source, None)
+                self.line_counts.pop(source, None)
 
         return count
 
@@ -690,6 +920,8 @@ class Ingest:
         # first, so tail cannot read the file from 0 in between.
         with self._io_lock:
             self.positions.pop(source, None)
+            self.line_counts.pop(source, None)
+            self._loaded_lines.pop(source, None)
 
             if source in self._seen:
                 self.db.delete_source(source)
@@ -702,6 +934,22 @@ class Ingest:
             written[1] += 1
 
         with timestamps.reference_time(file_reference_time(source)):
+            if self.records and _is_line_parser(parser):
+                state = [0]
+                rows = _record_rows(
+                    _record_parser(parser),
+                    self._members(source),
+                    source,
+                    bad_line,
+                    state,
+                )
+                stopped = self._store(rows, written)
+
+                if not stopped:
+                    self._loaded_lines[source] = state[0]
+
+                return stopped
+
             lines = self.reader.lines(source)
 
             if callable(getattr(parser, "parse_lines", None)):
@@ -716,7 +964,20 @@ class Ingest:
             else:
                 rows = _parse_each(parser, lines, source, bad_line)
 
+            if self.records:  # a plugin's own multi-line reader: no line numbers
+                rows = ((*row, None, None) for row in rows)
+
             return self._store(rows, written)
+
+    def _members(self, source):
+        """The line iterables of a source (see ``_record_rows``): one per
+        member for a .zip, otherwise one."""
+        if str(source).lower().endswith(".zip") and isinstance(
+            self.reader, SourceReader
+        ):
+            return _zip_members(str(source))
+
+        return [self.reader.lines(source)]
 
     def _store(self, rows, written):
         batch = []
@@ -786,6 +1047,8 @@ class Ingest:
     def save_position(self, source):
         """The tail position of a file that was loaded completely: the bytes
         the reader actually read (the file size if the reader does not say)."""
+        lines_read = self._loaded_lines.pop(source, 0)
+
         if source.endswith(COMPRESSED):
             return
 
@@ -799,6 +1062,9 @@ class Ingest:
                 return
 
         self.positions[source] = end
+
+        if self.records:
+            self.line_counts[source] = lines_read
 
     def tail(self):
         """Poll the plain files for new lines while ``live_tail()`` is true
@@ -864,6 +1130,8 @@ class Ingest:
         if size < position:
             position = 0  # the file became smaller: rotated, read from the start
             self.positions[source] = 0
+            if self.records:
+                self.line_counts[source] = 0
 
         if size == position:
             return 0
@@ -899,21 +1167,44 @@ class Ingest:
 
                 text = data[:end].decode(codec, errors="replace")
                 rows = []
+                lines_read = None
 
-                for line in io.StringIO(text, newline=None):
-                    try:
-                        row = parser.parse(line, source)
-                    except Exception:
-                        row = plain_text_row(line, source)
-                        bad += 1
+                if self.records and _is_line_parser(parser):
+                    state = [self.line_counts.get(source, 0)]
+                    counter = [0]
 
-                    if row:
-                        rows.append(row)
+                    def count_bad():
+                        counter[0] += 1
+
+                    rows = list(
+                        _record_rows(
+                            _record_parser(parser),
+                            [io.StringIO(text, newline=None)],
+                            source,
+                            count_bad,
+                            state,
+                        )
+                    )
+                    bad += counter[0]
+                    lines_read = state[0]
+                else:
+                    for line in io.StringIO(text, newline=None):
+                        try:
+                            row = parser.parse(line, source)
+                        except Exception:
+                            row = plain_text_row(line, source)
+                            bad += 1
+
+                        if row:
+                            rows.append((*row, None, None) if self.records else row)
 
                 repaired = self.db.insert(rows)
                 added += len(rows)
                 position += end
                 self.positions[source] = position
+
+                if lines_read is not None:
+                    self.line_counts[source] = lines_read
 
                 if isinstance(repaired, int):
                     bad += repaired

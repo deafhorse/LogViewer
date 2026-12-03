@@ -205,6 +205,45 @@ def normalize(text, now=None):
     return from_match(match, now)
 
 
+_EPOCH_UNITS = (1, 1000, 1_000_000, 1_000_000_000)
+"""Units per second of a number since 1970: seconds, ms, us, ns."""
+
+_EPOCH_MIN_SECONDS = 946_684_800     # 2000-01-01 00:00:00 UTC
+_EPOCH_MAX_SECONDS = 4_133_980_800   # 2101-01-01 00:00:00 UTC
+
+
+def epoch_to_canonical(value):
+    """Canonical local time for a number of seconds / milliseconds /
+    microseconds / nanoseconds since 1970 (the unit is told by the size of the
+    number), or None.  Only a result in the years 2000-2100 is accepted, so
+    ordinary numbers (a counter, a port) are never taken for a time.  Booleans
+    and numeric strings are not converted.  The time is shown in the local time
+    zone of this PC."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+
+    try:
+        if isinstance(value, float) and value != value:  # NaN
+            return None
+
+        for unit in _EPOCH_UNITS:
+            # whole milliseconds since 1970 (integers stay exact)
+            millis = int(value * 1000 // unit)
+            seconds = millis // 1000
+
+            if _EPOCH_MIN_SECONDS <= seconds < _EPOCH_MAX_SECONDS:
+                dt = datetime.fromtimestamp(seconds)
+
+                if 2000 <= dt.year <= 2100:
+                    return _canonical(dt, f"{millis % 1000:03d}")
+
+                return None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+    return None
+
+
 def normalize_or_keep(value, now=None):
     """Like normalize(), but returns ``value`` unchanged when it is not a
     recognised string (numbers, other formats)."""

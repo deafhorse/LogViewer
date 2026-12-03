@@ -265,3 +265,72 @@ def test_cancelled_text_for_files_not_started_and_empty_cut():
     assert "1 file was never started" in logic.cancelled_text("", 0, 10, 1)
     text = logic.cancelled_text("/x/big.log", 0, 0, 0)
     assert "big.log was cut short before any row was loaded" in text
+
+
+# ---- step 3.2: line column and multi-line messages ------------------------------
+
+
+def test_message_summary_one_line_is_unchanged():
+    assert logic.message_summary("plain") == ("plain", None)
+    assert logic.message_summary("") == ("", None)
+    assert logic.message_summary(None) == (None, None)
+
+
+def test_message_summary_shows_first_line_and_count():
+    text = "ERROR boom\n\tat a.b(C.java:1)\n\tat d.e(F.java:2)"
+    assert logic.message_summary(text) == ("ERROR boom (+2 lines)", text)
+    assert logic.message_summary("a\nb") == ("a (+1 line)", "a\nb")
+
+
+def test_message_summary_caps_long_text():
+    first = "x" * (logic.MAX_MESSAGE_CHARS + 50)
+    shown, whole = logic.message_summary(first + "\nnext")
+    assert shown == "x" * logic.MAX_MESSAGE_CHARS + "\u2026 (+1 line)"
+    assert len(whole) == logic.MAX_MESSAGE_CHARS + 1
+
+
+def test_grid_rows_with_a_line_number_cuts_multi_line_messages():
+    base = {"id": 1, "time": "t", "level": "ERROR", "file": "a.log", "source": "/a.log"}
+    plain = dict(base, message="one", line=4, extra=None)
+    joined = dict(base, id=2, message="head\nmore\nmore", line=9, extra='{"a":1}')
+
+    assert logic.grid_rows([plain, joined]) == [
+        {"id": 1, "time": "t", "level": "ERROR", "file": "a.log", "message": "one", "line": 4},
+        {
+            "id": 2, "time": "t", "level": "ERROR", "file": "a.log",
+            "message": "head (+2 lines)", "line": 9, "tip": "head\nmore\nmore",
+        },
+    ]
+
+
+def test_grid_rows_without_a_line_key_keep_the_whole_message():
+    row = {"id": 1, "time": "t", "level": "INFO", "file": "f", "message": "a\nb"}
+    assert logic.grid_rows([row])[0] == {
+        "id": 1, "time": "t", "level": "INFO", "file": "f", "message": "a\nb",
+    }
+
+
+def test_rows_for_the_browser_are_plain_json_data():
+    import json
+
+    joined = {"id": 2, "time": "t", "level": "E", "file": "f", "message": "</script>\nx", "line": 3}
+    text = json.dumps(logic.grid_rows([joined]))
+    assert json.loads(text)[0]["tip"] == "</script>\nx"
+
+
+def test_main_page_has_a_line_column_after_file():
+    from logview.ui import main_page
+
+    names = [c["headerName"] for c in main_page.COLUMNS]
+    assert names == ["Time", "Level", "File", "Line", "Message"]
+
+
+def test_message_summary_line_endings_and_empty_pieces():
+    assert logic.message_summary("a\nb\n") == ("a (+1 line)", "a\nb\n")
+    assert logic.message_summary("a\n") == ("a", None)
+    assert logic.message_summary("\nb") == ("b", None)
+    assert logic.message_summary("\n\nb\nc") == ("b (+1 line)", "\n\nb\nc")
+    shown, whole = logic.message_summary("a\r\nb\r\nc")
+    assert shown == "a (+2 lines)" and "\r" not in shown
+    assert logic.message_summary("a\rb")[0] == "a (+1 line)"
+    assert logic.message_summary("\n\n") == ("", None)

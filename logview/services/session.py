@@ -37,7 +37,9 @@ class SearchResult:
     """Outcome of ``LogSession.search``.
 
     rows   list of dicts: id, time, level, file (name only), source (full
-           path), message - newest first
+           path), message - newest first; in records mode also line (line
+           number in its file, or None) and extra (JSON text of the other
+           fields of a JSON line, or None)
     error  None, or a plain-language message (then rows is empty)
     detail technical text for a debug log (e.g. the raw SQLite message); not
            meant for the user
@@ -332,6 +334,7 @@ class LogSession:
         db_name=None,
         fresh_db=False,
         fast=False,
+        records=False,
         **ingest_callbacks,
     ):
         name = db_name or "logp.db"
@@ -363,7 +366,7 @@ class LogSession:
             if fresh_db:
                 _empty_database_file(db_path)
 
-            self.db = Database(db_path, fast=fast)
+            self.db = Database(db_path, fast=fast, records=records)
 
             if fresh_db:
                 self.db.clear()  # in case a leftover file could not be deleted
@@ -374,6 +377,7 @@ class LogSession:
             self.ingest = Ingest(
                 self.db,
                 self.parsers,
+                records=records,
                 **ingest_callbacks,
             )
         except BaseException:
@@ -384,12 +388,14 @@ class LogSession:
     @classmethod
     def for_app(cls, app_dir=None, **ingest_callbacks):
         """Session of the NiceGUI app: own ``logview.db``, emptied at start,
-        fast storage (WAL, own read connection, paging up to 5000 rows)."""
+        fast storage (WAL, own read connection, paging up to 5000 rows) and
+        records (line numbers, extra JSON fields, joined continuation lines)."""
         return cls(
             app_dir,
             db_name=paths.LOGVIEW_DB_NAME,
             fresh_db=True,
             fast=True,
+            records=True,
             **ingest_callbacks,
         )
 
@@ -424,7 +430,12 @@ class LogSession:
         if error:
             return SearchResult(error=error, detail=detail)
 
-        sql = "SELECT id, timestamp, level, source, message FROM logs"
+        columns = "id, timestamp, level, source, message"
+
+        if self.db.records:
+            columns += ", line, extra"
+
+        sql = f"SELECT {columns} FROM logs"
 
         if where:
             sql += f" WHERE {where}"
@@ -443,19 +454,26 @@ class LogSession:
                 detail=repr(exc),
             )
 
-        return SearchResult(
-            rows=[
-                {
-                    "id": row["id"],
-                    "time": row["timestamp"],
-                    "level": row["level"],
-                    "file": _file_name(row["source"]),
-                    "source": row["source"],
-                    "message": row["message"],
-                }
-                for row in found
-            ]
-        )
+        records = self.db.records
+        rows = []
+
+        for row in found:
+            item = {
+                "id": row["id"],
+                "time": row["timestamp"],
+                "level": row["level"],
+                "file": _file_name(row["source"]),
+                "source": row["source"],
+                "message": row["message"],
+            }
+
+            if records:
+                item["line"] = row["line"]
+                item["extra"] = row["extra"]
+
+            rows.append(item)
+
+        return SearchResult(rows=rows)
 
     def count(self, filter_text=""):
         """Number of rows matching a filter (same filter language and WHERE

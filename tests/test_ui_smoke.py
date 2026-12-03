@@ -123,26 +123,26 @@ async def _scenario(app_dir):
         user.find(marker="path").clear()
         user.find(marker="path").type(str(DATA / "asterisk.log"))
         user.find(marker="open").click()
-        ok = await wait_for(lambda: label_text(user, "rows-label") == "16 rows")
+        ok = await wait_for(lambda: label_text(user, "rows-label") == "11 rows")
         assert ok, (label_text(user, "status"), label_text(user, "count"), label_text(user, "rows-label"))
         rows = await shown_rows(user)
-        assert len(rows) == 16
+        assert len(rows) == 11
         assert {"time", "level", "file", "message"} <= set(rows[0])
         assert rows[0]["file"] == "asterisk.log"
         assert (rows[0]["time"] or "") >= (rows[-1]["time"] or "")  # newest first
-        assert await wait_for(lambda: "Done: 16 rows" in label_text(user, "status"))
+        assert await wait_for(lambda: "Done: 11 rows" in label_text(user, "status"))
 
         # opening the same file again does not load it twice
         user.find(marker="open").click()
         assert await wait_for(lambda: "already open" in label_text(user, "status"))
-        assert len(await shown_rows(user)) == 16
+        assert len(await shown_rows(user)) == 11
 
         # a filter narrows the rows
         user.find(marker="filter").clear()
         user.find(marker="filter").type("level=ERROR").trigger("keydown.enter")
         assert await wait_for(lambda: label_text(user, "rows-label").endswith("matching rows"))
         rows = await shown_rows(user)
-        assert 0 < len(rows) < 16
+        assert 0 < len(rows) < 11
         assert all(r["level"] == "ERROR" for r in rows)
 
         # Clear all empties the grid and the file list
@@ -361,12 +361,12 @@ async def _scenario(app_dir):
             user.find(marker="path").clear()
             user.find(marker="path").type(str(DATA / "asterisk.log"))
             user.find(marker="open").click()
-            assert await wait_for(lambda: label_text(user, "rows-label") == "16 rows")
+            assert await wait_for(lambda: label_text(user, "rows-label") == "11 rows")
             session.db.insert([("2026-12-02 11:00:00.000", "INFO", "p.log", "late")] * 100)
             assert await wait_for(
-                lambda: label_text(user, "rows-label") == "116 rows", seconds=8
+                lambda: label_text(user, "rows-label") == "111 rows", seconds=8
             ), label_text(user, "rows-label")
-            assert lg.total == 116
+            assert lg.total == 111
         finally:
             gate.set()
             session.ingest.on_loaded = real_loaded

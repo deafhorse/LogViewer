@@ -51,6 +51,15 @@ INSERT_SQL = """
     VALUES (?, ?, ?, ?)
 """
 
+INSERT_RECORDS_SQL = """
+    INSERT INTO logs
+        (timestamp, level, source, message, line, extra)
+    VALUES (?, ?, ?, ?, ?, ?)
+"""
+"""Records mode: also the line number and the extra JSON fields."""
+
+RECORD_COLUMNS = (("line", "INTEGER"), ("extra", "TEXT"))
+
 _SURROGATES = re.compile("[\ud800-\udfff]")
 _INT64 = 2 ** 63
 
@@ -89,12 +98,21 @@ def sanitize_value(value):
         return None
 
 
-def sanitize_row(row):
-    """A 4-column row that can always be stored: every value is made
-    storable; a row of the wrong shape becomes a plain INFO row holding its
-    text."""
+def sanitize_row(row, records=False):
+    """A row that can always be stored (4 columns, or 6 in records mode: the
+    line number and the extra fields): every value is made storable; a row of
+    the wrong shape becomes a plain INFO row holding its text.  In records mode
+    a 4-column row gets an empty line number and no extra fields."""
     try:
-        timestamp, level, source, message = row
+        values = tuple(row)
+
+        if records and len(values) == 4:
+            values += (None, None)
+
+        if len(values) != (6 if records else 4):
+            raise ValueError("wrong number of columns")
+
+        timestamp, level, source, message = values[:4]
     except (TypeError, ValueError):
         text = row if isinstance(row, str) else repr(row)
         source = ""
@@ -102,13 +120,32 @@ def sanitize_row(row):
         if isinstance(row, (tuple, list)) and len(row) > 2 and isinstance(row[2], str):
             source = sanitize_text(row[2])  # keep the file it came from
 
-        return (None, "INFO", source, sanitize_text(text))
+        plain = (None, "INFO", source, sanitize_text(text))
 
-    return (
+        return plain + (None, None) if records else plain
+
+    clean = (
         sanitize_value(timestamp),
         sanitize_value(level),
         sanitize_value(source),
         sanitize_value(message),
+    )
+
+    if not records:
+        return clean
+
+    number = values[4]
+
+    if isinstance(number, bool) or not isinstance(number, int) or not (
+        -_INT64 <= number < _INT64
+    ):
+        number = None
+
+    extra = values[5]
+
+    return clean + (
+        number,
+        None if extra is None else sanitize_value(str(extra)),
     )
 
 
@@ -116,7 +153,11 @@ class Database:
     """SQLite storage.
 
     ``fast=False`` (default) is exactly the logp.py behaviour: one
-    connection, one lock.  ``fast=True`` (used by the NiceGUI app only):
+    connection, one lock.  ``records=True`` (NiceGUI app only) adds the
+    columns ``line`` (line number in the file) and ``extra`` (JSON text of the
+    other fields of a JSON log line); rows are then 6-tuples.  A database
+    made without them gets the columns added (``ALTER TABLE``).
+    ``fast=True`` (used by the NiceGUI app only):
 
     * WAL journal and ``synchronous=NORMAL`` (cheaper commits, readers do
       not block the writer and the writer does not block readers);
@@ -129,10 +170,12 @@ class Database:
       can be interrupted (``interrupt_count``).
     """
 
-    def __init__(self, path, *, fast=False):
+    def __init__(self, path, *, fast=False, records=False):
         self.lock = threading.RLock()
         self.read_lock = threading.Lock()
         self.fast = bool(fast)
+        self.records = bool(records)
+        self._insert_sql = INSERT_RECORDS_SQL if self.records else INSERT_SQL
         self.count_lock = threading.Lock()
         self.read_db = None
         self.count_db = None
@@ -226,6 +269,17 @@ class Database:
                     "ON logs(timestamp)"
                 )
 
+            if self.records:
+                have = {
+                    row[1] for row in self.db.execute("PRAGMA table_info(logs)")
+                }
+
+                for name, kind in RECORD_COLUMNS:
+                    if name not in have:
+                        self.db.execute(
+                            f"ALTER TABLE logs ADD COLUMN {name} {kind}"
+                        )
+
             self.db.commit()
 
     def insert(self, rows):
@@ -243,7 +297,7 @@ class Database:
 
         with self.lock:
             try:
-                self.db.executemany(INSERT_SQL, rows)
+                self.db.executemany(self._insert_sql, rows)
                 self.db.commit()
                 return 0
             except Exception:
@@ -260,10 +314,12 @@ class Database:
         try:
             for row in rows:
                 try:
-                    self.db.execute(INSERT_SQL, row)
+                    self.db.execute(self._insert_sql, row)
                 except Exception:
                     repaired += 1
-                    self.db.execute(INSERT_SQL, sanitize_row(row))
+                    self.db.execute(
+                        self._insert_sql, sanitize_row(row, self.records)
+                    )
 
             self.db.commit()
         except BaseException:

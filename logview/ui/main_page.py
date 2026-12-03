@@ -37,11 +37,18 @@ COLUMNS = [
     },
     {"headerName": "File", "field": "file", "width": 200},
     {
+        "headerName": "Line",
+        "field": "line",
+        "width": 80,
+        "type": "rightAligned",
+    },
+    {
         "headerName": "Message",
         "field": "message",
         "flex": 1,
         "minWidth": 300,
-        "tooltipField": "message",
+        # a joined multi-line message shows its first line; the tooltip has all
+        ":tooltipValueGetter": logic.TOOLTIP_JS,
     },
 ]
 

@@ -154,19 +154,74 @@ def cap_text(text, limit=MAX_MESSAGE_CHARS):
     return text[:limit] + "…"
 
 
+TOOLTIP_JS = "(p) => (p.data ? (p.data.tip || p.data.message) : undefined)"
+"""Tooltip of the message column (evaluated in the browser): the whole text of
+a multi-line message, else the message."""
+
+
+def message_summary(message):
+    """``(shown, whole)`` for a message in the grid.  A one-line message is
+    shown as it is (``whole`` is None).  A message of several lines (a joined
+    stack trace or SIP dump) shows its first line plus ``" (+N lines)"`` (N =
+    the lines that are left out); ``whole`` is then the full text, capped like
+    any message, for the tooltip."""
+    if not isinstance(message, str) or (
+        "\n" not in message and "\r" not in message
+    ):
+        return cap_text(message), None
+
+    # any line ending ("\r\n", "\r", "\n"); empty lines at the start and at the
+    # end are not counted, so the shown first line is never empty
+    pieces = message.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    while pieces and not pieces[-1].strip():
+        pieces.pop()
+
+    start = 0
+
+    while start < len(pieces) and not pieces[start].strip():
+        start += 1
+
+    pieces = pieces[start:]
+
+    if not pieces:
+        return "", None
+
+    if len(pieces) == 1:
+        return cap_text(pieces[0]), None
+
+    more = len(pieces) - 1
+    noun = "line" if more == 1 else "lines"
+
+    return f"{cap_text(pieces[0])} (+{more} {noun})", cap_text(message)
+
+
 def grid_rows(rows):
-    """Rows for the grid: only what the four columns and the row id need
-    (the message is capped, see ``MAX_MESSAGE_CHARS``)."""
-    return [
-        {
+    """Rows for the grid: only what the columns and the row id need (the
+    message is capped, see ``MAX_MESSAGE_CHARS``).  A row that has a ``line``
+    (records mode) also gets it, and a message of several lines is cut to its
+    first line (``message_summary``); its whole text goes along as ``tip``."""
+    result = []
+
+    for row in rows:
+        item = {
             "id": row["id"],
             "time": row["time"],
             "level": row["level"],
             "file": row["file"],
             "message": cap_text(row["message"]),
         }
-        for row in rows
-    ]
+
+        if "line" in row:
+            item["line"] = row["line"]
+            item["message"], whole = message_summary(row["message"])
+
+            if whole is not None:
+                item["tip"] = whole
+
+        result.append(item)
+
+    return result
 
 
 BLOCK_SIZE = 300

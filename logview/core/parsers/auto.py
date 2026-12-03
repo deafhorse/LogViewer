@@ -49,6 +49,33 @@ class AutoParser:
 
         return self.text.parse(line, source)
 
+    def parse_record(self, line, source):
+        """Records mode (the loader only): ``(row, extra, structured)``.
+        ``structured`` is True for a JSON line (a complete record of its own,
+        with ``extra`` = its other fields); for every other line ``extra`` is
+        None.  Text order of detection is the same as in ``parse``; the only
+        difference is the JSON epoch time (see ``JSONLogParser.parse_record``)."""
+        first = line[:1]
+
+        if first == "{" or (first.isspace() and line.lstrip().startswith("{")):
+            result = self.json.parse_record(line, source)
+
+            if result[0]:
+                return result
+
+        if first == "[":
+            row = self.asterisk.parse_strict(line, source)
+
+            if row:
+                return row, None, False
+
+        row = self.syslog.parse_strict(line, source)
+
+        if row:
+            return row, None, False
+
+        return self.text.parse(line, source), None, False
+
     handles_bad_lines = True
     """``parse_lines`` accepts ``on_bad_line`` (see below); the loader checks
     this attribute."""

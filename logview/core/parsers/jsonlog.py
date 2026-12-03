@@ -39,6 +39,30 @@ def _storable_timestamp(value):
         return None, "(unreadable value)"
 
 
+_CONSUMED = frozenset((
+    "timestamp", "@timestamp", "time", "level", "severity", "message", "msg",
+))
+"""Keys the parser already shows as time, level and message."""
+
+
+def _extra_json(obj):
+    """Compact JSON text of the fields that are not time / level / message,
+    or None when there are none (or they cannot be written)."""
+    extra = {k: v for k, v in obj.items() if k not in _CONSUMED}
+
+    if not extra:
+        return None
+
+    try:
+        text = json.dumps(extra, separators=(",", ":"), ensure_ascii=False)
+    except Exception:
+        return None
+
+    from logview.core.storage import sanitize_text
+
+    return sanitize_text(text)
+
+
 class JSONLogParser:
     name = "JSON"
 
@@ -46,18 +70,32 @@ class JSONLogParser:
         self.now = now
 
     def parse(self, line, source):
+        return self._build(line, source, False)[0]
+
+    def parse_record(self, line, source):
+        """Records mode (used by the loader only): ``(row, extra, True)`` or
+        ``(None, None, False)`` for a line that is no JSON object.  Differs
+        from ``parse`` in two ways: a number of seconds / ms / us / ns since
+        1970 in the time field becomes a canonical local time (years 2000-2100
+        only), and ``extra`` is the compact JSON text of the other fields (None
+        when there are none).  ``parse`` keeps its old output."""
+        row, extra = self._build(line, source, True)
+
+        return row, extra, row is not None
+
+    def _build(self, line, source, records):
         line = line.rstrip("\r\n")
 
         if not line:
-            return None
+            return None, None
 
         try:
             obj = json.loads(line)
         except Exception:
-            return None
+            return None, None
 
         if not isinstance(obj, dict):
-            return None
+            return None, None
 
         timestamp = (
             obj.get("timestamp")
@@ -65,8 +103,14 @@ class JSONLogParser:
             or obj.get("time")
         )
 
+        if records:
+            converted = timestamps.epoch_to_canonical(timestamp)
+
+            if converted is not None:
+                timestamp = converted
+
         # A recognised time string is stored in the canonical format; anything
-        # else (numbers, unknown formats) is kept unchanged (epoch: step 3.2).
+        # else (other numbers, unknown formats) is kept unchanged.
         timestamp, unusable = _storable_timestamp(
             timestamps.normalize_or_keep(timestamp, self.now)
         )
@@ -87,4 +131,6 @@ class JSONLogParser:
             # not a time the database can sort: keep the value visible
             message = f"{message} [time: {unusable}]"
 
-        return timestamp, level, source, message
+        extra = _extra_json(obj) if records else None
+
+        return (timestamp, level, source, message), extra
