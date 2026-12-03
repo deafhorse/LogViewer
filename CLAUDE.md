@@ -23,13 +23,13 @@ version replaces it.
 - Bash heredocs strip one level of backslashes in this environment: write code that contains
   backslashes (regexes, Windows paths) with the file tool, never a heredoc (tell sub-agents too).
 - No secrets in code, prompts or the repo (keys, passwords, tokens).
-- Local only: the NiceGUI app binds 127.0.0.1 only; nothing is uploaded; the repo is never pushed.
+- Local app, GitHub remote: the NiceGUI app binds 127.0.0.1 only and never uploads log data; the repo connects to GitHub (`deafhorse/LogViewer`) for issues and pushes (never push real logs, databases, exports, or secrets).
 - Custom parser plugins run as Python code: only load them from the user's own plugin folder, never from log content.
 
 ## Working in small steps
 - **One task at a time.** Do only the task the user picked; no unrelated "tidy up". Ideas found on the way go to the open list in HANDOFF.md section 0.
 - **Plan before code** for anything bigger than a small fix: a short plain-English plan, then wait for the user's go-ahead (full-auto mode: write the plan into HANDOFF.md, commit it, and proceed).
-- **Save points:** commit (local only) after every verified step, message says what and why. Never `git reset --hard`, `git push`, force anything or delete files/folders without the user's explicit OK.
+- **Save points:** commit after every verified step, message says what and why (pushing to `origin` is allowed). Never `git reset --hard`, force-push, or delete files/folders without the user's explicit OK.
 - **Prove it:** logic changes are done only when the tests pass; UI changes are looked at in the running program (browser). Report what was NOT checked.
 - **Test efficiently:** while building, run only the tests for the change; run the full suite once, right before the commit.
 - **Behaviour kept:** while porting, the new core must give the same results as `logp.py` for the same input (parsing, filter results). Prove with tests on synthetic sample logs.
@@ -56,8 +56,8 @@ defaults recorded under "Open decisions". Never batch several steps into one com
 - a new package that is not in `requirements.txt` (say which and why);
 - any open decision without a recorded default, or a change that contradicts a recorded
   decision or the architecture (HANDOFF section 3);
-- deleting files or folders, `git reset --hard`, rewriting history, anything with a remote
-  (push/pull/remote add) - these stay forbidden without explicit OK;
+- deleting files or folders, `git reset --hard`, rewriting history, or force-pushing - these stay
+  forbidden without explicit OK;
 - the same test failure still unsolved after 2 fix attempts (report it, don't hack the test);
 - anything that would touch files outside the project folder, real customer logs, the
   network, or secrets;
@@ -103,3 +103,17 @@ Sub-agents do not commit; Opus commits after verifying.
 3. **Build (haiku)** - small steps; parallel only when tasks touch different files.
 4. **Verify (haiku)** - run the relevant tests, report pass/fail only.
 5. **Review (a fresh haiku agent, then opus)** - independent review of the diff against the plan, then the orchestrator's own check; then commit and update HANDOFF.md.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked in GitHub Issues on `deafhorse/LogViewer` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
