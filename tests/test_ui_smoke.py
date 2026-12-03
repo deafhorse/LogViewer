@@ -1368,3 +1368,116 @@ def test_native_open_and_in_app_fallback(tmp_path):
     shutil.copyfile(DATA / "asterisk.log", logs_dir / "alpha.log")
     shutil.copyfile(DATA / "asterisk.log", logs_dir / "beta.log")
     asyncio.run(_native_dialogs_scenario(tmp_path / "app", logs_dir))
+
+
+# ---- the Global Library (3.6): settings survive a restart and Clear all ----
+
+
+async def _global_library_scenario(app_dir):
+    from logview.services.saved_filters import SavedFilterStore
+    from logview.services.settings import SettingsStore
+
+    saved_recent = logic.recent_folders()
+    app_dir.mkdir(parents=True, exist_ok=True)
+    SavedFilterStore(app_dir).save("Keep", 'level="ERROR"')
+    folder = str(DATA)
+    store = SettingsStore(app_dir)
+
+    try:
+        async with simulated_app(app_dir) as (user, hub, session):
+            await user.open("/")
+            with user.client:
+                sidebar = next(iter(ElementFilter(marker="sidebar")))
+            lg = next(iter(user.find(marker="grid").elements)).log_grid
+            lg._js = lambda call: None
+
+            # defaults on a fresh app folder (but the saved filter is there)
+            assert sidebar.visible is True
+            assert lg.order == "desc"
+            assert store.load().notice == ""
+
+            # collapsing the sidebar is remembered
+            user.find(marker="sidebar-toggle").click()
+            assert await wait_for(lambda: not sidebar.visible)
+            assert await wait_for(lambda: store.load().sidebar_visible is False)
+
+            # oldest first is remembered
+            user.find(marker="order").elements.copy().pop().set_value("asc")
+            assert await wait_for(lambda: lg.order == "asc")
+            assert await wait_for(lambda: store.load().sort_order == "asc")
+
+            # opening a log remembers its folder (recent + the browse start)
+            user.find(marker="path").type(str(DATA / "asterisk.log"))
+            user.find(marker="open").click()
+            assert await wait_for(lambda: label_text(user, "rows-label") == "11 rows")
+            assert await wait_for(lambda: store.load().recent_folders[:1] == [folder])
+            assert store.load().last_dialog_dir == folder
+
+            # Clear all empties the workspace only: the Global Library and the
+            # saved filters stay exactly as they are
+            user.find(marker="clear").click()
+            assert await wait_for(lambda: session.ingest.sources == [])
+            state = store.load()
+            assert state.recent_folders[0] == folder
+            assert state.sidebar_visible is False
+            assert state.sort_order == "asc"
+            assert state.last_dialog_dir == folder
+            assert [f.name for f in SavedFilterStore(app_dir).load().filters] == ["Keep"]
+
+        # the same app folder, a new process: everything is still there
+        async with simulated_app(app_dir) as (user, hub, session):
+            await user.open("/")
+            with user.client:
+                sidebar = next(iter(ElementFilter(marker="sidebar")))
+            lg = next(iter(user.find(marker="grid").elements)).log_grid
+            lg._js = lambda call: None
+
+            assert sidebar.visible is False
+            assert lg.order == "asc"
+            assert next(iter(user.find(marker="order").elements)).value == "asc"
+            # the saved filter is still there (the sidebar itself is collapsed)
+            assert await wait_for(lambda: present(user, "saved-chip-Keep"))
+
+            # Browse... opens at the remembered folder and lists it as Recent
+            user.find(marker="browse").click()
+            await user.should_see(marker="fb-address")
+            assert await wait_for(lambda: present(user, "fb-recent-0"))
+            assert chip_of(user, "fb-recent-0").text == folder
+            assert next(iter(user.find(marker="fb-address").elements)).value == folder
+
+            # Clear all still leaves the Global Library alone
+            user.find(marker="fb-cancel").click()
+            user.find(marker="clear").click()
+            assert await wait_for(lambda: session.ingest.sources == [])
+            state = store.load()
+            assert state.recent_folders[0] == folder
+            assert state.sidebar_visible is False and state.sort_order == "asc"
+    finally:
+        logic._recent_folders[:] = saved_recent
+
+
+def test_global_library_survives_restart_and_clear(tmp_path):
+    asyncio.run(_global_library_scenario(tmp_path / "app"))
+
+
+async def _damaged_settings_scenario(app_dir):
+    from logview.services.settings import settings_file
+
+    app_dir.mkdir(parents=True)
+    bad = settings_file(app_dir)
+    bad.write_text("{this is not json", encoding="utf-8")
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        # the page starts with the defaults and says what happened
+        await user.should_see("settings.json is damaged")
+        with user.client:
+            sidebar = next(iter(ElementFilter(marker="sidebar")))
+        assert sidebar.visible is True
+        assert session.ingest.sources == []
+
+    assert bad.read_text(encoding="utf-8") == "{this is not json"  # left as it was
+
+
+def test_damaged_settings_file_gives_a_notice_and_is_kept(tmp_path):
+    asyncio.run(_damaged_settings_scenario(tmp_path / "app"))

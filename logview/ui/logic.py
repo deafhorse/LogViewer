@@ -96,7 +96,9 @@ def limit_entries(entries, cap=MAX_LISTED_ENTRIES):
 MAX_RECENT_FOLDERS = 8
 """How many recently opened folders the browse dialog remembers."""
 
-_recent_folders = []  # in memory for this app process only (saved in step 3.6)
+# In memory for this app process (the page also keeps the persistent list in
+# the Global Library, logview.services.settings); kept for older callers.
+_recent_folders = []
 
 
 def remember_folder(recent, path, cap=MAX_RECENT_FOLDERS):

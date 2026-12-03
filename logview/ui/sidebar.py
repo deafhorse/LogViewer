@@ -71,7 +71,14 @@ class Sidebar:
         self.panels[key] = body
         return body
 
+    def set_visible(self, visible):
+        """Show or hide the sidebar (used when the page applies the saved
+        Global Library setting, without toggling)."""
+        self.visible = bool(visible)
+
+        if self.column is not None:
+            self.column.set_visibility(self.visible)
+
     def toggle(self):
         """Hide the sidebar (the grid takes the width back) or show it again."""
-        self.visible = not self.visible
-        self.column.set_visibility(self.visible)
+        self.set_visible(not self.visible)

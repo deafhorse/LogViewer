@@ -33,6 +33,7 @@ from nicegui import Client, background_tasks, run, ui
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES
+from logview.services.settings import SettingsStore
 from logview.ui import chips, filter_logic, logic, native_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
@@ -87,6 +88,10 @@ class MainPage:
         self.total = None  # None while the count is running
         self.count_failed = False
         self._count_after = 0.0  # throttle while a load streams in
+        # the Global Library: recent folders and screen preferences, shared
+        # by every tab and kept outside the workspace (Clear all leaves it)
+        self.settings = SettingsStore(session.app_dir)
+        self.settings_state = None  # read in build(), before the first view
         self.log_grid = LogGrid(session, COLUMNS)
         self.cell_menu = CellMenu(self)
         self.log_grid.context_handler = self.open_cell_menu
@@ -135,6 +140,15 @@ class MainPage:
         self.queue = self.hub.register()
         client.on_delete(self.close)
 
+        # Read the Global Library before the first view: settings.json is a
+        # small capped local file, so this one read is safe on the page build
+        # (every write goes through run.io_bound in the background).  The
+        # saved order must be in place before the grid's datasource asks for
+        # its first block.
+        self.settings_state = self.settings.load()
+        self.log_grid.order = self.settings_state.sort_order
+        self.log_grid._want_order = self.settings_state.sort_order
+
         # the shell fills the viewport; NiceGUI's page padding would clip the
         # bottom status bar by 16 px on each side
         ui.add_css(".nicegui-content { padding: 0 !important; }")
@@ -152,6 +166,7 @@ class MainPage:
                 # zone 2: collapsible left sidebar
                 self.sidebar = Sidebar(self)
                 self.sidebar.build()
+                self.sidebar.set_visible(self.settings_state.sidebar_visible)
 
                 with ui.column().classes("grow gap-0 h-full").style(
                     "min-width: 0; min-height: 0;"
@@ -204,6 +219,20 @@ class MainPage:
         self.saved_row = self.sidebar.saved_row
         self.saved_panel.bind(self.saved_row, self.history_menu)
 
+        if self.order_toggle.value != self.settings_state.sort_order:
+            # the grid already has the saved order: the toggle's change
+            # handler sees the same order and stops (nothing is re-applied)
+            self.order_toggle.set_value(self.settings_state.sort_order)
+
+        if self.settings_state.notice:
+            ui.notify(
+                self.settings_state.notice,
+                type="warning",
+                multi_line=True,
+                close_button=True,
+                timeout=0,
+            )
+
         self.update_rows_label()
         self.sync_cancel_button()
         self.render_chips()
@@ -229,6 +258,11 @@ class MainPage:
 
     def toggle_sidebar(self, _event=None):
         self.sidebar.toggle()
+        self.settings_state.sidebar_visible = self.sidebar.visible
+        background_tasks.create(
+            run.io_bound(self.settings.set_sidebar_visible, self.sidebar.visible),
+            name="save sidebar setting",
+        )
 
     def toggle_drawer(self, _event=None):
         self.bottom_drawer.toggle()
@@ -810,6 +844,11 @@ class MainPage:
             return
 
         self.show_notes()
+        self.settings_state.sort_order = order
+        background_tasks.create(
+            run.io_bound(self.settings.set_sort_order, order),
+            name="save sort setting",
+        )
 
         if self.total is not None:  # same rows, other direction: no recount
             self.log_grid.set_total(self.total)
@@ -857,13 +896,18 @@ class MainPage:
         elif kind != "folder":
             start = ""
 
+        # open where the dialog was last time, then the recent folders
+        state = await run.io_bound(self.settings.load)
+        recent = ([state.last_dialog_dir] if state.last_dialog_dir else []) + list(
+            state.recent_folders
+        )
         return await run.io_bound(
-            logic.start_folder, start, logic.recent_folders(), str(Path.home())
+            logic.start_folder, start, recent, str(Path.home())
         )
 
     async def browse_clicked(self, _event=None):
         start = await self.dialog_start_folder()
-        chosen = await FolderBrowser().pick(start)
+        chosen = await FolderBrowser(self.settings).pick(start)
 
         if chosen:
             self.path_input.set_value(chosen)
@@ -884,7 +928,7 @@ class MainPage:
         files = list(result.paths)
 
         if files:
-            logic.add_recent_folder(str(Path(files[0]).parent))
+            self.remember_folder(str(Path(files[0]).parent))
             self.start_load(files)
 
     async def open_folder_clicked(self, _event=None):
@@ -918,7 +962,7 @@ class MainPage:
             return
 
         if kind == "file":
-            logic.add_recent_folder(str(Path(path).parent))
+            self.remember_folder(str(Path(path).parent))
             self.start_load([path])
             return
 
@@ -934,7 +978,7 @@ class MainPage:
             )
             return
 
-        logic.add_recent_folder(path)
+        self.remember_folder(path)
         self.set_status(f"Looking for files in {path} ...")
 
         try:
@@ -957,6 +1001,27 @@ class MainPage:
         else:
             self.start_load(files)
 
+    def remember_folder(self, path):
+        """Remember a folder this process and in the Global Library (recent
+        folders and the folder the browse dialog opens in next time)."""
+        path = (path or "").strip()
+
+        if not path:
+            return
+
+        logic.add_recent_folder(path)  # kept for the current process / old callers
+        self.settings_state.recent_folders = logic.remember_folder(
+            self.settings_state.recent_folders, path
+        )
+        self.settings_state.last_dialog_dir = path
+
+        def save():
+            # each call reads the file again, so other tabs lose nothing
+            self.settings.add_recent_folder(path)
+            self.settings.set_last_dialog_dir(path)
+
+        background_tasks.create(run.io_bound(save), name="save recent folder")
+
     async def confirm_many(self, path, count):
         with ui.dialog() as dialog, ui.card():
             ui.label(
@@ -975,7 +1040,10 @@ class MainPage:
         return bool(answer)
 
     async def clear_all(self, _event=None):
-        """Remove all loaded files and their rows (all tabs see it)."""
+        """Remove all loaded files and their rows (all tabs see it).
+
+        This clears the current workspace only: the Global Library settings
+        (recent folders, sidebar, order) and the saved filters stay."""
         if self.loading:
             self.set_status("Loading is still running - wait until it is done, then clear.")
             return

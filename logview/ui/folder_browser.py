@@ -9,9 +9,10 @@ table with name / size / modified.  It only lists names (through
 runs in a worker thread so a slow disk or a big folder cannot freeze the page.
 """
 
-from nicegui import run, ui
+from nicegui import background_tasks, run, ui
 
 from logview.services import browse
+from logview.services.settings import SettingsStore
 from logview.ui import logic
 
 NAME_COLUMNS = [
@@ -53,7 +54,8 @@ class FolderBrowser:
     """One dialog.  ``await FolderBrowser().pick(start)`` returns the chosen
     path (a file, or a folder via "Open"), or None if cancelled."""
 
-    def __init__(self):
+    def __init__(self, settings=None):
+        self.settings = settings if settings is not None else SettingsStore()
         self.current = ""  # "" = nothing shown yet / list of drives
         self.entries = []  # everything in the current folder
         self.selected = None  # the clicked row (dict) or None
@@ -127,7 +129,7 @@ class FolderBrowser:
                 ).mark("fb-open")
                 ui.button("Cancel", on_click=lambda: self.dialog.submit(None)).props(
                     "flat dense"
-                )
+                ).mark("fb-cancel")
 
         self.dialog.open()
         await self._fill_links()
@@ -147,26 +149,36 @@ class FolderBrowser:
         except Exception:  # a failing drive probe must not break the dialog
             roots, links = [], []
 
-        recent = logic.recent_folders()
+        # Recent folders come from the Global Library (they survive restarts
+        # and Clear all); the in-memory list is only a fallback for the moment
+        # before the first background write has finished.
+        state = await run.io_bound(self.settings.load)
+        recent = state.recent_folders or logic.recent_folders()
         self.links_column.clear()
 
         with self.links_column:
             self._link_group("This PC", [(r.name, r.path) for r in roots], "computer")
             self._link_group("Places", [(e.name, e.path) for e in links], "star")
-            self._link_group("Recent", [(p, p) for p in recent], "history")
+            self._link_group(
+                "Recent", [(p, p) for p in recent], "history", marker="fb-recent"
+            )
 
-    def _link_group(self, title, items, icon):
+    def _link_group(self, title, items, icon, marker=None):
         if not items:
             return
 
         ui.label(title).classes("text-xs text-gray-500 pt-2")
 
-        for label, path in items:
-            ui.button(
-                label, icon=icon, on_click=lambda _e, p=path: self._show(p)
-            ).props("flat dense no-caps align=left no-wrap").classes(
-                "w-full fb-link"
-            ).tooltip(path)
+        for number, (label, path) in enumerate(items):
+            button = (
+                ui.button(label, icon=icon, on_click=lambda _e, p=path: self._show(p))
+                .props("flat dense no-caps align=left no-wrap")
+                .classes("w-full fb-link")
+                .tooltip(path)
+            )
+
+            if marker:
+                button.mark(f"{marker}-{number}")
 
     # ---- showing a folder ----------------------------------------------------
 
@@ -193,6 +205,12 @@ class FolderBrowser:
         self.address.set_value(path)
         self._fill_crumbs()
         self._refresh_table(select=select)
+
+        # the next Browse... reopens here, also after a restart
+        background_tasks.create(
+            run.io_bound(self.settings.set_last_dialog_dir, path),
+            name="save dialog folder",
+        )
 
     def _fill_crumbs(self):
         self.crumbs_row.clear()

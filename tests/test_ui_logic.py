@@ -214,6 +214,12 @@ def test_remember_folder_newest_first_no_duplicates_capped():
     assert many[0] == "f19"
 
 
+def test_recent_folder_cap_matches_the_settings_store():
+    from logview.services import settings
+
+    assert settings.MAX_RECENT_FOLDERS == logic.MAX_RECENT_FOLDERS
+
+
 def test_recent_folders_shared_list_returns_copy():
     before = logic.recent_folders()
 
