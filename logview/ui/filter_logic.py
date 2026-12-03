@@ -393,6 +393,17 @@ def has_click_filters(
     )
 
 
+def active_filter_text(text, context=0):
+    """The "Active filter" line: the whole filter, plus a note when entries of
+    context around each match are shown too."""
+    line = "Active filter: " + text
+
+    if context > 0:
+        line += f"  (+ {context} entries of context)"
+
+    return line
+
+
 def compose_saved(items, mode="all"):
     """The active saved filters as one piece of filter text.
 

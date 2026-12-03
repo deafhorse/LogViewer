@@ -183,6 +183,9 @@ class Database:
         self.count_db = None
         self.facet_lock = threading.Lock()
         self.facet_db = None
+        self.version = 0
+        """Goes up after every change of the rows (insert, delete, clear);
+        a result that was computed at an older version may be out of date."""
 
         self.db = sqlite3.connect(
             path,
@@ -306,6 +309,7 @@ class Database:
             try:
                 self.db.executemany(self._insert_sql, rows)
                 self.db.commit()
+                self.version += 1
                 return 0
             except Exception:
                 try:
@@ -336,6 +340,8 @@ class Database:
                 pass
 
             raise
+        finally:
+            self.version += 1
 
         return repaired
 
@@ -347,6 +353,7 @@ class Database:
                 "DELETE FROM logs WHERE source = ?", (source,)
             )
             self.db.commit()
+            self.version += 1
 
             return cur.rowcount
 
@@ -413,6 +420,7 @@ class Database:
         with self.lock:
             self.db.execute("DELETE FROM logs")
             self.db.commit()
+            self.version += 1
 
     def close(self):
         if self.count_db is not None:

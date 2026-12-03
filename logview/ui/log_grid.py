@@ -33,6 +33,7 @@ EVENT_NAME = "logview_rows"
 LOCATE_EVENT = "logview_locate"
 CONTEXT_EVENT = "logview_ctx"
 CONTEXT_COLUMNS = ("time", "level", "file", "message", "line")
+FLASH_MS = 2000  # how long "Show in context" highlights the row
 MAX_SELECTION = 1000  # characters of selected text taken from the browser
 ROW_BUFFER = 10  # rows the grid draws above/below the visible ones (its default)
 MAX_IN_FLIGHT = 2  # block reads at once per grid (the grid asks for 2 at most)
@@ -148,6 +149,19 @@ window.logview = (() => {
     } catch (e) {}
   };
 
+  // Brief highlight of one row (Show in context): ~2 s.  Rows that are drawn
+  // later (the block is still loading) pick it up from the row class rule.
+  lv.flashId = null;
+  lv.flash = (gridId, id) => {
+    lv.gridId = gridId; lv.flashId = id;
+    const a = api(); if (a) a.redrawRows();
+    setTimeout(() => {
+      if (lv.flashId !== id) return;
+      lv.flashId = null;
+      const b = api(); if (b) b.redrawRows();
+    }, %(flash)d);
+  };
+
   lv.refresh = (gridId) => { lv.gridId = gridId; const a = api(); if (a) a.refreshInfiniteCache(); };
   // Jump to row `index` (the row at the time `pin`).  The server found that
   // row in the database, so it exists even if the grid's row count is behind
@@ -180,7 +194,21 @@ window.logview = (() => {
     "buffer": ROW_BUFFER,
     "ctx": CONTEXT_EVENT,
     "maxsel": MAX_SELECTION,
+    "flash": FLASH_MS,
 }
+
+# Context rows (not matches themselves) are grey; the flashed row is yellow.
+_STYLE = """
+<style>
+.lv-context .ag-cell { color: #8a8f98 !important; font-weight: normal !important; }
+.lv-flash { background-color: #fff3a8 !important; }
+</style>
+"""
+
+ROW_CLASS_RULES = (
+    "{ 'lv-context': (p) => !!(p.data && p.data.dim),"
+    " 'lv-flash': (p) => !!(p.data && window.logview.flashId === p.data.id) }"
+)
 
 
 class LogGrid:
@@ -191,12 +219,15 @@ class LogGrid:
         self.columns = columns
         self.filter = ""
         self.order = "desc"  # newest first
+        self.context = 0  # entries of context around each match (0 = none)
+        self.capped = False  # context asked for but not shown (too many rows)
         self.key = 0  # changes with every new view (filter / order)
         self.total = None  # None until the count arrives
         self.element = None
         self.last_error = None
         self._want_filter = ""  # latest requested view (may not be accepted yet)
         self._want_order = "desc"
+        self._want_context = 0
         self._seq = 0  # numbers the calls of apply(); only the newest wins
         self._inflight = 0  # block requests being read right now (this view)
         self.context_handler = None  # async (row_id, column, selection) for a right click
@@ -205,7 +236,7 @@ class LogGrid:
 
     def build(self):
         """Create the grid element (call inside the page)."""
-        ui.add_head_html(f"<script>{_SCRIPT}</script>")
+        ui.add_head_html(f"<script>{_SCRIPT}</script>{_STYLE}")
         ui.on(EVENT_NAME, self.on_rows)
         ui.on(LOCATE_EVENT, self.on_locate)
         ui.on(CONTEXT_EVENT, self.on_context)
@@ -228,6 +259,7 @@ class LogGrid:
                     "preventDefaultOnContextMenu": True,
                     "enableCellTextSelection": True,
                     ":onCellContextMenu": "(p) => window.logview.context(p)",
+                    ":rowClassRules": ROW_CLASS_RULES,
                 }
             )
             .classes("w-full")
@@ -250,8 +282,8 @@ class LogGrid:
 
     # ---- the view -----------------------------------------------------------
 
-    async def apply(self, filter_text=None, order=None):
-        """Show another filter and/or order.  Returns
+    async def apply(self, filter_text=None, order=None, context=None):
+        """Show another filter, order and/or context size.  Returns
         ``(result, filter_changed, committed)``.
 
         Each call changes only what it passes; the rest is whatever was
@@ -266,24 +298,38 @@ class LogGrid:
         if order is not None:
             self._want_order = order
 
+        if context is not None:
+            self._want_context = context
+
         self._seq += 1
         seq = self._seq
         new_filter, new_order = self._want_filter, self._want_order
+        new_context = self._want_context
 
-        probe = await run.io_bound(self.session.search, new_filter, 0, 1, new_order)
+        probe = await run.io_bound(
+            self.session.search, new_filter, 0, 1, new_order, new_context
+        )
 
         if seq != self._seq:
             return probe, False, False  # overtaken by a newer call
 
         if not probe.ok:
             self._want_filter, self._want_order = self.filter, self.order
+            self._want_context = self.context
             return probe, False, True
 
-        filter_changed = new_filter != self.filter
+        # a new context size changes which rows are counted, like a filter -
+        # but only when context really applies (a filter, and not capped)
+        shown_before = self.context if self.filter.strip() and not self.capped else 0
+        shown_now = new_context if new_filter.strip() and not probe.context_capped else 0
+        filter_changed = new_filter != self.filter or shown_now != shown_before
+        self.capped = probe.context_capped
+        self.context = new_context  # (also when the shown rows stay the same)
 
         if filter_changed or new_order != self.order:
             self.filter = new_filter
             self.order = new_order
+            self.context = new_context
             self.reset(interrupt=filter_changed)
         else:
             self.refresh()
@@ -322,6 +368,11 @@ class LogGrid:
             pin = json.dumps(str(target)) if target else "null"
             self._js(f"jump({self.element.id}, {int(index)}, {pin})")
 
+    def flash_row(self, row_id):
+        """Highlight one row for about two seconds."""
+        if self.element is not None:
+            self._js(f"flash({self.element.id}, {int(row_id)})")
+
     def go_top(self):
         if self.element is not None:
             self._js(f"top({self.element.id})")
@@ -345,10 +396,14 @@ class LogGrid:
         except (TypeError, ValueError, OverflowError):
             return None
 
-        text, order = self.filter, self.order
-        result = await run.io_bound(self.session.search, text, start, limit, order)
+        text, order, context = self.filter, self.order, self.context
+        result = await run.io_bound(
+            self.session.search, text, start, limit, order, context
+        )
 
-        if key != self.key or (text, order) != (self.filter, self.order):
+        if key != self.key or (text, order, context) != (
+            self.filter, self.order, self.context
+        ):
             return None  # the view changed while reading: drop the answer
 
         if not result.ok:
@@ -444,11 +499,20 @@ class LogGrid:
         try:
             if pin:
                 result = await run.io_bound(
-                    self.session.position_of_time, self.filter, str(pin), self.order
+                    self.session.position_of_time,
+                    self.filter,
+                    str(pin),
+                    self.order,
+                    self.context,
                 )
             else:
                 result = await run.io_bound(
-                    self.session.position_of_row, self.filter, self.order, stamp, row_id
+                    self.session.position_of_row,
+                    self.filter,
+                    self.order,
+                    stamp,
+                    row_id,
+                    self.context,
                 )
         except Exception:
             return

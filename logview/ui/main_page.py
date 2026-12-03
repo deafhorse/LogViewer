@@ -25,6 +25,7 @@ from nicegui import Client, background_tasks, run, ui
 from logview.core.filter import timevalue
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
+from logview.services.session import CONTEXT_CHOICES
 from logview.services.saved_filters import NameExistsError, SavedFilterError, SavedFilterStore
 from logview.ui import filter_logic, logic
 from logview.ui.folder_browser import FolderBrowser
@@ -89,6 +90,8 @@ class MainPage:
         self._facets_busy = False
         self._facets_after = 0.0
         self._range_applied = ("", "")  # From / To text of the last apply
+        self._warning = ""  # the From / To warning shown in the note line
+        self._cap_note = ""  # why context is not shown (too many rows), or ""
         # saved filters (the file is shared by all tabs; see services/saved_filters.py)
         self.store = SavedFilterStore(session.app_dir)
         self.saved = []  # [SavedFilter], in saved order
@@ -168,6 +171,20 @@ class MainPage:
                 ui.button("Clear filters", on_click=self.clear_filters).props(
                     "dense flat no-caps"
                 ).mark("clear-filters")
+
+                ui.label("Context").classes("text-xs text-gray-600").tooltip(
+                    "With a filter: also show this many entries before and after "
+                    "each match, in the same file (grey)"
+                )
+                self.context_select = (
+                    ui.toggle(
+                        {n: str(n) for n in CONTEXT_CHOICES},
+                        value=0,
+                        on_change=self.context_changed,
+                    )
+                    .props("dense no-caps")
+                    .mark("context")
+                )
 
             self.extras_row = ui.row().classes("w-full items-center gap-1")
             self.extras_row.set_visibility(False)
@@ -403,17 +420,29 @@ class MainPage:
         try:
             while self._count_dirty:
                 self._count_dirty = False
-                text = self.log_grid.filter
-                result = await run.io_bound(self.session.count, text)
+                text, context = self.log_grid.filter, self.log_grid.context
+                result = await run.io_bound(self.session.count, text, context)
 
                 if result.cancelled:
                     self._count_dirty = True  # stopped on purpose; count again
                     continue
 
-                if text != self.log_grid.filter:
+                if (text, context) != (self.log_grid.filter, self.log_grid.context):
                     continue  # the filter changed meanwhile; count again
 
                 self.count_failed = not result.ok
+
+                if result.ok and result.context_capped != self.log_grid.capped:
+                    # rows were added and the filter crossed the context cap
+                    # (or fell back under it): show the other kind of rows
+                    self.log_grid.capped = result.context_capped
+                    self._cap_note = result.context_note
+                    self.show_notes()
+                    self.log_grid.reset(interrupt=False)
+                    self.total = None
+                    self.update_rows_label()
+                    self._count_dirty = True
+                    continue
 
                 if result.ok:
                     self.total = result.total
@@ -537,7 +566,9 @@ class MainPage:
             return False
 
         self._range_applied = (state["time_from"], state["time_to"])
-        result, changed, committed = await self.log_grid.apply(filter_text=text)
+        result, changed, committed = await self.log_grid.apply(
+            filter_text=text, context=self.context_value()
+        )
 
         if not committed or seq != self._apply_seq:
             return None  # a newer request decides
@@ -553,8 +584,9 @@ class MainPage:
             return False
 
         warning = filter_logic.range_warning(state["time_from"], state["time_to"], newest)
-        self.set_note(warning or "", error=bool(warning))
-        self.show_active_filter(text)
+        self._warning = warning or ""
+        self._cap_note = result.context_note
+        self.show_notes()
 
         if changed:
             self.total = None  # shows "counting..." until the new count
@@ -583,14 +615,41 @@ class MainPage:
         if await self.apply_filter() is True and typed:
             background_tasks.create(self.record_history(typed), name="filter history")
 
-    def show_active_filter(self, text):
+    def show_notes(self):
+        """The note line (From / To warning, then why context is not shown)
+        and the Active filter line, from what the last apply / count found."""
+        self.set_note(
+            "\n".join(part for part in (self._warning, self._cap_note) if part),
+            error=bool(self._warning),
+        )
+        self.show_active_filter(self.log_grid.filter, context_applied=not self._cap_note)
+
+    def show_active_filter(self, text, context_applied=False):
         """The line under the bar: the whole filter as text (hidden when only
-        the typed filter is in use - it is in its own box)."""
-        if filter_logic.has_click_filters(**self.click_state()) and text:
-            self.active_line.set_text("Active filter: " + text)
+        the typed filter is in use - it is in its own box, unless context is
+        on).  ``context_applied``: context rows are really shown."""
+        context = self.context_value() if context_applied else 0
+        clicks = filter_logic.has_click_filters(**self.click_state())
+
+        if (clicks or context) and text:
+            self.active_line.set_text(filter_logic.active_filter_text(text, context))
             self.active_line.set_visibility(True)
         else:
             self.active_line.set_visibility(False)
+
+    def context_value(self):
+        """Entries of context chosen in the selector (0 = none)."""
+        value = self.context_select.value
+
+        return value if value in CONTEXT_CHOICES else 0
+
+    async def context_changed(self, _event=None):
+        if self.context_value() == self.log_grid.context:
+            return
+
+        if await self.apply_filter() is False:
+            # not applied (e.g. a bad typed filter): the toggle goes back
+            self.context_select.set_value(self.log_grid.context)
 
     async def range_blur(self, _event=None):
         """Leaving From / To applies the range when it was edited."""
@@ -1148,7 +1207,17 @@ class MainPage:
         choices = self.cell_choices(row, column, selection)
 
         if not choices:
-            return
+            choices = {"title": "Row", "buttons": []}
+
+        # on every cell: forget all filters and show this row among its neighbours
+        choices["buttons"] = [
+            *choices["buttons"],
+            (
+                "ctx-show",
+                "Show in context (clears all filters)",
+                ("show_context", (row_id, row["time"])),
+            ),
+        ]
 
         if self._menu_dialog is not None:
             self.discard(self._menu_dialog)
@@ -1265,6 +1334,10 @@ class MainPage:
 
         kind, value = action
 
+        if kind == "show_context":
+            await self.show_in_context(*value)
+            return
+
         def mutate():
             if kind == "only_level":
                 self.level_chips.show_only(value)
@@ -1291,6 +1364,44 @@ class MainPage:
 
         await self.change(mutate)
 
+    async def show_in_context(self, row_id, stamp):
+        """Clear every filter (chips, time range, Also, saved filters and the
+        typed box - same as Clear filters), then jump to the row and flash it."""
+        if not isinstance(stamp, str) or not stamp:
+            # checked first: nothing is cleared for a row that cannot be found
+            self.set_note(
+                "That row has no time, so it cannot be located. "
+                "The filters were left as they are.",
+                error=True,
+            )
+            return
+
+        self.reset_click_filters()
+        self.filter_input.set_value("")
+
+        if await self.apply_filter() is not True:
+            return  # a newer change took over, or the note says why
+
+        key = self.log_grid.key
+        result = await run.io_bound(
+            self.session.position_of_row, "", self.log_grid.order, stamp, row_id, 0
+        )
+
+        if key != self.log_grid.key:
+            return  # the view changed meanwhile: the position is stale
+
+        if not result.ok:
+            self.set_note(result.error, error=True)
+            return
+
+        if self.total is not None and result.index >= self.total:
+            self._count_after = 0.0
+            self._count_dirty = True  # the rows are there, the count is behind
+
+        self.log_grid.jump_to(result.index)
+        self.log_grid.flash_row(row_id)
+        self.set_note("Showing the row among all rows (all filters cleared).")
+
     async def order_changed(self, event):
         order = event.value
 
@@ -1306,7 +1417,7 @@ class MainPage:
             self.set_note(result.error, error=True)
             return
 
-        self.set_note("")
+        self.show_notes()
 
         if self.total is not None:  # same rows, other direction: no recount
             self.log_grid.set_total(self.total)
@@ -1325,6 +1436,7 @@ class MainPage:
             self.log_grid.filter,
             text,
             self.log_grid.order,
+            self.log_grid.context,
         )
 
         if key != self.log_grid.key:

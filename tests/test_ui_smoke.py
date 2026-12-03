@@ -945,3 +945,142 @@ async def _saved_filters_damaged_scenario(app_dir):
 
 def test_damaged_saved_filters_file_gives_a_notice_and_is_kept(tmp_path):
     asyncio.run(_saved_filters_damaged_scenario(tmp_path / "app"))
+
+
+async def _context_scenario(app_dir):
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        calls = []
+        lg._js = calls.append
+        rows = []
+
+        for i in range(60):  # a.log: 0..29, b.log: 30..59; HIT on rows 10 and 45
+            source = "/v/a.log" if i < 30 else "/v/b.log"
+            text = f"hit {i}" if i in (10, 45) else f"quiet {i}"
+            rows.append((f"2026-12-02 10:00:{i:02d}.000", "INFO", source, text))
+
+        session.db.insert(rows)
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "60 rows")
+
+        user.find(marker="filter").type("hit").trigger("keydown.enter")
+        assert await wait_for(lambda: label_text(user, "rows-label") == "2 matching rows")
+        assert lg.context == 0
+        assert all("dim" not in r for r in await shown_rows(user))
+
+        # Context 2: every match plus 2 rows before and after it, same file
+        context = next(iter(user.find(marker="context").elements))
+        context.set_value(2)
+        assert await wait_for(lambda: lg.context == 2)
+        assert await wait_for(lambda: label_text(user, "rows-label") == "10 matching rows")
+        shown = await shown_rows(user)
+        assert len(shown) == 10
+        assert [bool(r.get("dim")) for r in shown].count(True) == 8  # grey rows
+        assert {r["message"] for r in shown if not r.get("dim")} == {"hit 10", "hit 45"}
+        assert await wait_for(
+            lambda: "(+ 2 entries of context)" in label_text(user, "active-filter")
+        )
+        assert active_line(user).visible
+
+        context.set_value(5)
+        assert await wait_for(lambda: label_text(user, "rows-label") == "22 matching rows")
+
+        # Show in context: right click on a grey row, on a cell that has no filter choices
+        grey = next(r for r in await shown_rows(user) if r.get("dim"))
+        calls.clear()
+
+        with user.client:
+            await lg.on_context(SimpleNamespace(args={"id": grey["id"], "col": "line", "sel": ""}))
+
+        await user.should_see(marker="ctx-show")
+        user.find(marker="ctx-show").click()
+        assert await wait_for(lambda: lg.filter == "")
+        assert await wait_for(lambda: label_text(user, "rows-label") == "60 rows")
+        assert (next(iter(user.find(marker="filter").elements)).value or "") == ""
+        assert not active_line(user).visible
+        assert await wait_for(lambda: any("jump(" in c for c in calls))
+        assert any(f"flash(" in c and str(grey["id"]) in c for c in calls)
+        jump = next(c for c in calls if "jump(" in c)
+        # newest first: the row's position is the number of newer rows
+        assert f", {60 - grey['id']}," in jump
+        assert "hit" not in label_text(user, "count")
+
+
+def test_context_selector_and_show_in_context(tmp_path):
+    asyncio.run(_context_scenario(tmp_path / "app"))
+
+
+async def _context_state_scenario(app_dir, monkeypatch):
+    from logview.services import session as session_mod
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        calls = []
+        lg._js = calls.append
+        rows = [
+            (f"2026-12-02 10:00:{i:02d}.000", "INFO", "/v/a.log", f"hit {i}" if i in (10, 30) else f"quiet {i}")
+            for i in range(50)
+        ]
+        rows.append((None, "INFO", "/v/a.log", "notime row"))
+        session.db.insert(rows)
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "51 rows")
+        context = next(iter(user.find(marker="context").elements))
+
+        # context with no filter: nothing to show, so the view is not reset
+        key = lg.key
+        context.set_value(2)
+        assert await wait_for(lambda: lg.context == 2)
+        assert lg.key == key and label_text(user, "rows-label") == "51 rows"
+
+        # a bad typed filter: not applied, and the toggle goes back to its old value
+        context.set_value(0)
+        assert await wait_for(lambda: lg.context == 0)
+        user.find(marker="filter").type("level=").trigger("keydown.enter")
+        assert await wait_for(lambda: "Filter not applied" in label_text(user, "count"))
+        context.set_value(5)
+        assert await wait_for(lambda: context.value == 0)
+        assert lg.context == 0
+
+        # a good filter, then context 2: rows follow
+        next(iter(user.find(marker="filter").elements)).set_value("hit")
+        user.find(marker="filter").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == "hit")
+        context.set_value(2)
+        assert await wait_for(lambda: label_text(user, "rows-label") == "10 matching rows")
+
+        # the filter crosses the cap while rows are added: the view flips to the
+        # plain filter, with the note, and flips back when it falls under the cap
+        monkeypatch.setattr(session_mod, "CONTEXT_MAX_MATCHES", 3)
+        key = lg.key
+        session.db.insert([(f"2026-12-02 10:01:0{i}.000", "INFO", "/v/a.log", f"hit more {i}") for i in range(3)])
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: lg.capped)
+        assert lg.key > key
+        assert await wait_for(lambda: label_text(user, "rows-label") == "5 matching rows")
+        assert "Context is shown only when" in label_text(user, "count")
+        assert not active_line(user).visible  # no context to announce
+
+        # Show in context on a row without a time: filters are kept, a note says why
+        monkeypatch.setattr(session_mod, "CONTEXT_MAX_MATCHES", 10_000)
+        next(iter(user.find(marker="filter").elements)).set_value("notime")
+        user.find(marker="filter").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == "notime")
+        context.set_value(0)
+        assert await wait_for(lambda: lg.context == 0)
+        row_id = (await shown_rows(user))[0]["id"]
+
+        with user.client:
+            await lg.on_context(SimpleNamespace(args={"id": row_id, "col": "message", "sel": ""}))
+
+        await user.should_see(marker="ctx-show")
+        user.find(marker="ctx-show").click()
+        assert await wait_for(lambda: "has no time" in label_text(user, "count"))
+        assert lg.filter == "notime"
+        assert (next(iter(user.find(marker="filter").elements)).value or "") == "notime"
+
+
+def test_context_view_state(tmp_path, monkeypatch):
+    asyncio.run(_context_state_scenario(tmp_path / "app", monkeypatch))

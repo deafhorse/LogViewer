@@ -212,6 +212,9 @@ def grid_rows(rows):
             "message": cap_text(row["message"]),
         }
 
+        if row.get("is_match") is False:  # a context row (grey in the grid)
+            item["dim"] = True
+
         if "line" in row:
             item["line"] = row["line"]
             item["message"], whole = message_summary(row["message"])

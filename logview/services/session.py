@@ -12,10 +12,15 @@ Creating a session creates the application folders (``ensure_dirs``) inside
 touched.
 """
 
+import json
 import os
 import re
 import sqlite3
 import sys
+import threading
+from array import array
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,6 +64,8 @@ class SearchResult:
     rows: list = field(default_factory=list)
     error: str | None = None
     detail: str | None = None
+    context_capped: bool = False
+    context_note: str = ""
 
     @property
     def ok(self):
@@ -80,6 +87,8 @@ class CountResult:
     error: str | None = None
     detail: str | None = None
     cancelled: bool = False
+    context_capped: bool = False
+    context_note: str = ""
 
     @property
     def ok(self):
@@ -131,6 +140,85 @@ class FacetResult:
 
 ORDERS = ("desc", "asc")
 """The two row orders: newest first (default) and oldest first."""
+
+CONTEXT_CHOICES = (0, 2, 5, 10)
+"""Entries of context the screen offers (before and after each match)."""
+
+CONTEXT_MAX = 100
+"""Largest context size the session accepts (the screen offers less)."""
+
+CONTEXT_MAX_MATCHES = 10_000
+"""Context is built only when the filter has at most this many matches."""
+
+CONTEXT_CACHE_SIZE = 4
+"""Match lists (of at most ``CONTEXT_MAX_MATCHES`` ids) kept for reuse."""
+
+CONTEXT_MAX_ROWS = 200_000
+"""Context is built only when it adds up to at most this many rows."""
+
+CONTEXT_SET_CACHE_SIZE = 2
+"""Finished context sets kept for reuse."""
+
+CONTEXT_CAPPED_NOTE = (
+    f"Context is shown only when {CONTEXT_MAX_MATCHES:,} or fewer rows match "
+    "- narrow the filter."
+)
+
+CONTEXT_TOO_MANY_NOTE = (
+    "Context would add too many rows - narrow the filter or pick fewer "
+    "context entries."
+)
+
+
+class _ContextSet:
+    """The finished rows of a filter with context, in ascending order (time,
+    then id; rows without a time first - exactly ``ORDER BY timestamp ASC, id
+    ASC``).  Newest first is this list read backwards.
+
+    ids     ``array('q')`` of row ids
+    times   the parallel times (None for the first ``nulls`` entries)
+    flags   ``bytearray``: 1 for a match, 0 for a context row
+    """
+
+    __slots__ = ("ids", "times", "flags", "nulls")
+
+    def __init__(self, found):
+        self.ids = array("q", (row[0] for row in found))
+        self.times = [row[1] for row in found]
+        self.flags = bytearray(1 if row[2] else 0 for row in found)
+        self.nulls = 0
+
+        while self.nulls < len(self.times) and self.times[self.nulls] is None:
+            self.nulls += 1
+
+    def newest_dated(self):
+        """The newest stored time that starts with a date, or None."""
+        for i in range(len(self.times) - 1, self.nulls - 1, -1):
+            value = self.times[i]
+
+            if isinstance(value, str) and _DATE_START.match(value):
+                return value
+
+        return None
+
+    def index_of_time(self, target, order):
+        """Position of a time: newest first = rows newer than it; oldest
+        first = rows older than it (rows without a time count there)."""
+        if order == "desc":
+            return len(self.ids) - bisect_right(self.times, target, self.nulls)
+
+        return bisect_left(self.times, target, self.nulls)
+
+    def index_of_row(self, stamp, row_id, order):
+        """Rows that come before the row (``stamp``, ``row_id``)."""
+        low = bisect_left(self.times, stamp, self.nulls)
+        high = bisect_right(self.times, stamp, self.nulls)
+
+        if order == "desc":
+            return len(self.ids) - bisect_right(self.ids, row_id, low, high)
+
+        return bisect_left(self.ids, row_id, low, high)
+
 
 def explain_filter_error(exc):
     """Turn an exception from the filter parser into a plain-language text."""
@@ -336,6 +424,9 @@ class LogSession:
             # the app (records mode) gets the new filter language; the plain
             # session keeps logp.py's, which the reference tests compare with
             self.filters = AppFilterEngine() if records else FilterEngine()
+            self._ctx_cache = OrderedDict()  # see _match_ids
+            self._ctx_sets = OrderedDict()  # see _context_set
+            self._ctx_lock = threading.Lock()
             self.highlight_rules = []
             self.ingest = Ingest(
                 self.db,
@@ -362,7 +453,165 @@ class LogSession:
             **ingest_callbacks,
         )
 
-    def search(self, filter_text="", offset=0, limit=ROW_LIMIT, order="desc"):
+    @staticmethod
+    def _clean_context(context):
+        """The context size as an int, or None when it is not valid."""
+        if isinstance(context, bool):
+            return None
+
+        try:
+            context = int(context)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        return context if 0 <= context <= CONTEXT_MAX else None
+
+    def _match_ids(self, where, params, run):
+        """The ids of the rows a filter matches, or None when there are more
+        than ``CONTEXT_MAX_MATCHES``.  The answer is remembered per filter
+        and per state of the data (``Database.version``), so a new context
+        size or a page does not search the whole table again; any change of
+        the data (a load, a tail, a reload) makes it fresh again."""
+        key = (where, tuple(params), self.db.version)
+
+        with self._ctx_lock:
+            if key in self._ctx_cache:
+                self._ctx_cache.move_to_end(key)
+                return self._ctx_cache[key]
+
+        _, found = run(
+            f"SELECT id FROM logs WHERE {where} LIMIT ?",
+            [*params, CONTEXT_MAX_MATCHES + 1],
+        )
+        ids = None if len(found) > CONTEXT_MAX_MATCHES else [row[0] for row in found]
+
+        with self._ctx_lock:
+            self._ctx_cache[key] = ids
+            self._ctx_cache.move_to_end(key)
+
+            while len(self._ctx_cache) > CONTEXT_CACHE_SIZE:
+                self._ctx_cache.popitem(last=False)
+
+        return ids
+
+    def _context_set(self, where, params, context, run):
+        """``(set, note)`` for a filter with context.
+
+        ``set`` is a ``_ContextSet`` (the finished rows, built once per
+        filter, size and state of the data and then remembered), or None when
+        the plain filter applies: no context asked for or no filter (note
+        ""), or the view is capped (note says why: more than
+        ``CONTEXT_MAX_MATCHES`` matches, or more than ``CONTEXT_MAX_ROWS``
+        rows with context).  ``run`` is the caller's own connection.
+
+        The window is by row id inside one file: one worker loads one file
+        at a time, so a file's ids run on without gaps.  Known limit: tail
+        batches of other files that arrive during the first load can leave id
+        gaps inside a file, so fewer than N entries may show at such a batch
+        boundary.  ``+r.source`` keeps SQLite on the primary key range
+        instead of the source index; the ids go in as one bound JSON text
+        and the sizes are bound too."""
+        if context <= 0 or not where:
+            return None, ""
+
+        key = (where, tuple(params), self.db.version, context)
+
+        with self._ctx_lock:
+            if key in self._ctx_sets:
+                self._ctx_sets.move_to_end(key)
+                return self._ctx_sets[key]
+
+        ids = self._match_ids(where, params, run)
+
+        if ids is None:
+            answer = (None, CONTEXT_CAPPED_NOTE)
+        else:
+            # CROSS JOIN keeps SQLite from reordering the loops: the matches
+            # are the outer loop, each one reads a small primary-key range
+            # (the match's file is looked up by id, per match)
+            _, found = run(
+                "WITH m(id) AS MATERIALIZED (SELECT value FROM json_each(?)), "
+                "ctx(cid, is_match) AS (SELECT r.id, MAX(r.id = m.id) "
+                "FROM m CROSS JOIN logs AS ms ON ms.id = m.id "
+                "CROSS JOIN logs AS r ON r.id BETWEEN m.id - ? AND m.id + ? "
+                "AND +r.source IS ms.source GROUP BY r.id) "
+                "SELECT ctx.cid, logs.timestamp, ctx.is_match "
+                "FROM ctx CROSS JOIN logs ON logs.id = ctx.cid "
+                "ORDER BY timestamp ASC, id ASC LIMIT ?",
+                [json.dumps(ids), context, context, CONTEXT_MAX_ROWS + 1],
+            )
+
+            if len(found) > CONTEXT_MAX_ROWS:
+                answer = (None, CONTEXT_TOO_MANY_NOTE)
+            else:
+                answer = (_ContextSet(found), "")
+
+        with self._ctx_lock:
+            self._ctx_sets[key] = answer
+            self._ctx_sets.move_to_end(key)
+
+            while len(self._ctx_sets) > CONTEXT_SET_CACHE_SIZE:
+                self._ctx_sets.popitem(last=False)
+
+        return answer
+
+    def _row_item(self, row):
+        item = {
+            "id": row["id"],
+            "time": row["timestamp"],
+            "level": row["level"],
+            "file": _file_name(row["source"]),
+            "source": row["source"],
+            "message": row["message"],
+        }
+
+        if self.db.records:
+            item["line"] = row["line"]
+            item["extra"] = row["extra"]
+
+        return item
+
+    def _context_page(self, cset, offset, limit, order):
+        """The rows ``offset..offset+limit`` of a context set in the given
+        order, fetched by id in one query (the order is the set's)."""
+        total = len(cset.ids)
+
+        if order == "asc":
+            picks = range(min(offset, total), min(total, offset + limit))
+        else:
+            top = total - offset
+            picks = range(top - 1, max(0, top - limit) - 1, -1) if top > 0 else range(0)
+
+        wanted = [cset.ids[i] for i in picks]
+
+        if not wanted:
+            return []
+
+        columns = "id, timestamp, level, source, message"
+
+        if self.db.records:
+            columns += ", line, extra"
+
+        _, found = self.db.read_query(
+            f"SELECT {columns} FROM logs WHERE id IN (SELECT value FROM json_each(?))",
+            [json.dumps(wanted)],
+        )
+        by_id = {row["id"]: row for row in found}
+        rows = []
+
+        for i in picks:
+            row = by_id.get(cset.ids[i])  # a row deleted meanwhile is skipped
+
+            if row is not None:
+                item = self._row_item(row)
+                item["is_match"] = bool(cset.flags[i])
+                rows.append(item)
+
+        return rows
+
+    def search(
+        self, filter_text="", offset=0, limit=ROW_LIMIT, order="desc", context=0
+    ):
         """Rows matching a filter, newest first (``order="desc"``, the
         default, same order and filter language as logp.py) or oldest first
         (``"asc"``).  An empty filter means all rows.
@@ -371,6 +620,11 @@ class LogSession:
         text.  ``offset`` / ``limit`` are clamped to sane maximums.  Filter
         values are bound as SQL parameters; ``order`` is checked against a
         fixed list and only ever picks one of two fixed SQL texts.
+
+        ``context`` > 0 (with a filter): every match plus that many entries
+        before and after it in the same file; each row then has ``is_match``.
+        ``context_capped`` / ``context_note`` say when the plain filter was
+        used instead because the view would be too big.
         """
         if order not in ORDERS:
             return SearchResult(
@@ -388,27 +642,37 @@ class LogSession:
                 error="The page position is not valid. Reload the list."
             )
 
+        context = self._clean_context(context)
+
+        if context is None:
+            return SearchResult(error="The context size is not valid.")
+
         where, params, error, detail = self._compile(filter_text)
 
         if error:
             return SearchResult(error=error, detail=detail)
 
-        columns = "id, timestamp, level, source, message"
-
-        if self.db.records:
-            columns += ", line, extra"
-
-        sql = f"SELECT {columns} FROM logs"
-
-        if where:
-            sql += f" WHERE {where}"
-
-        if order == "asc":
-            sql += " ORDER BY timestamp ASC, id ASC LIMIT ? OFFSET ?"
-        else:
-            sql += " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
-
         try:
+            cset, note = self._context_set(where, params, context, self.db.read_query)
+
+            if cset is not None:
+                return SearchResult(rows=self._context_page(cset, offset, limit, order))
+
+            columns = "id, timestamp, level, source, message"
+
+            if self.db.records:
+                columns += ", line, extra"
+
+            sql = f"SELECT {columns} FROM logs"
+
+            if where:
+                sql += f" WHERE {where}"
+
+            if order == "asc":
+                sql += " ORDER BY timestamp ASC, id ASC LIMIT ? OFFSET ?"
+            else:
+                sql += " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
+
             _, found = self.db.read_query(sql, [*params, limit, offset])
         except (sqlite3.Error, OverflowError) as exc:
             return SearchResult(
@@ -417,41 +681,39 @@ class LogSession:
                 detail=repr(exc),
             )
 
-        records = self.db.records
-        rows = []
+        return SearchResult(
+            rows=[self._row_item(row) for row in found],
+            context_capped=bool(note),
+            context_note=note,
+        )
 
-        for row in found:
-            item = {
-                "id": row["id"],
-                "time": row["timestamp"],
-                "level": row["level"],
-                "file": _file_name(row["source"]),
-                "source": row["source"],
-                "message": row["message"],
-            }
-
-            if records:
-                item["line"] = row["line"]
-                item["extra"] = row["extra"]
-
-            rows.append(item)
-
-        return SearchResult(rows=rows)
-
-    def count(self, filter_text=""):
+    def count(self, filter_text="", context=0):
         """Number of rows matching a filter (same filter language and WHERE
-        as ``search``).  Never raises: a bad filter gives ``error`` text."""
+        as ``search``), with ``context`` entries around each match when asked
+        for (same rows as ``search``).  Never raises: a bad filter gives
+        ``error`` text.  ``context_capped`` tells that the plain filter was
+        counted because the view would be too big."""
+        context = self._clean_context(context)
+
+        if context is None:
+            return CountResult(error="The context size is not valid.")
+
         where, params, error, detail = self._compile(filter_text)
 
         if error:
             return CountResult(error=error, detail=detail)
 
-        sql = "SELECT COUNT(*) FROM logs"
-
-        if where:
-            sql += f" WHERE {where}"
-
         try:
+            cset, note = self._context_set(where, params, context, self.db.count_query)
+
+            if cset is not None:
+                return CountResult(total=len(cset.ids))
+
+            sql = "SELECT COUNT(*) FROM logs"
+
+            if where:
+                sql += f" WHERE {where}"
+
             _, found = self.db.count_query(sql, params)
         except sqlite3.OperationalError as exc:
             if "interrupted" in str(exc).lower():
@@ -469,9 +731,13 @@ class LogSession:
                 detail=repr(exc),
             )
 
-        return CountResult(total=found[0][0])
+        return CountResult(
+            total=found[0][0], context_capped=bool(note), context_note=note
+        )
 
-    def position_of_time(self, filter_text="", time_text="", order="desc"):
+    def position_of_time(
+        self, filter_text="", time_text="", order="desc", context=0
+    ):
         """Row position (0-based) where a time lies in the rows of a filter,
         in the given order, so the screen can scroll there.
 
@@ -496,14 +762,41 @@ class LogSession:
         except ValueError as exc:
             return PositionResult(error=str(exc))
 
+        context = self._clean_context(context)
+
+        if context is None:
+            return PositionResult(error="The context size is not valid.")
+
         where, params, error, detail = self._compile(filter_text)
 
         if error:
             return PositionResult(error=error, detail=detail)
 
-        base = " WHERE " + where if where else ""
+        no_date = PositionResult(
+            error="There are no rows with a date to jump to. "
+            "Type the date too, e.g. 2026-12-02 10:30."
+        )
 
         try:
+            cset, _note = self._context_set(where, params, context, self.db.read_query)
+
+            if cset is not None:
+                if date is None:
+                    newest = cset.newest_dated()
+
+                    if not newest:
+                        return no_date
+
+                    date = newest[:10]
+
+                target = f"{date} {last if order == 'desc' else first}"
+
+                return PositionResult(
+                    index=cset.index_of_time(target, order), target=target
+                )
+
+            base = " WHERE " + where if where else ""
+
             if date is None:
                 glue = " AND " if where else " WHERE "
                 _, found = self.db.read_query(
@@ -514,10 +807,7 @@ class LogSession:
                 newest = found[0][0] if found else None
 
                 if not newest:
-                    return PositionResult(
-                        error="There are no rows with a date to jump to. "
-                        "Type the date too, e.g. 2026-12-02 10:30."
-                    )
+                    return no_date
 
                 date = str(newest)[:10]
 
@@ -553,7 +843,9 @@ class LogSession:
 
         return PositionResult(index=int(found[0][0]), target=target)
 
-    def position_of_row(self, filter_text="", order="desc", timestamp="", row_id=0):
+    def position_of_row(
+        self, filter_text="", order="desc", timestamp="", row_id=0, context=0
+    ):
         """Row position (0-based) of one known row in the rows of a filter,
         in the given order: the number of matching rows that come before it
         (same sort as ``search``: time, then id).  Used to keep the same row
@@ -570,13 +862,15 @@ class LogSession:
         if not isinstance(timestamp, str) or not timestamp:
             return PositionResult(error="That row has no time to locate it by.")
 
+        context = self._clean_context(context)
+
+        if context is None:
+            return PositionResult(error="The context size is not valid.")
+
         where, params, error, detail = self._compile(filter_text)
 
         if error:
             return PositionResult(error=error, detail=detail)
-
-        glue = " AND (" if where else " WHERE ("
-        base = " WHERE " + where if where else ""
 
         if order == "desc":
             cond = "timestamp > ? OR (timestamp = ? AND id > ?)"
@@ -584,6 +878,16 @@ class LogSession:
             cond = "timestamp IS NULL OR timestamp < ? OR (timestamp = ? AND id < ?)"
 
         try:
+            cset, _note = self._context_set(where, params, context, self.db.read_query)
+
+            if cset is not None:
+                return PositionResult(
+                    index=cset.index_of_row(timestamp, row_id, order),
+                    target=timestamp,
+                )
+
+            glue = " AND (" if where else " WHERE ("
+            base = " WHERE " + where if where else ""
             _, found = self.db.read_query(
                 "SELECT COUNT(*) FROM logs" + base + glue + cond + ")",
                 [*params, timestamp, timestamp, row_id],
