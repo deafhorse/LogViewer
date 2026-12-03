@@ -333,6 +333,14 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
        - History: last 20 applied filters in a dropdown on the box.
        - Context lines: "Show N lines around matches" (0/2/5/10) - matching rows bold, the
          others dimmed; built via SQL on id ranges per file (records mode line numbers).
+       **3.3b3 plan (orchestrator, 2026-12-03):** "Context: 0 / 2 / 5 / 10" selector = N
+       *entries* (records, not physical lines) before and after each match in the same file,
+       found by row id (one worker loads one file at a time, so a file's ids are contiguous
+       in load order) -> uses the primary key, NO new index (load budget). Match rows normal,
+       context rows dimmed (grey text). Cap: context only when the filter has <= 10 000
+       matches, else a plain note. Known limit: rows added later by tail or a reload are not
+       contiguous with the first load. Plus right-click "Show in context" on any row: clear
+       all filters and jump to that row (position_of_row), row briefly highlighted.
        Split if big: 3.3b1 chips + time range + right-click + combined text; 3.3b2 saved
        filters + history; 3.3b3 context lines.
        **3.3a plan (orchestrator defaults, full-auto):**
