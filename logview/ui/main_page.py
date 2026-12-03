@@ -16,6 +16,7 @@ Threading, in plain words
   is built, ``hub.unregister()`` when the tab goes away).
 """
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from nicegui import Client, background_tasks, run, ui
 from logview.core.filter import timevalue
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
+from logview.services.saved_filters import NameExistsError, SavedFilterError, SavedFilterStore
 from logview.ui import filter_logic, logic
 from logview.ui.folder_browser import FolderBrowser
 from logview.ui.log_grid import LogGrid
@@ -87,6 +89,15 @@ class MainPage:
         self._facets_busy = False
         self._facets_after = 0.0
         self._range_applied = ("", "")  # From / To text of the last apply
+        # saved filters (the file is shared by all tabs; see services/saved_filters.py)
+        self.store = SavedFilterStore(session.app_dir)
+        self.saved = []  # [SavedFilter], in saved order
+        self.saved_errors = {}  # name -> why its text no longer compiles
+        self.saved_active = {}  # name -> True when excluded (NOT); insertion order kept
+        self.saved_mode = "all"  # "all" = AND, "any" = OR, for two or more active
+        self.history = []  # applied filter texts, newest first
+        self._saved_notice = ""  # the last file notice shown in this tab
+        self._history_lock = asyncio.Lock()  # history writes go one at a time, in order
 
     @property
     def loading(self):
@@ -161,13 +172,25 @@ class MainPage:
             self.extras_row = ui.row().classes("w-full items-center gap-1")
             self.extras_row.set_visibility(False)
 
-            self.filter_input = (
-                ui.input(label="Filter", placeholder="level=ERROR AND source=*sip*")
-                .classes("w-full")
-                .props("dense outlined clearable")
-                .on("keydown.enter", self.apply_filter)
-                .mark("filter")
-            )
+            self.saved_row = ui.row().classes("w-full items-center gap-1").mark("saved-row")
+
+            with ui.row().classes("w-full items-center no-wrap gap-1"):
+                self.filter_input = (
+                    ui.input(label="Filter", placeholder="level=ERROR AND source=*sip*")
+                    .classes("grow")
+                    .props("dense outlined clearable")
+                    .on("keydown.enter", self.apply_typed)
+                    .mark("filter")
+                )
+
+                with ui.button(icon="history").props("flat dense round").mark("history"):
+                    ui.tooltip("Recent filters")
+                    self.history_menu = ui.menu()
+
+                ui.button(icon="bookmark_add", on_click=self.save_clicked).props(
+                    "flat dense round"
+                ).mark("save-filter").tooltip("Save the filter that is applied now, under a name")
+
             ui.label(logic.filter_hint()).classes("text-xs text-gray-500")
             self.active_line = (
                 ui.label("")
@@ -212,7 +235,10 @@ class MainPage:
         self.update_rows_label()
         self.sync_cancel_button()
         self.render_chips()
+        self.render_saved()
+        self.render_history()
         self._facets_dirty = True  # chips for whatever is already loaded
+        ui.timer(0.05, self.reload_saved, once=True)  # read filters.json (off the page build)
 
         if self.loading:  # a second tab opened while a load is running
             progress = self.session.ingest.progress()
@@ -412,6 +438,7 @@ class MainPage:
             "time_from": (self.from_input.value or "").strip(),
             "time_to": (self.to_input.value or "").strip(),
             "extras": self.extras,
+            "saved": self.saved_text(),
         }
 
     def snapshot(self):
@@ -422,14 +449,19 @@ class MainPage:
             list(self.extras),
             self.from_input.value or "",
             self.to_input.value or "",
+            dict(self.saved_active),
+            self.saved_mode,
         )
 
     def restore(self, snap):
-        self.level_chips, self.file_chips, extras, time_from, time_to = snap
+        self.level_chips, self.file_chips, extras, time_from, time_to, active, mode = snap
         self.extras = list(extras)
+        self.saved_active = dict(active)
+        self.saved_mode = mode
         self.from_input.set_value(time_from)
         self.to_input.set_value(time_to)
         self.render_chips()
+        self.render_saved()
 
     async def change(self, mutate):
         """Change the click-built state, show the result - and put the state
@@ -437,6 +469,7 @@ class MainPage:
         snap = self.snapshot()
         mutate()
         self.render_chips()
+        self.render_saved()
 
         if await self.apply_filter() is False:
             self.restore(snap)
@@ -448,9 +481,12 @@ class MainPage:
         self.level_chips = filter_logic.ChipSet()
         self.file_chips = filter_logic.ChipSet()
         self.extras = []
+        self.saved_active = {}
+        self.saved_mode = "all"
         self.from_input.set_value("")
         self.to_input.set_value("")
         self.render_chips()
+        self.render_saved()
 
         return was_set
 
@@ -510,7 +546,8 @@ class MainPage:
             self.set_note(
                 "Filter not applied - still showing the previous result. "
                 + result.error
-                + (f"\nThe filter was: {text}" if text != typed else ""),
+                + (f"\nThe filter was: {text}" if text != typed else "")
+                + self.saved_hint(),
                 error=True,
             )
             return False
@@ -527,6 +564,24 @@ class MainPage:
             self.update_rows_label()
 
         return True
+
+    def saved_hint(self):
+        """Names the saved filters in use (a saved text that is fine alone
+        can still be too long or too nested once it is joined with the rest)."""
+        if not self.saved_active:
+            return ""
+
+        names = ", ".join(f'"{n}"' for n in self.saved_active)
+
+        return f"\nSaved filters in use: {names}. If one of them is the cause, switch it off."
+
+    async def apply_typed(self, _event=None):
+        """Enter in the filter box: apply, and remember what was typed (the
+        history holds typed filters only, not chip clicks)."""
+        typed = (self.filter_input.value or "").strip()
+
+        if await self.apply_filter() is True and typed:
+            background_tasks.create(self.record_history(typed), name="filter history")
 
     def show_active_filter(self, text):
         """The line under the bar: the whole filter as text (hidden when only
@@ -590,6 +645,366 @@ class MainPage:
                 self.extras.remove(clause)
 
         await self.change(mutate)
+
+    # ---- saved filters and history ------------------------------------------
+
+    def saved_text(self):
+        """The active saved filters as one filter piece ("" for none)."""
+        by_name = {f.name: f.text for f in self.saved if f.name not in self.saved_errors}
+        items = [
+            (by_name[name], negate)
+            for name, negate in self.saved_active.items()
+            if name in by_name
+        ]
+
+        return filter_logic.compose_saved(items, self.saved_mode)
+
+    async def reload_saved(self):
+        """Read filters.json again (off the event loop) and redraw."""
+        state = await run.io_bound(self.store.load)
+
+        if self.take_state(state):
+            await self.apply_filter()
+
+    def take_state(self, state):
+        """Use a state read from disk: the list, the history, the filters
+        whose text no longer compiles, and the active set without the ones
+        that are gone.  Shows a notice about a damaged file once.  Returns
+        True when an active filter had to be dropped."""
+        self.saved = list(state.filters)
+        self.history = list(state.history)
+        self.saved_errors = {}
+
+        for item in self.saved:
+            problem = self.session.check_filter(item.text)
+
+            if problem:
+                self.saved_errors[item.name] = problem
+
+        usable = {f.name for f in self.saved if f.name not in self.saved_errors}
+        kept = {n: neg for n, neg in self.saved_active.items() if n in usable}
+        dropped = len(kept) != len(self.saved_active)
+        self.saved_active = kept
+
+        if state.notice and state.notice != self._saved_notice:
+            ui.notify(
+                state.notice, type="warning", multi_line=True, close_button=True, timeout=0
+            )
+
+        self._saved_notice = state.notice
+        self.render_saved()
+        self.render_history()
+
+        return dropped
+
+    def render_saved(self):
+        """The "Saved" row: one chip per saved filter (filled = in use, red
+        outline with NOT = excluded, grey = its text no longer works) with a
+        small menu, and the Match all / any switch for two or more."""
+        self.saved_row.clear()
+
+        with self.saved_row:
+            ui.label("Saved").classes("text-xs text-gray-600")
+
+            if not self.saved:
+                ui.label(
+                    "none yet - set up a filter, then use the bookmark button next to the filter box"
+                ).classes("text-xs text-gray-500")
+
+            for item in self.saved:
+                self.make_saved_chip(item)
+
+            if len(self.saved_active) >= 2:
+                ui.toggle(
+                    {"all": "Match all", "any": "Match any"},
+                    value=self.saved_mode,
+                    on_change=lambda event: self.mode_changed(event.value),
+                ).props("dense no-caps").mark("saved-mode").tooltip(
+                    "All = a row must fit every active saved filter (AND); "
+                    "any = it may fit just one (OR)"
+                )
+
+    def make_saved_chip(self, item):
+        name = item.name
+        marker = filter_logic.marker_name(name)
+        problem = self.saved_errors.get(name)
+        active = name in self.saved_active
+        negate = self.saved_active.get(name, False)
+        label = "NOT " + name if active and negate else name
+
+        with ui.row().classes("items-center gap-0 no-wrap"):
+            if problem:
+                props = "dense disable outline color=grey-7"
+                tip = "This saved filter no longer works: " + problem
+            elif active and negate:
+                props = "dense clickable outline color=negative text-color=negative"
+                tip = item.text + "\n(excluded - click to switch it off)"
+            elif active:
+                props = "dense clickable color=deep-purple text-color=white"
+                tip = item.text
+            else:
+                props = "dense clickable outline color=deep-purple text-color=deep-purple"
+                tip = item.text + "\n(Ctrl or Shift + click adds it to the filters in use)"
+
+            chip = ui.chip(label).props(props).mark(f"saved-chip-{marker}")
+
+            with chip:
+                ui.tooltip(tip).classes("whitespace-pre-line")
+
+            chip.on(
+                "click",
+                lambda event, n=name: self.saved_clicked(n, event),
+                args=["ctrlKey", "shiftKey", "metaKey"],
+            )
+
+            with ui.button(icon="arrow_drop_down").props(
+                "flat dense round size=sm"
+            ).mark(f"saved-menu-{marker}") as arrow:
+                with ui.menu() as menu:
+                    if not problem:
+                        ui.menu_item(
+                            "Stop excluding (NOT)" if negate else "Exclude (NOT)",
+                            on_click=lambda n=name: self.toggle_saved_not(n),
+                        ).mark(f"saved-not-{marker}")
+
+                    ui.menu_item(
+                        "Rename...", on_click=lambda n=name: self.rename_saved(n)
+                    ).mark(f"saved-rename-{marker}")
+                    ui.menu_item(
+                        "Edit text", on_click=lambda n=name: self.edit_saved(n)
+                    ).mark(f"saved-edit-{marker}")
+                    ui.menu_item(
+                        "Delete...", on_click=lambda n=name: self.delete_saved(n)
+                    ).mark(f"saved-delete-{marker}")
+
+            arrow.tooltip("Menu")
+            chip.on("contextmenu.prevent", lambda _event, m=menu: m.open())
+
+    async def saved_clicked(self, name, event=None):
+        """Click = this filter only (or none, when it already is the only
+        one); Ctrl / Shift + click = add it to or take it out of the set."""
+        if name in self.saved_errors:
+            return
+
+        args = getattr(event, "args", None)
+        args = args if isinstance(args, dict) else {}
+        many = bool(args.get("ctrlKey") or args.get("shiftKey") or args.get("metaKey"))
+
+        def mutate():
+            if many:
+                if name in self.saved_active:
+                    del self.saved_active[name]
+                else:
+                    self.saved_active[name] = False
+            elif list(self.saved_active.items()) == [(name, False)]:
+                self.saved_active = {}
+            else:
+                self.saved_active = {name: False}
+
+        await self.change(mutate)
+
+    async def toggle_saved_not(self, name):
+        """Exclude this filter (NOT), or take the exclusion off again."""
+        def mutate():
+            self.saved_active[name] = not self.saved_active.get(name, False)
+
+        await self.change(mutate)
+
+    async def mode_changed(self, mode):
+        if mode not in ("all", "any") or mode == self.saved_mode:
+            return
+
+        def mutate():
+            self.saved_mode = mode
+
+        await self.change(mutate)
+
+    async def edit_saved(self, name):
+        """Put the saved text into the filter box to edit it.  If the saved
+        filter was in use it is switched off, so its text is not applied twice."""
+        for item in self.saved:
+            if item.name == name:
+                was_active = self.saved_active.pop(name, None) is not None
+                self.filter_input.set_value(item.text)
+                self.render_saved()
+                self.set_note(
+                    f'"{name}" is in the filter box. Change it and press Enter; '
+                    "save it again under the same name to replace the old one."
+                )
+
+                if was_active:
+                    await self.apply_filter()
+
+                return
+
+    async def save_clicked(self, _event=None):
+        """Ask for a name and save the filter that is applied now."""
+        typed = (self.filter_input.value or "").strip()
+        applied = await self.apply_filter()  # a typed filter that is not applied yet
+
+        if applied is False:
+            return
+
+        if applied is True and typed:
+            background_tasks.create(self.record_history(typed), name="filter history")
+
+        text = (self.log_grid.filter or "").strip()
+
+        if not text:
+            self.set_note(
+                "There is no filter to save yet. Set one up first (chips, "
+                "time range or the filter box).",
+                error=True,
+            )
+            return
+
+        async def action(name, replace):
+            try:
+                state = await run.io_bound(self.store.save, name, text, replace)
+            except NameExistsError as exc:
+                return f"{exc} Pick another name, or replace the old filter.", True
+            except SavedFilterError as exc:
+                return str(exc), False
+
+            self.take_state(state)
+            ui.notify(f'Saved "{name.strip()}".')
+
+            return None, False
+
+        self.ask_name("Save filter", "", action, offer_replace=True)
+
+    async def rename_saved(self, old):
+        async def action(new, _replace):
+            try:
+                state = await run.io_bound(self.store.rename, old, new)
+            except SavedFilterError as exc:
+                return str(exc), False
+
+            new = new.strip()
+            self.saved_active = {
+                (new if key.casefold() == old.casefold() else key): value
+                for key, value in self.saved_active.items()
+            }
+
+            if self.take_state(state):
+                await self.apply_filter()
+
+            return None, False
+
+        self.ask_name("Rename filter", old, action)
+
+    def ask_name(self, title, value, action, offer_replace=False):
+        """A small dialog with one name box.  ``action(name, replace)`` returns
+        ``(message, offer_replace)``: a message keeps the dialog open and shows
+        it; ``None`` closes the dialog."""
+        with ui.dialog() as dialog, ui.card().classes("w-96 gap-2"):
+            ui.label(title).classes("text-base font-medium")
+            box = (
+                ui.input(label="Name", value=value)
+                .props("dense outlined autofocus")
+                .classes("w-full")
+                .mark("name-input")
+            )
+            message = ui.label("").classes("text-xs text-red-700 whitespace-pre-line")
+
+            with ui.row():
+                ok = ui.button("Save" if offer_replace else "OK").props("dense").mark("name-ok")
+                replace = (
+                    ui.button("Replace the old one")
+                    .props("dense color=warning no-caps")
+                    .mark("name-replace")
+                )
+                replace.set_visibility(False)
+                ui.button("Cancel", on_click=lambda: self.discard(dialog)).props("dense flat")
+
+        async def go(replacing=False):
+            text, offer = await action(box.value or "", replacing)
+
+            if text is None:
+                self.discard(dialog)
+                return
+
+            message.set_text(text)
+            replace.set_visibility(bool(offer and offer_replace))
+
+        ok.on_click(lambda: go(False))
+        replace.on_click(lambda: go(True))
+        box.on("keydown.enter", lambda: go(False))
+        dialog.open()
+
+    async def delete_saved(self, name):
+        with ui.dialog() as dialog, ui.card().classes("gap-2"):
+            ui.label(f'Delete the saved filter "{name}"? This cannot be undone.').classes(
+                "break-all"
+            )
+
+            with ui.row():
+                ui.button("Delete", on_click=lambda: dialog.submit(True)).props(
+                    "dense color=negative"
+                ).mark("delete-ok")
+                ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("dense flat")
+
+        dialog.open()
+        answer = await dialog
+        dialog.delete()
+
+        if not answer:
+            return
+
+        try:
+            state = await run.io_bound(self.store.delete, name)
+        except SavedFilterError as exc:
+            self.set_note(str(exc), error=True)
+            return
+
+        if self.take_state(state):
+            await self.apply_filter()
+
+    async def record_history(self, text):
+        """Remember a typed filter, one write at a time (a convenience: a
+        file problem is ignored, anything else is a bug and is logged by the
+        background task)."""
+        async with self._history_lock:
+            try:
+                state = await run.io_bound(self.store.remember, text)
+            except (SavedFilterError, OSError):
+                return  # the history is a convenience
+
+        self.history = list(state.history)
+        self.render_history()
+
+    def render_history(self):
+        if self.queue is None or self.history_menu.is_deleted:  # the tab is gone
+            return
+
+        self.history_menu.clear()
+
+        with self.history_menu:
+            if not self.history:
+                ui.menu_item("No filters yet").props("disable")
+
+            for i, text in enumerate(self.history):
+                item = ui.menu_item(
+                    filter_logic.shorten(text),
+                    on_click=lambda t=text: self.history_picked(t),
+                ).mark(f"history-item-{i}")
+                item.tooltip(text)
+
+    async def history_picked(self, text):
+        """Use a filter from the history: it goes into the filter box, and
+        chips, time range and saved filters are cleared."""
+        typed = self.filter_input.value or ""
+        snap = self.snapshot()
+        self.reset_click_filters()
+        self.filter_input.set_value(text)
+
+        result = await self.apply_filter()
+
+        if result is False:
+            self.restore(snap)
+            self.filter_input.set_value(typed)
+        elif result is True:
+            background_tasks.create(self.record_history(text), name="filter history")
 
     # ---- counts for the chips ----------------------------------------------
 

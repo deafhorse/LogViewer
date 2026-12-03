@@ -683,3 +683,265 @@ async def _call_apply(user):
 
 def test_apply_filter_drops_an_overtaken_call(tmp_path):
     asyncio.run(_race_scenario(tmp_path / "app"))
+
+
+# ---- saved filters and history (3.3b2) ------------------------------------------------
+
+
+def present(user, marker):
+    """True when an element with this marker is on the page."""
+    with user.client:
+        return bool(list(ElementFilter(marker=marker)))
+
+
+def chip_of(user, marker):
+    return next(iter(user.find(marker=marker).elements))
+
+
+async def type_in_dialog(user, name, ok="name-ok"):
+    user.find(marker="name-input").clear()
+    user.find(marker="name-input").type(name)
+    user.find(marker=ok).click()
+
+
+async def _saved_filters_scenario(app_dir):
+    from logview.services.saved_filters import SavedFilterStore
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        lg._js = lambda call: None
+        store = SavedFilterStore(app_dir)
+        session.db.insert([
+            ("2026-12-02 10:00:%02d.000" % i, ("INFO", "ERROR", "WARNING")[i % 3], "a.log", f"m{i}")
+            for i in range(30)
+        ])
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "30 rows")
+
+        # nothing to save yet: a plain note, no dialog
+        user.find(marker="save-filter").click()
+        assert await wait_for(lambda: "no filter to save" in label_text(user, "count"))
+
+        # save the typed filter under a name
+        user.find(marker="filter").type('level="ERROR"').trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == 'level="ERROR"')
+        user.find(marker="save-filter").click()
+        await user.should_see(marker="name-input")
+        await type_in_dialog(user, "Errors")
+        assert await wait_for(lambda: present(user, "saved-chip-Errors"))
+        assert [f.name for f in store.load().filters] == ["Errors"]
+        assert store.load().filters[0].text == 'level="ERROR"'
+
+        # the same name again: refused, with the offer to replace
+        user.find(marker="save-filter").click()
+        await user.should_see(marker="name-input")
+        await type_in_dialog(user, "errors")
+        await user.should_see("already exists")
+        assert chip_of(user, "name-replace").visible
+
+        # a name that is free; the combined text (chips + typed) is what is saved
+        await type_in_dialog(user, "Errors again")
+        assert await wait_for(lambda: present(user, "saved-chip-Errors_again"))
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+        user.find(marker="level-chip-INFO").click()
+        assert await wait_for(lambda: lg.filter == 'level!="INFO"')
+        user.find(marker="filter").type("m1").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter == '(m1) level!="INFO"')
+        user.find(marker="save-filter").click()
+        await user.should_see(marker="name-input")
+        await type_in_dialog(user, "No info m1")
+        assert await wait_for(lambda: len(store.load().filters) == 3)
+        assert store.load().filters[2].text == '(m1) level!="INFO"'
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+        assert (chip_of(user, "filter").value or "") == ""
+        assert len(store.load().filters) == 3  # Clear filters keeps the saved list
+
+        # warning filter for the combinations below
+        user.find(marker="level-chip-ERROR").click()
+        user.find(marker="level-chip-INFO").click()
+        assert await wait_for(lambda: lg.filter == 'level!="ERROR" level!="INFO"')
+        user.find(marker="save-filter").click()
+        await user.should_see(marker="name-input")
+        await type_in_dialog(user, "Warn")
+        assert await wait_for(lambda: present(user, "saved-chip-Warn"))
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+
+        # click a saved chip: it is the only one in use (filled), the line shows the text
+        user.find(marker="saved-chip-Errors").click()
+        assert await wait_for(lambda: lg.filter == '(level="ERROR")')
+        assert await wait_for(lambda: label_text(user, "rows-label") == "10 matching rows")
+        assert label_text(user, "active-filter") == 'Active filter: (level="ERROR")'
+        assert "outline" not in chip_of(user, "saved-chip-Errors").props
+        assert chip_of(user, "saved-chip-Warn").props.get("outline") is not None
+
+        # another plain click moves to the other one
+        user.find(marker="saved-chip-Warn").click()
+        assert await wait_for(lambda: lg.filter == '(level!="ERROR" level!="INFO")')
+
+        # Ctrl + click adds; two active show the Match all / any switch (AND by default)
+        assert not present(user, "saved-mode")
+        user.find(marker="saved-chip-Errors").trigger("click", {"ctrlKey": True})
+        assert await wait_for(
+            lambda: lg.filter == '((level!="ERROR" level!="INFO") AND (level="ERROR"))'
+        )
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No matching rows.")
+        user.find(marker="saved-chip-Errors_again").trigger("click", {"shiftKey": True})
+        assert await wait_for(lambda: lg.filter.count("AND") == 2)
+        user.find(marker="saved-chip-Errors_again").trigger("click", {"shiftKey": True})  # off again
+        assert await wait_for(lambda: lg.filter.count("AND") == 1)
+
+        # Match any: OR
+        chip_of(user, "saved-mode").set_value("any")
+        assert await wait_for(
+            lambda: lg.filter == '((level!="ERROR" level!="INFO") OR (level="ERROR"))'
+        )
+        assert await wait_for(lambda: label_text(user, "rows-label") == "20 matching rows")
+        chip_of(user, "saved-mode").set_value("all")
+        assert await wait_for(lambda: " AND " in lg.filter)
+
+        # the typed filter and the chips join the saved part with AND
+        user.find(marker="filter").type("m4").trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter.startswith("(m4) (("))
+
+        # NOT through the chip's menu: excluded, shown red with the NOT prefix
+        user.find(marker="filter").clear()
+        user.find(marker="filter").trigger("keydown.enter")
+        user.find(marker="saved-chip-Warn").click()  # only Warn
+        assert await wait_for(lambda: lg.filter == '(level!="ERROR" level!="INFO")')
+        user.find(marker="saved-not-Warn").click()
+        assert await wait_for(lambda: lg.filter == 'NOT (level!="ERROR" level!="INFO")')
+        assert chip_of(user, "saved-chip-Warn").text == "NOT Warn"
+        assert chip_of(user, "saved-chip-Warn").props.get("color") == "negative"
+        assert await wait_for(lambda: label_text(user, "rows-label") == "20 matching rows")
+        user.find(marker="saved-not-Warn").click()  # take the exclusion off
+        assert await wait_for(lambda: lg.filter == '(level!="ERROR" level!="INFO")')
+        user.find(marker="saved-chip-Warn").click()  # the only active one: click switches it off
+        assert await wait_for(lambda: lg.filter == "")
+
+        # History: typed filters only (Enter in the filter box), newest first, no duplicates;
+        # chip clicks, saved-chip clicks and range changes are not recorded  # CHANGED in review (item 7)
+        assert await wait_for(lambda: store.load().history == ["m4", "m1", 'level="ERROR"'])
+        assert await wait_for(lambda: present(user, "history-item-0"))
+
+        # chip and saved-chip clicks add nothing to the history
+        user.find(marker="level-chip-INFO").click()
+        assert await wait_for(lambda: lg.filter == 'level!="INFO"')
+        user.find(marker="saved-chip-Errors").click()
+        assert await wait_for(lambda: lg.filter == '(level="ERROR") level!="INFO"')
+        await asyncio.sleep(0.5)
+        assert store.load().history == ["m4", "m1", 'level="ERROR"']
+
+        # a typed filter goes on top; the same text again does not repeat
+        pick = 'level="WARNING"'
+        user.find(marker="filter").type(pick).trigger("keydown.enter")
+        assert await wait_for(lambda: lg.filter.startswith("(" + pick + ")"))
+        assert await wait_for(lambda: store.load().history[0] == pick)
+        assert store.load().history.count(pick) == 1
+
+        # choosing an entry: it goes into the filter box, chips and saved set are cleared
+        user.find(marker="history-item-2").click()  # 'm1'
+        assert await wait_for(lambda: lg.filter == "m1")
+        assert (chip_of(user, "filter").value or "") == "m1"
+        assert chip_of(user, "level-chip-INFO").props.get("outline") is None  # chips back on
+        assert not present(user, "saved-mode")
+        assert chip_of(user, "saved-chip-Errors").props.get("outline") is not None  # no saved in use
+        assert await wait_for(lambda: store.load().history[0] == "m1")
+        assert len(store.load().history) == 4
+
+        # Edit text puts the saved text in the filter box; a chip in use is switched off
+        user.find(marker="saved-chip-Errors").click()
+        assert await wait_for(lambda: lg.filter == '(m1) (level="ERROR")')
+        user.find(marker="saved-edit-Errors").click()
+        assert await wait_for(lambda: (chip_of(user, "filter").value or "") == 'level="ERROR"')
+        assert await wait_for(lambda: lg.filter == 'level="ERROR"')  # applied once, not twice
+        assert chip_of(user, "saved-chip-Errors").props.get("outline") is not None
+
+        # Rename: keeps the filter in use under its new name
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+        user.find(marker="saved-chip-Errors").click()
+        assert await wait_for(lambda: lg.filter == '(level="ERROR")')
+        user.find(marker="saved-rename-Errors").click()
+        await user.should_see(marker="name-input")
+        await type_in_dialog(user, "Errors only")
+        assert await wait_for(lambda: present(user, "saved-chip-Errors_only"))
+        assert not present(user, "saved-chip-Errors")
+        assert lg.filter == '(level="ERROR")'
+        assert "Errors only" in [f.name for f in store.load().filters]
+
+        # Delete asks first; Cancel changes nothing, Delete removes it (and its use)
+        user.find(marker="saved-delete-Errors_only").click()
+        await user.should_see("cannot be undone")
+        with user.client:  # the dialog's Cancel is the newest "Cancel" button on the page
+            cancel = max((b for b in ElementFilter(kind=ui.button) if b.text == "Cancel"), key=lambda b: b.id)
+
+        from nicegui import events as nicegui_events
+
+        for listener in list(cancel._event_listeners.values()):
+            if listener.type == "click":
+                with user.client:
+                    nicegui_events.handle_event(
+                        listener.handler,
+                        nicegui_events.GenericEventArguments(sender=cancel, client=user.client, args=None),
+                    )
+
+        await asyncio.sleep(0.3)
+        assert "Errors only" in [f.name for f in store.load().filters]
+        user.find(marker="saved-delete-Errors_only").click()
+        await user.should_see("cannot be undone")
+        user.find(marker="delete-ok").click()
+        assert await wait_for(lambda: "Errors only" not in [f.name for f in store.load().filters])
+        assert await wait_for(lambda: not present(user, "saved-chip-Errors_only"))
+        assert await wait_for(lambda: lg.filter == "")  # it was in use: the filter follows
+
+
+def test_saved_filters_and_history_page(tmp_path):
+    asyncio.run(_saved_filters_scenario(tmp_path / "app"))
+
+
+async def _saved_filters_file_scenario(app_dir):
+    """A saved text that no longer compiles, and a damaged file."""
+    from logview.core import paths
+
+    app_dir.mkdir(parents=True)
+    paths.filters_file(app_dir).write_text(
+        '{"version": 1, "filters": ['
+        '{"name": "Good", "text": "level=ERROR"},'
+        '{"name": "Broken", "text": "level=ERROR AND"}], "history": []}',
+        encoding="utf-8",
+    )
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        assert await wait_for(lambda: present(user, "saved-chip-Broken"))
+        broken = chip_of(user, "saved-chip-Broken")
+        assert broken.props.get("disable") is True or "disable" in broken.props
+        assert not chip_of(user, "saved-chip-Good").props.get("disable")
+
+
+def test_saved_filter_that_does_not_compile_is_a_disabled_chip(tmp_path):
+    asyncio.run(_saved_filters_file_scenario(tmp_path / "app"))
+
+
+async def _saved_filters_damaged_scenario(app_dir):
+    from logview.core import paths
+
+    app_dir.mkdir(parents=True)
+    bad = paths.filters_file(app_dir)
+    bad.write_text("{this is not json", encoding="utf-8")
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        await user.should_see("filters.json is damaged")
+        assert not present(user, "saved-chip-Good")
+        await user.should_see("none yet")
+
+    assert bad.read_text(encoding="utf-8") == "{this is not json"  # left as it was
+
+
+def test_damaged_saved_filters_file_gives_a_notice_and_is_kept(tmp_path):
+    asyncio.run(_saved_filters_damaged_scenario(tmp_path / "app"))

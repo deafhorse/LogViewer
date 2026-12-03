@@ -310,6 +310,7 @@ def compose_filter(
     extras=(),
     newest=None,
     file_names=None,
+    saved="",
 ):
     """The whole filter as text: chips, time range, right-click choices and
     the typed filter joined by AND.
@@ -324,9 +325,15 @@ def compose_filter(
     Times are compared as text, so only rows stored as
     ``YYYY-MM-DD HH:MM:SS.mmm`` (what every built-in parser writes) compare
     right; a time stored without milliseconds or with a ``T`` may be placed
-    wrongly by a few milliseconds."""
+    wrongly by a few milliseconds.
+
+    ``saved``: the ready text of the active saved filters (``compose_saved``);
+    it comes right after the typed filter, before the chips."""
     parts = []
     typed = (typed or "").strip()
+
+    if saved:
+        parts.append(saved)
 
     if levels is not None:
         parts.extend(levels.clauses("level", sort=level_sort))
@@ -372,15 +379,51 @@ def range_warning(time_from, time_to, newest):
     return None
 
 
-def has_click_filters(levels=None, files=None, time_from="", time_to="", extras=()):
+def has_click_filters(
+    levels=None, files=None, time_from="", time_to="", extras=(), saved=""
+):
     """True if anything besides the typed filter narrows the rows."""
     return bool(
+        saved or
         (levels is not None and levels.active())
         or (files is not None and files.active())
         or (time_from or "").strip()
         or (time_to or "").strip()
         or extras
     )
+
+
+def compose_saved(items, mode="all"):
+    """The active saved filters as one piece of filter text.
+
+    ``items``: ``[(text, negate)]``; ``mode``: ``"all"`` (AND) or ``"any"``
+    (OR).  Every text is put in brackets, so ``a OR b`` inside one saved
+    filter cannot bind to its neighbours; a NOT one becomes ``NOT (text)``.
+    Several are joined and bracketed again so the whole thing joins the rest
+    of the bar (by AND) as one unit.  Empty for no items.  The texts must
+    compile on their own (the page checks that when it loads them)."""
+    pieces = []
+
+    for text, negate in items:
+        text = (text or "").strip()
+
+        if text:
+            pieces.append(f"NOT ({text})" if negate else f"({text})")
+
+    if not pieces:
+        return ""
+
+    if len(pieces) == 1:
+        return pieces[0]
+
+    return "(" + (" OR " if mode == "any" else " AND ").join(pieces) + ")"
+
+
+def shorten(text, limit=100):
+    """One line of at most ``limit`` characters (for a menu entry or a chip)."""
+    text = " ".join(str(text).split())
+
+    return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 def show_only(value, all_values):

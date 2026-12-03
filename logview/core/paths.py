@@ -32,6 +32,15 @@ def logview_db_file(app_dir=None):
     return Path(app_dir if app_dir is not None else default_app_dir()) / LOGVIEW_DB_NAME
 
 
+FILTERS_NAME = "filters.json"
+"""Saved filters and filter history of the NiceGUI app."""
+
+
+def filters_file(app_dir=None):
+    """Path of the saved-filters file inside app_dir."""
+    return Path(app_dir if app_dir is not None else default_app_dir()) / FILTERS_NAME
+
+
 def clean_file(app_dir=None):
     """Path of the clean-shutdown marker inside app_dir."""
     return Path(app_dir if app_dir is not None else default_app_dir()) / "clean.shutdown"
