@@ -2,11 +2,30 @@
 
 ## 0. Current state (update after every finished task)
 
-**START HERE (2026-12-03, end of the full-auto run): PAUSED by the user for a roadmap review.
-Do not start a new step until the user picks a direction (options below).** Working tree clean
-at `8a2f901`; 2502 tests pass, 11 skipped (~66 s).
+**START HERE (2026-12-04, end of the overnight full-auto run): Spec #1 (`4b → 3.6 → 3.7 → 3.8b`)
+is COMPLETE and pushed to `deafhorse/LogViewer` on `main` (SHA-256 repo).** Working tree clean;
+**2,669 tests pass, 11 skipped** (~83 s). Ready for your quick visual check in a real browser
+and then **Phase 5** (daily-use features: Detail pane, Highlights, Bookmarks, Find, Chart, SQL
+tab, live tail UI, named Workspaces).
 
-**Session summary 2026-12-03 (all committed, each step: plan here -> build -> tests ->
+**Overnight full-auto session summary (2026-12-03 / 2026-12-04 — GitHub Spec #1, sub-issues #2–#9, all closed):**
+| Issue | Phase | Commit | What the user gets |
+|---|---|---|---|
+| — | Setup | `425367f` | GitHub remote (`deafhorse/LogViewer`, SHA-256), `docs/agents/*`, triage labels |
+| — | Docs | `c1e2aa0` | `GLOSSARY.md` (`Log Store`, `Workspace`, `Global Library`) + ADRs `0001`–`0003` |
+| #9 | 3.8b | `bc229fa` | 154.8 MB / 210k-line long-line benchmark + `--cprofile`; 1M-line load **24.26 s → 11.09–13.01 s** (peak 5.4 MB), 154.8 MB long-line load **7.88 s → 4.23–4.61 s** (peak 14.2 MB, DB 350 → 265 MB) |
+| #2 | 4b | `88649db` | Modular 4-zone UI shell (`toolbar.py`, `sidebar.py`, `bottom_drawer.py`, `saved_panel.py`, `cell_menu.py`, `chips.py`); `main_page.py` shrunk 1,602 → 965 lines; headless Chrome verified |
+| #3 | 4b | `c0ac2f4` | Filter history shows saved filter names (backward compatible with plain strings in `filters.json`) |
+| #4 | 4b | `bcc5566` | Native OS Open Files / Open Folder / Save As (`logview/ui/native_dialog.py`: Windows `tkinter.filedialog`, Debian `kdialog`/`zenity`, automatic in-app `FolderBrowser` fallback; ADR-0002) |
+| #5 | 3.6 | `fbfa7e8` | Persistent **Global Library** (`settings.json`: recent folders, sidebar visibility, sort order, last dialog dir; atomic writes, damaged-file backup; survives restarts & New Workspace) |
+| #6 | 3.6 | `f341608` | Persistent **Log Store** (`logview.db`, separate from `logp.db`) & instant **Workspace** auto-save/resume (`workspace.json`) + **New Workspace** button (ADR-0003) |
+| #8 | 3.7 | `e1f55f3` | Streaming CSV (mandatory formula-injection guard) & JSON export via native Save As + in-app fallback, optional context entries |
+| #7 | 3.6 | `7de41f3` | Non-blocking stale-file banner with one-click **Reload changed files** + **Missing on disk (cached)** sidebar badges with Remove (FTS5-consistent via `Database.delete_source()`) |
+
+**Not visually verified in a live desktop browser window yet:** real Windows Explorer / `kdialog` / `zenity` OS popups (mocked in tests by design), real-browser click-through of `#3`–`#8` (covered by NiceGUI simulated user tests; `#2` was verified in headless Chrome + CDP), and real Debian 13 run.
+**How to start and try it:** `.venv\Scripts\python -m logview` (opens http://127.0.0.1:8080).
+
+**Previous session summary 2026-12-03 (all committed, each step: plan here -> build -> tests ->
 independent review -> browser check -> full suite -> commit; details per step in the open
 list below and in `git log`):**
 | Step | Commit | What the user gets |
@@ -482,18 +501,13 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
 4. Phase 6 (optional) - packaging (native window or .exe).
 
 **Open decisions for the user:**
-- DECIDED 2026-12-03: browser tab (not native window) - can switch later.
-- DECIDED 2026-12-03: empty the database at every start of the new app.
-- DEFAULT (not yet confirmed): the new app uses its own `logview.db` (see item 0).
+- DECIDED 2026-12-03 (ADR-0001): Stay on Python + SQLite/FTS5 + NiceGUI (standalone Phase 6 packaging via PyInstaller); browser tab mode.
+- DECIDED 2026-12-03 (ADR-0002): Native OS file/folder/save dialogs via isolated `logview/ui/native_dialog.py` (`tkinter.filedialog` on Windows, `kdialog`/`zenity` on Debian) with automatic in-app `FolderBrowser` fallback.
+- DECIDED 2026-12-03 (ADR-0003): Keep the **Log Store** (`logview.db`, separate from `logp.db`) across restarts with auto-saved **Workspace** (`workspace.json`), stale-file banner, and explicit **New Workspace** clear (replaces earlier "wipe DB on every start").
 - DEFAULT (2026-12-03): Debian check = a second venv on Python 3.13 on Windows (catches
   language-version problems only); a real Debian run (WSL, VM or the user's own Debian PC)
   later. User 2026-12-03: no Debian machine available - real Debian run postponed until
   one is (WSL, VM or own PC); keep following the Debian rules meanwhile.
-- OPEN (2026-12-03, from user feedback): real OS file dialog. Options: (a) `tkinter.filedialog`
-  started by the local server (stdlib, works on Windows; on Debian needs `python3-tk` and a
-  desktop; breaks the "no tkinter in logview/" rule -> limit it to `ui/`), (b) NiceGUI native
-  window mode (pywebview = new package; changes the "browser tab" decision), (c) keep the
-  in-app Explorer-like dialog only (default until the user decides).
 - OPEN: keep the Tk version working, or retire it once the NiceGUI version is equal?
   (Not needed before Phase 5 ends - ask the user then.)
 
