@@ -48,7 +48,7 @@ Applies when the user starts a session asking for full auto (they follow along o
 - local git commits after each verified step (one step = one commit, message says what and why).
 
 **Workflow per step:** take the next item of HANDOFF section 0 open list -> plan (into
-HANDOFF.md) -> Sonnet builds -> relevant tests -> independent review where the rules above
+HANDOFF.md) -> Haiku builds -> relevant tests -> independent review where the rules above
 require it -> full suite once -> commit -> update HANDOFF section 0 -> next item. Use the
 defaults recorded under "Open decisions". Never batch several steps into one commit.
 
@@ -77,11 +77,17 @@ The main session (Opus) is the **architect, planner, reviewer and integrator**.
 It does **not** write or edit source code or tests itself, and avoids reading large files in full.
 All implementation goes to sub-agents via the `Agent` tool with an explicit `model`:
 
-| Model | Use for |
-|---|---|
-| `haiku` | Scouting (where is X, summarise a file/log), running tests/builds and reporting pass/fail, simple mechanical edits (renames, config values, docs/HANDOFF updates). |
-| `sonnet` | Writing features, modules, tests and refactors; fixing normal bugs; porting UI parts to NiceGUI. |
-| `opus` | Only for hard root-cause debugging that Sonnet failed on, or an independent review of core/security changes. |
+**User decision (2026-12-03): the orchestrator is Opus 5.5; ALL sub-agents use `haiku` (Haiku 5.5).**
+
+| Who | Model | Use for |
+|---|---|---|
+| Main session | Opus 5.5 | Architect, planner, integrator; final review of every returned diff before commit. |
+| Sub-agents | `haiku` | Everything delegated: scouting, building features/tests/refactors, bug fixes, running tests and benches, and the independent review of core/filter/SQL/security changes (a fresh Haiku agent that did not build the change). |
+
+Because Haiku is weaker on large builds and deep reviews: cut work into small steps with very
+explicit briefs (exact files, functions, acceptance tests), and give the orchestrator's own diff
+review more weight. If Haiku fails the same step twice, report to the user instead of switching
+to a stronger model silently.
 
 Opus may itself do only: reading short excerpts to make a decision, writing plans, editing CLAUDE.md / HANDOFF.md when asked, and the final review of returned diffs.
 
@@ -94,6 +100,6 @@ Sub-agents do not commit; Opus commits after verifying.
 ## Standard workflow per request
 1. **Scout (haiku)** - find and summarise what is needed if context is missing.
 2. **Plan (opus)** - short plain-English plan; wait for the user's go-ahead on anything non-trivial.
-3. **Build (sonnet)** - parallel only when tasks touch different files.
+3. **Build (haiku)** - small steps; parallel only when tasks touch different files.
 4. **Verify (haiku)** - run the relevant tests, report pass/fail only.
-5. **Review (opus, or a fresh agent)** - check the diff against the plan; then commit and update HANDOFF.md.
+5. **Review (a fresh haiku agent, then opus)** - independent review of the diff against the plan, then the orchestrator's own check; then commit and update HANDOFF.md.
