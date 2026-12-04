@@ -1,6 +1,6 @@
 # Desktop Window by Default and Window File Dialogs
 
-`logview` now opens in its own desktop window by default (NiceGUI native mode, `pywebview`, 1400x900, bound to 127.0.0.1). Open Files, Open Folder and Save As use the window's own file dialog (`create_file_dialog`). The browser-tab mode stays available with `--browser`. This amends ADR-0001 (browser-tab mode) and ADR-0002 (tkinter dialogs on Windows): tkinter, kdialog and zenity stay as the browser-mode path.
+`logview` now opens in its own desktop window by default (NiceGUI native mode, `pywebview`, 1400x900, bound to 127.0.0.1). Open Files, Open Folder and Save As use the window's own file dialog (`create_file_dialog`). The browser-tab mode stays available with `--browser`. This amends ADR-0001 (browser-tab mode) and supersedes ADR-0002 (native OS dialogs): tkinter, kdialog and zenity are retired as of 2026-12-04 (see the amendment below).
 
 ## Context
 
@@ -10,14 +10,22 @@ The user asked for a standalone app that feels like a desktop program, with the 
 
 - `python -m logview` opens a desktop window. `--browser` opens the old browser tab. If `pywebview` cannot be loaded, the app prints a plain message and falls back to browser mode.
 - `--port` defaults to nothing: in window mode NiceGUI picks a free port; in browser mode the port is 8080. An explicit `--port` is checked in both modes.
-- `logview/ui/window_dialog.py` returns the same `DialogResult` as `native_dialog.py`. Call sites use it only when a desktop window exists (`window_dialog.is_available()`); otherwise they use the existing `native_dialog` providers and the in-app fallback, unchanged.
+- `logview/ui/window_dialog.py` returns a `DialogResult`, the shared result type defined in `logview/ui/native_dialog.py`. Call sites use it only when a desktop window exists (`window_dialog.is_available()`); otherwise they use the in-app NiceGUI folder browser (Open Files / Open Folder) or the in-app path box (Save As).
 - `multiprocessing.freeze_support()` is called first in `__main__`, because NiceGUI starts the window in a child process and a frozen `.exe` needs it.
 - `pywebview` and `pyinstaller` are pinned in `requirements.txt`.
 
+## Amendment 2026-12-04 (step 6.1b, "go full NiceGUI")
+
+- The tkinter, kdialog and zenity file pickers are retired. They opened as separate OS windows that could end up behind the browser tab, which confused the user.
+- `logview/ui/native_dialog.py` keeps only the shared `DialogResult`, `DEFAULT_FILETYPES` and `default_extension`.
+- Browser mode (`--browser`) and any window-picker failure (`not_available`) use the in-app NiceGUI browser directly: `MainPage.browse_clicked` / `FolderBrowser` for Open Files and Open Folder; the in-app path box `ask_path` in `export_dialog.py` for Save As.
+- Nothing in `logview/` imports tkinter or calls kdialog/zenity. `tests/test_architecture.py` forbids tkinter in every module.
+- This supersedes ADR-0002. Its tkinter exception and kdialog/zenity fallback no longer apply.
+
 ## Consequences
 
-- The window dialog runs on the event loop (the window call is already asynchronous); the tkinter/kdialog/zenity providers still run in a worker thread.
-- Browser-mode users (and Debian without a window stack) keep the earlier behaviour.
-- In tests there is no window, so `is_available()` is False and the existing native-dialog path is what gets tested.
+- The window dialog runs on the event loop (the window call is already asynchronous). No blocking picker runs in a worker thread any more.
+- Browser-mode users (and Debian without a window stack) use the in-app NiceGUI folder browser; no OS popup can appear behind the browser tab.
+- In tests there is no window, so `is_available()` is False by default. The window path is tested with a patched `window_dialog` (`tests/test_ui_smoke.py`: `FakeWindowPicker`, `install_window_picker`).
 - A missing WebView2 runtime or GTK/Qt setup is NOT detected today; the import check cannot see it. If the window cannot start, NiceGUI ends the app. A start-up check with a plain message box is planned for step 6.2.
 - Windowed `.exe` builds have no console, so start-up errors need a message box (Phase 6.2).

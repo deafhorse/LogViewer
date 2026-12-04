@@ -4,9 +4,9 @@
 
 The page knows which filter and order are on screen; this dialog asks only
 two things - the format and whether the grey context entries should come
-along - and then hands over to the operating system's "Save As" window.  When
-no native window can open (headless Linux, SSH, no tkinter), a small in-app
-path box appears instead so the app never dead-ends.
+along - and then hands over to the desktop window's "Save As" window (ADR-0004).
+In browser mode, or when that window cannot answer, a small in-app path box
+appears instead so the app never dead-ends.
 
 The actual writing lives in ``logview/services/export.py`` and runs in a
 worker thread (``run.io_bound``), so a big export never freezes the page.  Its
@@ -20,7 +20,7 @@ from pathlib import Path
 from nicegui import run, ui
 
 from logview.services import export as export_service
-from logview.ui import native_dialog, window_dialog
+from logview.ui import window_dialog
 
 FILE_TYPES = {
     "csv": (("CSV files", "*.csv"), ("All files", "*")),
@@ -142,27 +142,22 @@ class ExportDialog:
             filetypes = FILE_TYPES[format]
             name = default_name(format)
             start = await self.page.dialog_start_folder()
+
             if window_dialog.is_available():
                 picked = await window_dialog.pick_save_path(
                     start, name, filetypes, "Export Logs"
                 )
-            else:
-                picked = await run.io_bound(
-                    native_dialog.pick_save_path,
-                    start,
-                    name,
-                    filetypes,
-                    "Export Logs",
-                )
 
-            if picked.cancelled:
-                self._close()  # the user changed their mind: no note, no file
-                return
+                if picked.cancelled:
+                    self._close()  # the user changed their mind: no note, no file
+                    return
 
-            if picked.unavailable:
-                path = await self.ask_path(start, name)
+                if picked.ok:
+                    path = picked.path
+                else:
+                    path = await self.ask_path(start, name)  # window could not answer
             else:
-                path = picked.path
+                path = await self.ask_path(start, name)  # browser mode: in-app box
 
             if not path:
                 return

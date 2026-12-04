@@ -17,6 +17,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import httpx2
 import pytest
@@ -31,6 +32,7 @@ from nicegui.testing.user import User  # noqa: E402
 from logview.services.events import Event, EventHub  # noqa: E402
 from logview.services.session import LogSession  # noqa: E402
 from logview.ui import logic, native_dialog  # noqa: E402
+from logview.ui import window_dialog as wd  # noqa: E402
 from logview.ui.main_page import register_pages  # noqa: E402
 
 DATA = Path(__file__).resolve().parent / "data"
@@ -1251,31 +1253,53 @@ def test_four_zone_shell_and_toggles(tmp_path):
     asyncio.run(_shell_scenario(tmp_path / "app"))
 
 
-# ---- native OS dialogs and the in-app fallback (4b, ADR-0002) --------------
+# ---- native OS dialogs and the in-app fallback (4b; window pickers ADR-0004) -
 
 
-class FakeNativePicker:
-    """A provider that never opens a window; each call returns what we set."""
+class FakeWindowPicker:
+    """Answers like the desktop window's own pickers; no window opens.
+
+    ``available`` says whether a desktop window "exists": False is browser mode,
+    where the page must use the in-app browser without asking any picker.
+    """
 
     def __init__(self):
+        self.available = True
         self.files = native_dialog.DialogResult.cancel()
         self.folder = native_dialog.DialogResult.cancel()
         self.save = native_dialog.DialogResult.cancel()
         self.calls = []
 
-    def pick_files(self, initial_dir=None, title="Open Log Files"):
+    async def pick_files(self, initial_dir=None, title="Open Log Files"):
         self.calls.append(("files", initial_dir, title))
         return self.files
 
-    def pick_folder(self, initial_dir=None, title="Open Log Folder"):
+    async def pick_folder(self, initial_dir=None, title="Open Log Folder"):
         self.calls.append(("folder", initial_dir, title))
         return self.folder
 
-    def pick_save_path(
-        self, initial_dir=None, default_name="", filetypes=None, title="Export Logs"
+    async def pick_save_path(
+        self, initial_dir=None, filename="", filetypes=None, title="Export Logs"
     ):
-        self.calls.append(("save", initial_dir, default_name, filetypes, title))
+        self.calls.append(("save", initial_dir, filename, filetypes, title))
         return self.save
+
+
+def install_window_picker(fake):
+    """Let ``window_dialog`` answer from ``fake`` (patched, so no window opens).
+
+    Returns the patcher; the test calls ``.stop()`` when it is done.
+    """
+    patcher = mock.patch.multiple(
+        wd,
+        is_available=lambda: fake.available,
+        pick_files=fake.pick_files,
+        pick_folder=fake.pick_folder,
+        pick_save_path=fake.pick_save_path,
+    )
+    patcher.start()
+
+    return patcher
 
 
 async def _close_open_dialog(user):
@@ -1302,10 +1326,10 @@ async def _close_open_dialog(user):
 
 
 async def _native_dialogs_scenario(app_dir, logs_dir):
-    fake = FakeNativePicker()
+    fake = FakeWindowPicker()
     saved_recent = logic.recent_folders()
     logic._recent_folders[:] = []
-    native_dialog.set_provider(fake)
+    window = install_window_picker(fake)
 
     try:
         async with simulated_app(app_dir) as (user, hub, session):
@@ -1360,7 +1384,7 @@ async def _native_dialogs_scenario(app_dir, logs_dir):
             user.find(marker="clear").click()
             assert await wait_for(lambda: session.ingest.sources == [])
 
-            # No native picker here: the in-app Explorer opens by itself.
+            # The window cannot answer: the in-app folder browser opens by itself.
             fake.folder = native_dialog.DialogResult.not_available("no picker")
             user.find(marker="open-folder").click()
             await user.should_see(marker="fb-table")
@@ -1368,8 +1392,19 @@ async def _native_dialogs_scenario(app_dir, logs_dir):
             await _close_open_dialog(user)
             assert not present(user, "fb-table")
             assert session.ingest.sources == []  # the dialog was only cancelled
+
+            # Browser mode (no window): Open Files goes straight to the in-app
+            # folder browser, and no window picker is asked.
+            fake.available = False
+            calls_before = len(fake.calls)
+            user.find(marker="open-files").click()
+            await user.should_see(marker="fb-table")
+            await _close_open_dialog(user)
+            assert not present(user, "fb-table")
+            assert len(fake.calls) == calls_before
+            assert session.ingest.sources == []
     finally:
-        native_dialog.reset_provider()
+        window.stop()
         logic._recent_folders[:] = saved_recent
 
 
@@ -1503,9 +1538,9 @@ def read_csv_rows(path):
 
 
 async def _export_scenario(app_dir, export_dir):
-    fake = FakeNativePicker()
+    fake = FakeWindowPicker()
     saved_recent = logic.recent_folders()
-    native_dialog.set_provider(fake)
+    window = install_window_picker(fake)
 
     try:
         async with simulated_app(app_dir) as (user, hub, session):
@@ -1538,7 +1573,7 @@ async def _export_scenario(app_dir, export_dir):
             expected = session.search(lg.filter, order=lg.order).rows
             assert [r["message"] for r in expected] == ["boom one", "+cmd", "quiet"]
 
-            # A cancelled native Save As stays silent and writes nothing.
+            # A cancelled window Save As stays silent and writes nothing.
             fake.save = native_dialog.DialogResult.cancel()
             user.find(marker="export").click()
             await user.should_see(marker="export-format")
@@ -1616,7 +1651,7 @@ async def _export_scenario(app_dir, export_dir):
             ]
             assert rows[0]["message"] == "'=1+1"
     finally:
-        native_dialog.reset_provider()
+        window.stop()
         logic._recent_folders[:] = saved_recent
 
 
@@ -1627,8 +1662,8 @@ def test_export_csv_and_json_from_the_screen(tmp_path):
 
 
 async def _export_fallback_scenario(app_dir, export_dir):
-    fake = FakeNativePicker()
-    native_dialog.set_provider(fake)
+    fake = FakeWindowPicker()
+    window = install_window_picker(fake)
 
     try:
         async with simulated_app(app_dir) as (user, hub, session):
@@ -1644,13 +1679,13 @@ async def _export_fallback_scenario(app_dir, export_dir):
             hub.put(Event("refresh"))
             assert await wait_for(lambda: label_text(user, "rows-label") == "2 rows")
 
-            fake.save = native_dialog.DialogResult.not_available("no native picker")
+            # The window cannot answer: the in-app path box takes over.
+            fake.save = native_dialog.DialogResult.not_available("no window picker")
             user.find(marker="export").click()
             await user.should_see(marker="export-format")
             chip_of(user, "export-format").set_value("json")
             user.find(marker="export-go").click()
 
-            # no native window: the in-app path box takes over
             await user.should_see(marker="export-path-input")
             target = export_dir / "fallback.json"
             user.find(marker="export-path-input").clear()
@@ -1663,8 +1698,28 @@ async def _export_fallback_scenario(app_dir, export_dir):
             ), (label_text(user, "status"), label_text(user, "export-status"))
             entries = json.loads(target.read_text(encoding="utf-8"))
             assert [entry["message"] for entry in entries] == ["boom", "hello"]
+
+            # Browser mode (no window): the path box opens without asking any window.
+            user.find(marker="export-close").click()
+            assert await wait_for(lambda: not present(user, "export-format"))
+            fake.available = False
+            calls_before = len(fake.calls)
+            user.find(marker="export").click()
+            await user.should_see(marker="export-format")
+            user.find(marker="export-go").click()
+
+            await user.should_see(marker="export-path-input")
+            csv_target = export_dir / "browser.csv"
+            user.find(marker="export-path-input").clear()
+            user.find(marker="export-path-input").type(str(csv_target))
+            user.find(marker="export-path-ok").click()
+
+            assert await wait_for(lambda: csv_target.is_file())
+            assert len(fake.calls) == calls_before  # no window was asked
+            rows = read_csv_rows(csv_target)
+            assert [row["message"] for row in rows] == ["boom", "hello"]
     finally:
-        native_dialog.reset_provider()
+        window.stop()
 
 
 def test_export_falls_back_to_the_in_app_path_box(tmp_path):

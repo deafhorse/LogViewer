@@ -1,5 +1,7 @@
 # Native OS File Dialogs via Local Server Helper with In-App Fallback
 
+Status: superseded by ADR-0004 (2026-12-04)
+
 `logview` stays a local browser-tab NiceGUI app and opens native OS file/folder/save pickers from the local Python server—`tkinter.filedialog` on Windows 11, and `kdialog` (KDE) or `zenity` (GNOME) on Debian Linux—with automatic (and menu-selectable) fallback to the existing in-app Explorer dialog. Because browsers hide real filesystem paths for security and cannot avoid copying huge log files over HTTP on upload, invoking the OS dialog server-side gives real local paths with zero new pip dependencies.
 
 ## Considered Options

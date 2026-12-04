@@ -4,14 +4,14 @@
 
 In window mode (ADR-0004) NiceGUI owns a pywebview window, and that window can
 show the operating system's file dialog itself.  These functions ask it for a
-path and return the same :class:`native_dialog.DialogResult` that the tkinter
-and kdialog/zenity providers return, so callers handle both the same way.
+path and return a :class:`native_dialog.DialogResult`, the same result type
+every caller uses.
 
 Every function is ``async`` and runs on the event loop (the window call is
 already asynchronous), so the page never needs ``run.io_bound`` for it.
 
 Browser-tab mode has no desktop window; :func:`is_available` is then False and
-the callers keep using the ``native_dialog`` providers (ADR-0002).
+the callers use the in-app NiceGUI folder browser instead (ADR-0004).
 """
 
 import asyncio
@@ -164,8 +164,8 @@ async def pick_save_path(
 ):
     """Let the user choose where to save.  ``title`` is kept for symmetry only.
 
-    The window does not add the default extension itself (the Windows tkinter
-    picker does), so a chosen name without a suffix gets it here.
+    The window does not add the default extension itself, so a chosen name
+    without a suffix gets it here.
     """
     result = await _ask(
         "save",
