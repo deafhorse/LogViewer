@@ -62,6 +62,7 @@ from logview.ui.folder_browser import FolderBrowser
 from logview.ui.lenses import PinnedLensesPanel
 from logview.ui.log_grid import LogGrid
 from logview.ui.palette import CommandPalette
+from logview.ui.patterns_panel import PatternsPanel
 from logview.ui.saved_panel import SavedFiltersPanel
 from logview.ui.sidebar import RAIL_WIDTH, Sidebar
 from logview.ui.sql_panel import SqlPanel
@@ -173,6 +174,7 @@ class MainPage:
         self.export_dialog = ExportDialog(self)
         self.chart_panel = ChartPanel(self)
         self.sql_panel = None  # built with the inspector drawer
+        self.patterns_panel = PatternsPanel(self)
         self.log_grid.context_handler = self.open_cell_menu
         # the click-built part of the filter (chips, time range, right click)
         self.level_chips = filter_logic.ChipSet()
@@ -344,6 +346,10 @@ class MainPage:
 
                         with self.bottom_drawer.panel("sql"):
                             self.sql_panel.build()
+
+                        self.patterns_panel.build(
+                            self.bottom_drawer.panel("patterns")
+                        )
 
             self.build_status_bar()
 
@@ -731,6 +737,7 @@ class MainPage:
 
         self.sync_drawer_button()
         self.chart_panel.schedule_refresh()
+        self.patterns_panel.schedule_refresh()
 
     def drawer_resized(self, event):
         """The drawer splitter was released: remember the height."""
@@ -793,6 +800,9 @@ class MainPage:
 
         if name == "chart":
             self.chart_panel.schedule_refresh()
+
+        if name == "patterns":
+            self.patterns_panel.schedule_refresh()
 
     def sync_drawer_button(self):
         if self.drawer_button is not None and not self.drawer_button.is_deleted:
@@ -1577,6 +1587,7 @@ class MainPage:
                     name="checkpoint",
                 )
                 self.chart_panel.schedule_refresh()
+                self.patterns_panel.schedule_refresh()
             elif kind in ("sources_cleared", "dropped"):
                 # everything may have changed (or events were lost): start
                 # again from the top and re-read the count
@@ -1590,6 +1601,7 @@ class MainPage:
 
                 self.schedule_workspace_save()
                 self.chart_panel.schedule_refresh()
+                self.patterns_panel.schedule_refresh()
             elif kind in ("refresh", "source_added"):
                 self._count_dirty = True
                 self._facets_dirty = True
@@ -1598,6 +1610,7 @@ class MainPage:
                     self.schedule_workspace_save()
 
                 self.chart_panel.schedule_refresh()
+                self.patterns_panel.schedule_refresh()
 
         self.sync_cancel_button()
         self.sync_index_status()
@@ -1853,6 +1866,7 @@ class MainPage:
             self.update_rows_label()
 
         self.chart_panel.schedule_refresh()
+        self.patterns_panel.schedule_refresh()
 
         return True
 
@@ -2226,6 +2240,59 @@ class MainPage:
         grid.flash_row(row_id)
         self.set_note(f"Jumped to log entry {row_id:,}.")
         return True
+
+    async def jump_to_sample_id(self, row_id):
+        """Scroll to one known row by its id (the Patterns "Sample" button).
+
+        The row's time is read first, then its position in the current filter
+        and order; if the view changed while reading, the jump is dropped.
+        """
+        try:
+            row_id = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            return
+
+        row = await run.io_bound(self.session.row_by_id, row_id)
+
+        if not row:
+            self.set_note(
+                "That sample row is no longer in the loaded rows.", error=True
+            )
+            return
+
+        stamp = row.get("time") or ""
+
+        if not stamp:
+            self.set_note(
+                "That sample row has no time, so the grid cannot jump to it.",
+                error=True,
+            )
+            return
+
+        key = self.log_grid.key
+        result = await run.io_bound(
+            self.session.position_of_row,
+            self.log_grid.filter,
+            self.log_grid.order,
+            stamp,
+            row_id,
+            self.log_grid.context,
+        )
+
+        if key != self.log_grid.key:
+            return
+
+        if not result.ok:
+            self.set_note(result.error, error=True)
+            return
+
+        if self.total is not None and result.index >= self.total:
+            self._count_after = 0.0
+            self._count_dirty = True
+
+        self.log_grid.jump_to(result.index, result.target)
+        self.log_grid.flash_row(row_id)
+        self.set_note(f"Jumped to {result.target}.")
 
     async def dialog_start_folder(self):
         """Where a native picker or the in-app dialog starts: the folder of
