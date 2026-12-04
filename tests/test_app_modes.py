@@ -25,6 +25,28 @@ class FakeSession:
         self.closed = True
 
 
+class FakeApp:
+    """The parts of NiceGUI's FastAPI app that ``main`` uses."""
+
+    def __init__(self):
+        self.startup = []
+        self.shutdown = []
+        self.routes = {}
+
+    def on_startup(self, handler):
+        self.startup.append(handler)
+
+    def on_shutdown(self, handler):
+        self.shutdown.append(handler)
+
+    def post(self, path):
+        def register(handler):
+            self.routes[path] = handler
+            return handler
+
+        return register
+
+
 @pytest.fixture
 def fake_start(monkeypatch):
     """Replace everything that would start a server; record what ui.run gets."""
@@ -32,17 +54,20 @@ def fake_start(monkeypatch):
     port_checks = []
     app_dirs = []
     session = FakeSession()
+    fake_app = FakeApp()
 
     def for_app(app_dir=None, **kwargs):
         app_dirs.append(app_dir)
         return session
 
+    # The user's own settings must never leak into these tests.
+    monkeypatch.delenv(app_mod.paths.DATA_DIR_ENV, raising=False)
+    monkeypatch.delattr(sys, "frozen", raising=False)
     monkeypatch.setattr(app_mod.ui, "run", lambda **kwargs: runs.append(kwargs))
     monkeypatch.setattr(app_mod.LogSession, "for_app", for_app)
-    monkeypatch.setattr(app_mod, "register_pages", lambda *args: None)
-    monkeypatch.setattr(
-        app_mod, "app", SimpleNamespace(on_shutdown=lambda handler: None)
-    )
+    monkeypatch.setattr(app_mod, "register_pages", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_mod, "app", fake_app)
+    monkeypatch.setattr(app_mod, "set_windows_app_id", lambda: False)
 
     def port_is_free(port):
         port_checks.append(port)
@@ -51,7 +76,11 @@ def fake_start(monkeypatch):
     monkeypatch.setattr(logic, "port_is_free", port_is_free)
 
     return SimpleNamespace(
-        runs=runs, port_checks=port_checks, app_dirs=app_dirs, session=session
+        runs=runs,
+        port_checks=port_checks,
+        app_dirs=app_dirs,
+        session=session,
+        app=fake_app,
     )
 
 
@@ -121,12 +150,16 @@ def test_data_dir_is_passed_to_the_session(monkeypatch, fake_start, tmp_path):
     assert fake_start.app_dirs == [data_dir]
 
 
-def test_without_data_dir_the_session_gets_none(monkeypatch, fake_start):
+def test_without_data_dir_the_session_gets_the_default_folder(
+    monkeypatch, fake_start
+):
     monkeypatch.setattr(app_mod, "window_mode_available", lambda: True)
 
     assert app_mod.main([]) == 0
 
-    assert fake_start.app_dirs == [None]
+    # main resolves the folder itself so the single-instance note, the app log
+    # and the session all agree (portable .exe included)
+    assert fake_start.app_dirs == [app_mod.paths.default_app_dir()]
 
 
 def test_window_mode_with_an_explicit_port_checks_it(monkeypatch, fake_start):

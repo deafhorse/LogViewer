@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LogView
+GenericName=Log Viewer
+Comment=Fast local log viewer: open log files and folders, filter, chart and search
+Exec=logview %F
+TryExec=logview
+Icon=logview
+Terminal=false
+Categories=Development;Utility;System;
+MimeType=text/plain;text/x-log;application/gzip;
+Keywords=log;viewer;syslog;json;gzip;search;
+StartupNotify=true

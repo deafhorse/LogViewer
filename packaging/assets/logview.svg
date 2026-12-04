@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="LogView">
+  <title>LogView</title>
+  <rect x="10" y="10" width="236" height="236" rx="50" fill="#0f172a" stroke="#1e293b" stroke-width="4"/>
+  <rect x="51" y="56" width="118" height="30" rx="15" fill="#3b82f6"/>
+  <rect x="51" y="100" width="75" height="30" rx="15" fill="#94a3b8"/>
+  <rect x="85" y="143" width="120" height="30" rx="15" fill="#f59e0b"/>
+  <rect x="51" y="187" width="95" height="30" rx="15" fill="#94a3b8"/>
+</svg>

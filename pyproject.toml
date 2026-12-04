@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "logview"
+version = "0.1.0"
+description = "LogView - a fast, local log viewer with a NiceGUI interface"
+requires-python = ">=3.13"
+license = { text = "MIT" }
+authors = [
+    { name = "Adrian Erik Karadzehenemovic and logp contributors" },
+]
+keywords = ["log", "log viewer", "nicegui", "sqlite", "desktop"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Logging",
+]
+# Keep in step with requirements.txt (the app, its window backend and the
+# tools the project's own build/test commands use).
+dependencies = [
+    "nicegui==4.1.0",
+    "pytest==9.2.0",
+    "pywebview==6.2.1",
+    "pyinstaller==6.22.3",
+]
+
+[project.scripts]
+logview = "logview.ui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["logview*"]
+
+[tool.setuptools]
+license-files = ["LICENSE"]
