@@ -1,11 +1,11 @@
 # Copyright (c) 2026 Adrian Erik Karadzehenemovic and logp contributors
 # SPDX-License-Identifier: MIT
-"""The compact top toolbar of the main page.
+"""The two-row Studio command bar (zone 1 of the shell).
 
-Zone 1 of the 4-zone shell: opening controls, the filter box, level chips,
-time range, navigation, and the row count.  The file chips and the saved
-filters live in the sidebar, so this area stays short and leaves the height
-to the log grid.
+Row 1 holds the commands (workspace, open, filter, time range, export, theme,
+palette).  Row 2 is the facet strip (level chips, Clear, context, order).
+Both rows use the semantic ``lv-*`` classes, so they follow light / dark /
+system mode; the old stacked rows and the fixed white background are gone.
 """
 
 from nicegui import ui
@@ -17,7 +17,7 @@ from logview.ui import filter_logic, logic
 
 class TopToolbar:
     """Builds the top controls and keeps a reference to every element the page
-    updates later (status, count, chips, inputs)."""
+    updates later (chips, inputs, active filter line)."""
 
     def __init__(self, page):
         self.page = page
@@ -25,136 +25,230 @@ class TopToolbar:
     def build(self):
         page = self.page
 
-        with ui.column().classes("w-full gap-1 p-1 border-b bg-white").mark("toolbar"):
-            # ---- opening a log -------------------------------------------
-            with ui.row().classes("w-full items-center no-wrap gap-1"):
+        self.root = (
+            ui.column()
+            .classes("w-full gap-0 p-0 lv-bar lv-border border-b")
+            .mark("toolbar")
+        )
+        self.root.main_page = page
+
+        with self.root:
+            # ---- row 1: the command bar ---------------------------------
+            with ui.row().classes(
+                "w-full no-wrap items-center gap-1 px-1"
+            ).style("height: 40px; min-height: 40px; overflow: hidden;"):
                 self.sidebar_button = (
                     ui.button(icon="view_sidebar", on_click=page.toggle_sidebar)
-                    .props("flat dense round")
+                    .props("flat dense round size=sm")
                     .mark("sidebar-toggle")
-                    .tooltip("Show or hide the sidebar")
+                    .tooltip("Show or hide the sidebar (Ctrl+B)")
                 )
 
-                self.path_input = (
-                    ui.input(
-                        label="Log file or folder",
-                        placeholder="Type a path or use Browse...",
+                with ui.button("Workspace").props(
+                    "dense flat no-caps size=sm icon-right=arrow_drop_down"
+                ).mark("workspace-menu") as button:
+                    button.tooltip("Workspace actions")
+                    with ui.menu():
+                        ui.menu_item(
+                            "New Workspace", on_click=page.clear_all
+                        ).mark("clear").tooltip(
+                            "Clear the open files and the filter bar and start "
+                            "a fresh Workspace (saved filters are kept)"
+                        )
+
+                with ui.button("Open").props(
+                    "dense flat no-caps size=sm icon-right=arrow_drop_down"
+                ).mark("open-menu") as button:
+                    button.tooltip("Open log files or a folder")
+                    with ui.menu():
+                        ui.menu_item(
+                            "Open Files...", on_click=page.open_files_clicked
+                        ).mark("open-files").tooltip(
+                            "Pick one or more files in the operating system's "
+                            "own window"
+                        )
+                        ui.menu_item(
+                            "Open Folder...", on_click=page.open_folder_clicked
+                        ).mark("open-folder").tooltip(
+                            "Pick a folder in the operating system's own window"
+                        )
+                        ui.menu_item(
+                            "Browse...", on_click=page.browse_clicked
+                        ).mark("browse").tooltip(
+                            "Use the built-in file and folder picker instead"
+                        )
+                        ui.separator()
+
+                        with ui.row().classes(
+                            "w-[34rem] max-w-full items-center no-wrap gap-1 p-1"
+                        ):
+                            self.path_input = (
+                                ui.input(
+                                    label="Log file or folder",
+                                    placeholder="Type a path or use Browse...",
+                                )
+                                .classes("grow")
+                                .props("dense outlined")
+                                .on("keydown.enter", page.open_path)
+                                .mark("path")
+                            )
+                            self.parser_select = ui.select(
+                                page.session.parsers.names(),
+                                value=DEFAULT_PARSER,
+                                label="Parser",
+                            ).props("dense outlined")
+                            ui.button("Open", on_click=page.open_path).props(
+                                "dense color=primary size=sm"
+                            ).mark("open")
+
+                with ui.row().classes(
+                    "items-center no-wrap gap-0 grow"
+                ).style("min-width: 12rem;"):
+                    self.filter_input = (
+                        ui.input(
+                            label="Filter",
+                            placeholder="level=ERROR AND source=*sip*",
+                        )
+                        .classes("grow")
+                        .props("dense outlined clearable")
+                        .on("keydown.enter", page.apply_typed)
+                        .on("blur", page.schedule_workspace_save)
+                        .mark("filter")
                     )
-                    .classes("grow")
-                    .props("dense outlined")
-                    .on("keydown.enter", page.open_path)
-                    .mark("path")
-                )
-                ui.button(
-                    "Open Files...", on_click=page.open_files_clicked
-                ).props("dense").mark("open-files").tooltip(
-                    "Pick one or more files in the operating system's own window"
-                )
-                ui.button(
-                    "Open Folder...", on_click=page.open_folder_clicked
-                ).props("dense").mark("open-folder").tooltip(
-                    "Pick a folder in the operating system's own window"
-                )
-                ui.button("Browse...", on_click=page.browse_clicked).props(
-                    "dense"
-                ).mark("browse").tooltip(
-                    "Use the built-in file and folder picker instead"
-                )
-                self.parser_select = ui.select(
-                    page.session.parsers.names(),
-                    value=DEFAULT_PARSER,
-                    label="Parser",
-                ).props("dense outlined")
-                ui.button("Open", on_click=page.open_path).props(
-                    "dense color=primary"
-                ).mark("open")
-                ui.button("New Workspace", on_click=page.clear_all).props(
-                    "dense flat"
-                ).mark("clear").tooltip(
-                    "Clear the open files and the filter bar and start a fresh "
-                    "Workspace (saved filters are kept)"
-                )
+                    self.filter_input.tooltip(logic.filter_hint())
+
+                    with ui.button(icon="history").props(
+                        "flat dense round size=sm"
+                    ).mark("history"):
+                        ui.tooltip("Recent filters")
+                        self.history_menu = ui.menu()
+
+                    ui.button(
+                        icon="bookmark_add", on_click=page.save_clicked
+                    ).props("flat dense round size=sm").mark("save-filter").tooltip(
+                        "Save the filter that is applied now, under a name"
+                    )
+
+                with ui.button("Time").props(
+                    "dense flat no-caps size=sm icon-right=arrow_drop_down"
+                ).mark("time-menu") as button:
+                    self.time_button = button
+                    button.tooltip("Limit the rows to a time range")
+                    with ui.menu():
+                        with ui.row().classes(
+                            "items-center no-wrap gap-1 p-1"
+                        ):
+                            self.from_input = (
+                                ui.input(
+                                    label="From",
+                                    placeholder="10:30  or  2026-12-02 10:30",
+                                )
+                                .classes("w-44")
+                                .props("dense outlined clearable")
+                                .on("keydown.enter", page.apply_filter)
+                                .on("blur", page.range_blur)
+                                .mark("from")
+                            )
+                            self.to_input = (
+                                ui.input(
+                                    label="To",
+                                    placeholder="10:45  or  2026-12-02 10:45",
+                                )
+                                .classes("w-44")
+                                .props("dense outlined clearable")
+                                .on("keydown.enter", page.apply_filter)
+                                .on("blur", page.range_blur)
+                                .mark("to")
+                            )
+                        ui.separator()
+
+                        with ui.row().classes(
+                            "items-center no-wrap gap-1 p-1"
+                        ):
+                            for minutes, label in filter_logic.QUICK_RANGES:
+                                ui.button(
+                                    label,
+                                    on_click=lambda m=minutes: page.quick_range(m),
+                                ).props("dense flat no-caps size=sm").mark(
+                                    f"quick-{minutes}"
+                                )
+
+                        ui.separator()
+
+                        with ui.row().classes(
+                            "items-center no-wrap gap-1 p-1"
+                        ):
+                            self.jump_input = (
+                                ui.input(
+                                    label="Jump to time",
+                                    placeholder="10:30  or  2026-12-02 10:30:15",
+                                )
+                                .props("dense outlined")
+                                .on("keydown.enter", page.jump_clicked)
+                                .mark("jump")
+                            )
+                            ui.button("Go", on_click=page.jump_clicked).props(
+                                "dense flat no-caps size=sm"
+                            ).mark("jump-go")
+
                 self.cancel_button = (
                     ui.button("Cancel", on_click=page.cancel_clicked)
-                    .props("dense color=negative")
+                    .props("dense color=negative size=sm")
                     .mark("cancel")
                 )
                 self.cancel_button.set_visibility(False)
 
                 with ui.row().classes("items-center gap-1").mark("export-slot"):
                     self.export_button = (
-                        ui.button("Export...", on_click=page.export_clicked)
-                        .props("dense no-caps")
+                        ui.button("Export", on_click=page.export_clicked)
+                        .props("dense no-caps size=sm")
                         .mark("export")
                         .tooltip(
                             "Save the rows shown now (same filter and order) "
-                            "as a CSV or JSON file"
+                            "as a CSV or JSON file (Ctrl+Shift+S)"
                         )
                     )
 
-            # ---- the filter box and its helpers --------------------------
-            with ui.row().classes("w-full items-center no-wrap gap-1"):
-                self.filter_input = (
-                    ui.input(label="Filter", placeholder="level=ERROR AND source=*sip*")
-                    .classes("grow")
-                    .props("dense outlined clearable")
-                    .on("keydown.enter", page.apply_typed)
-                    .on("blur", page.schedule_workspace_save)
-                    .mark("filter")
+                self.theme_button = (
+                    ui.button(icon="brightness_auto", on_click=page.cycle_theme)
+                    .props("flat dense round size=sm")
+                    .mark("theme-toggle")
+                    .tooltip("Theme: System / Light / Dark (Alt+T)")
                 )
-                self.filter_input.tooltip(logic.filter_hint())
+                page.theme.attach_button(self.theme_button)
 
-                with ui.button(icon="history").props("flat dense round").mark("history"):
-                    ui.tooltip("Recent filters")
-                    self.history_menu = ui.menu()
-
-                ui.button(icon="bookmark_add", on_click=page.save_clicked).props(
-                    "flat dense round"
-                ).mark("save-filter").tooltip(
-                    "Save the filter that is applied now, under a name"
+                self.palette_button = (
+                    ui.button(icon="keyboard_command_key", on_click=page.toggle_palette)
+                    .props("flat dense round size=sm")
+                    .mark("palette-button")
+                    .tooltip("Command Palette (Ctrl+K)")
                 )
 
+            # ---- the active filter line (only while a click filter is on) ----
             self.active_line = (
                 ui.label("")
-                .classes("text-xs text-gray-700 break-all")
+                .classes("text-xs lv-muted break-all px-2")
                 .mark("active-filter")
             )
             self.active_line.set_visibility(False)
 
-            # ---- level chips and right-click choices ---------------------
-            self.level_row = ui.row().classes("w-full items-center gap-1").mark("level-row")
-            self.extras_row = ui.row().classes("w-full items-center gap-1")
-            self.extras_row.set_visibility(False)
+            # ---- row 2: the facet and view strip -------------------------
+            with ui.row().classes(
+                "w-full no-wrap items-center gap-1 px-1"
+            ).style("height: 32px; min-height: 32px; overflow: hidden;"):
+                self.level_row = ui.row().classes(
+                    "items-center no-wrap gap-1"
+                ).mark("level-row")
+                self.extras_row = ui.row().classes("items-center no-wrap gap-1")
+                self.extras_row.set_visibility(False)
 
-            # ---- time range and clear ------------------------------------
-            with ui.row().classes("w-full items-center no-wrap gap-1"):
-                self.from_input = (
-                    ui.input(label="From", placeholder="10:30  or  2026-12-02 10:30")
-                    .classes("w-44")
-                    .props("dense outlined clearable")
-                    .on("keydown.enter", page.apply_filter)
-                    .on("blur", page.range_blur)
-                    .mark("from")
-                )
-                self.to_input = (
-                    ui.input(label="To", placeholder="10:45  or  2026-12-02 10:45")
-                    .classes("w-44")
-                    .props("dense outlined clearable")
-                    .on("keydown.enter", page.apply_filter)
-                    .on("blur", page.range_blur)
-                    .mark("to")
-                )
+                ui.button("Clear", on_click=page.clear_filters).props(
+                    "dense flat no-caps size=sm"
+                ).mark("clear-filters").tooltip("Clear every filter")
 
-                for minutes, label in filter_logic.QUICK_RANGES:
-                    ui.button(
-                        label, on_click=lambda m=minutes: page.quick_range(m)
-                    ).props("dense flat no-caps").mark(f"quick-{minutes}")
+                ui.space()
 
-                ui.button("Clear filters", on_click=page.clear_filters).props(
-                    "dense flat no-caps"
-                ).mark("clear-filters")
-
-                ui.label("Context").classes("text-xs text-gray-600").tooltip(
+                ui.label("Context").classes("text-xs lv-muted").tooltip(
                     "With a filter: also show this many entries before and after "
                     "each match, in the same file (grey)"
                 )
@@ -168,34 +262,40 @@ class TopToolbar:
                     .mark("context")
                 )
 
-            # ---- order and navigation ------------------------------------
-            with ui.row().classes("w-full items-center no-wrap gap-1"):
                 self.order_toggle = (
                     ui.toggle(
-                        {"desc": "Newest first", "asc": "Oldest first"},
+                        {"desc": "Newest", "asc": "Oldest"},
                         value="desc",
                         on_change=page.order_changed,
                     )
                     .props("dense no-caps")
                     .mark("order")
                 )
-                ui.button("Top", on_click=page.log_grid.go_top).props(
-                    "dense flat"
-                ).mark("go-top")
-                ui.button("Bottom", on_click=page.log_grid.go_bottom).props(
-                    "dense flat"
-                ).mark("go-bottom")
-                self.jump_input = (
-                    ui.input(
-                        label="Jump to time",
-                        placeholder="10:30  or  2026-12-02 10:30:15",
-                    )
-                    .props("dense outlined")
-                    .on("keydown.enter", page.jump_clicked)
-                    .mark("jump")
-                )
-                ui.button("Go", on_click=page.jump_clicked).props(
-                    "dense flat"
-                ).mark("jump-go")
-                ui.space()
-                self.rows_label = ui.label("").classes("text-sm").mark("rows-label")
+
+    # ---- small view helpers -------------------------------------------------
+
+    def sync_time_badge(self):
+        """Show the active From / To range on the Time button."""
+        if self.time_button is None or self.time_button.is_deleted:
+            return
+
+        start = (self.from_input.value or "").strip()
+        end = (self.to_input.value or "").strip()
+
+        if start and end:
+            text = f"Time: {start} – {end}"
+        elif start:
+            text = f"Time: {start} – …"
+        elif end:
+            text = f"Time: … – {end}"
+        else:
+            text = "Time"
+
+        self.time_button.set_text(text)
+
+    def set_theme_mode(self, mode):
+        """Show the current theme on the toolbar button."""
+        from logview.ui.theme import theme_icon
+
+        if self.theme_button is not None and not self.theme_button.is_deleted:
+            self.theme_button.props(f"icon={theme_icon(mode)}")

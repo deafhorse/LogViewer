@@ -2065,3 +2065,245 @@ async def _stale_missing_scenario(app_dir, folder):
 
 def test_resume_after_a_missing_file_offers_removal(tmp_path):
     asyncio.run(_stale_missing_scenario(tmp_path / "app", tmp_path))
+
+
+# ---- S1: Studio Shell v2 (welcome, rail, theme, palette, inspector) --------
+
+
+def toolbar_page(user):
+    """The MainPage behind the toolbar (the smoke tests' handle)."""
+    return next(iter(user.find(marker="toolbar").elements)).main_page
+
+
+async def _studio_shell_scenario(app_dir):
+    from logview.services.settings import SettingsStore
+    from logview.ui.theme import next_theme
+
+    store = SettingsStore(app_dir)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+
+        # ---- the empty-state welcome screen is an overlay over the grid --
+        await user.should_see(marker="welcome-screen")
+        assert visible(user, "welcome-screen") is True
+        assert visible(user, "grid") is True  # mounted underneath, never removed
+        await user.should_see("Open local log files or folders to start investigating.")
+        await user.should_see("Recent Files")
+        await user.should_see("Recent Folders")
+        await user.should_see("Named Workspaces")
+        await user.should_see("Command Palette")
+
+        # ---- the activity rail switches views and toggles the panels ------
+        assert page.sidebar.active == "sources"
+        assert visible(user, "file-row") is True
+        assert visible(user, "saved-row") is True
+
+        user.find(marker="rail-filters").click()
+        assert page.sidebar.active == "filters"
+        assert visible(user, "saved-row") is True
+        assert visible(user, "file-row") is False
+
+        user.find(marker="rail-sources").click()
+        assert page.sidebar.active == "sources"
+        assert visible(user, "file-row") is True
+
+        # clicking the active rail button collapses / expands the panels
+        user.find(marker="rail-sources").click()
+        assert await wait_for(lambda: page.sidebar.visible is False)
+        user.find(marker="rail-sources").click()
+        assert await wait_for(lambda: page.sidebar.visible is True)
+
+        # ---- the theme button cycles and is saved -------------------------
+        assert page.theme.mode == "system"
+        assert page.theme.dark.value is None
+
+        user.find(marker="theme-toggle").click()
+        assert page.theme.mode == "light"
+        assert page.theme.dark.value is False
+        assert await wait_for(lambda: store.load().theme == "light")
+
+        user.find(marker="theme-toggle").click()
+        assert page.theme.mode == "dark"
+        assert page.theme.dark.value is True
+        assert page.toolbar.theme_button.props.get("icon") == "dark_mode"
+        assert await wait_for(lambda: store.load().theme == "dark")
+
+        user.find(marker="theme-toggle").click()
+        assert page.theme.mode == "system"
+        assert page.theme.dark.value is None
+        assert await wait_for(lambda: store.load().theme == "system")
+
+        # ---- the Command Palette: open, search, execute -------------------
+        assert len(page.commands.all_commands()) >= 16
+        user.find(marker="palette-button").click()
+        assert page.palette.is_open is True
+        await user.should_see(marker="palette-input")
+        assert present(user, "palette-cmd-theme.cycle")
+
+        page.palette.refresh("sidebar")
+        assert present(user, "palette-cmd-view.toggle_sidebar")
+        assert not present(user, "palette-cmd-theme.cycle")
+
+        user.find(marker="palette-cmd-view.toggle_sidebar").click()
+        assert await wait_for(lambda: not page.palette.is_open)
+        assert await wait_for(lambda: page.sidebar.visible is False)
+
+        # Enter runs the top result for the typed text
+        before = page.theme.mode
+        user.find(marker="palette-button").click()
+        user.find(marker="palette-input").type("cycle theme")
+        user.find(marker="palette-input").trigger("keydown.enter")
+        assert await wait_for(lambda: page.theme.mode == next_theme(before))
+        assert not page.palette.is_open
+
+        # restore the sidebar for the rest of the scenario
+        user.find(marker="rail-sources").click()
+        assert await wait_for(lambda: page.sidebar.visible is True)
+
+        # ---- the four-tab inspector drawer --------------------------------
+        assert page.bottom_drawer.visible is False
+        user.find(marker="status-tab-chart").click()
+        assert await wait_for(lambda: page.bottom_drawer.visible is True)
+        assert page.bottom_drawer.tabs.value == "chart"
+        assert await wait_for(lambda: store.load().drawer_tab == "chart")
+        assert visible(user, "bottom-panel-chart") is True
+
+        user.find(marker="status-tab-patterns").click()
+        assert await wait_for(lambda: page.bottom_drawer.tabs.value == "patterns")
+        user.find(marker="status-tab-sql").click()
+        assert await wait_for(lambda: page.bottom_drawer.tabs.value == "sql")
+        user.find(marker="status-tab-detail").click()
+        assert await wait_for(lambda: page.bottom_drawer.tabs.value == "detail")
+        assert visible(user, "bottom-panel-detail") is True
+
+        user.find(marker="bottom-drawer-toggle").click()
+        assert await wait_for(lambda: page.bottom_drawer.visible is False)
+
+        # ---- the status bar carries the row count and jump buttons --------
+        with user.client:
+            rows_el = next(iter(ElementFilter(marker="rows-label")))
+            ancestor_markers = {m for a in rows_el.ancestors() for m in a._markers}
+        assert "status-bar" in ancestor_markers
+
+        # ---- welcome hides when rows arrive and comes back on New Workspace
+        session.db.insert(
+            [
+                ("2026-12-02 10:00:00.000", "INFO", "a.log", "hello"),
+                ("2026-12-02 10:00:01.000", "ERROR", "a.log", "boom"),
+                ("2026-12-02 10:00:02.000", "INFO", "a.log", "bye"),
+            ]
+        )
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "3 rows")
+        assert await wait_for(lambda: visible(user, "welcome-screen") is False)
+        assert visible(user, "grid") is True
+
+        user.find(marker="clear").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+        assert await wait_for(lambda: visible(user, "welcome-screen") is True)
+        assert visible(user, "grid") is True
+
+        # ---- an opened file lands in Recent Files and on the welcome card --
+        user.find(marker="path").clear()
+        user.find(marker="path").type(str(DATA / "asterisk.log"))
+        user.find(marker="open").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "11 rows")
+        assert await wait_for(
+            lambda: store.load().recent_files[:1] == [str(DATA / "asterisk.log")]
+        )
+        assert await wait_for(lambda: visible(user, "welcome-screen") is False)
+
+        user.find(marker="clear").click()
+        assert await wait_for(lambda: visible(user, "welcome-screen") is True)
+        assert present(user, "welcome-recent-file-0")
+        assert chip_of(user, "welcome-recent-file-0").text == "asterisk.log"
+
+        # ---- the chosen theme survives a restart --------------------------
+        page.theme.set_mode("dark", persist=True)
+        assert await wait_for(lambda: store.load().theme == "dark")
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+
+        assert page.theme.mode == "dark"
+        assert page.theme.dark.value is True
+        await user.should_see(marker="welcome-screen")
+
+
+def test_studio_shell_welcome_rail_theme_palette_and_inspector(tmp_path):
+    asyncio.run(_studio_shell_scenario(tmp_path / "app"))
+
+
+async def _palette_arrow_scenario(app_dir):
+    """Down arrow keeps its selection when Enter runs the command."""
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+        assert page.sidebar.visible is True
+        assert page.bottom_drawer.visible is False
+
+        user.find(marker="palette-button").click()
+        assert page.palette.is_open is True
+        user.find(marker="palette-input").type("toggle")
+
+        # The list is ranked by title: drawer, sidebar, order.
+        assert [command.id for command in page.palette.results][:3] == [
+            "view.toggle_drawer",
+            "view.toggle_sidebar",
+            "view.toggle_order",
+        ]
+        assert page.palette._last_query == "toggle"
+
+        user.find(marker="palette-input").trigger("keydown.down.prevent")
+        assert page.palette.selected == 1
+
+        page.palette.execute_selected()  # Enter must not reset to the top
+
+        assert await wait_for(lambda: page.sidebar.visible is False)
+        assert page.bottom_drawer.visible is False  # the first item was not run
+        assert page.palette.is_open is False
+
+
+def test_palette_down_arrow_runs_the_selected_command(tmp_path):
+    asyncio.run(_palette_arrow_scenario(tmp_path / "app"))
+
+
+async def _splitter_debounce_scenario(app_dir):
+    """A drag writes the final width / height once, not every tick."""
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+        calls = []
+        page.settings.set_sidebar_width = lambda width: calls.append(
+            ("sidebar", width)
+        )
+        page.settings.set_drawer_height = lambda height: calls.append(
+            ("drawer", height)
+        )
+
+        with user.client:
+            page.sidebar_resized(SimpleNamespace(value=300))
+            page.sidebar_resized(SimpleNamespace(value=310))
+            page.sidebar_resized(SimpleNamespace(value=320))
+
+        page.bottom_drawer.set_visible(True)
+
+        with user.client:
+            page.drawer_resized(SimpleNamespace(value=300))
+            page.drawer_resized(SimpleNamespace(value=320))
+
+        await asyncio.sleep(0.5)
+
+        assert ("sidebar", 300) not in calls and ("sidebar", 310) not in calls
+        assert calls.count(("sidebar", 320)) == 1
+        assert ("drawer", 300) not in calls
+        assert calls.count(("drawer", 320)) == 1
+        assert page._sidebar_save_timer is None
+        assert page._drawer_save_timer is None
+
+
+def test_splitter_resize_saves_are_debounced(tmp_path):
+    asyncio.run(_splitter_debounce_scenario(tmp_path / "app"))

@@ -12,10 +12,17 @@ import pytest
 
 from logview.services import settings as settings_mod
 from logview.services.settings import (
+    DRAWER_MAX_HEIGHT,
+    DRAWER_MIN_HEIGHT,
+    DRAWER_TABS,
     MAX_FILE_BYTES,
     MAX_PATH,
+    MAX_RECENT_FILES,
     MAX_RECENT_FOLDERS,
     SCHEMA_VERSION,
+    SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH,
+    THEMES,
     SettingsState,
     SettingsStore,
 )
@@ -40,8 +47,13 @@ def test_missing_file_is_defaults_without_a_notice(store):
         state.sidebar_visible,
         state.sort_order,
         state.last_dialog_dir,
+        state.theme,
+        state.sidebar_width,
+        state.drawer_height,
+        state.drawer_tab,
+        state.recent_files,
         state.notice,
-    ) == ([], True, "desc", "", "")
+    ) == ([], True, "desc", "", "system", 280, 260, "detail", [], "")
     assert not store.path.exists()  # reading never creates the file
 
 
@@ -51,12 +63,22 @@ def test_round_trip_all_fields(store):
     store.set_sidebar_visible(False)
     store.set_sort_order("asc")
     store.set_last_dialog_dir("C:/logs/two")
+    store.set_theme("dark")
+    store.set_sidebar_width(320)
+    store.set_drawer_height(300)
+    store.set_drawer_tab("sql")
+    store.add_recent_file("C:/logs/two/a.log")
 
     state = SettingsStore(store.path.parent).load()  # a fresh object reads the disk
     assert state.recent_folders == ["C:/logs/two", "C:/logs/one"]
     assert state.sidebar_visible is False
     assert state.sort_order == "asc"
     assert state.last_dialog_dir == "C:/logs/two"
+    assert state.theme == "dark"
+    assert state.sidebar_width == 320
+    assert state.drawer_height == 300
+    assert state.drawer_tab == "sql"
+    assert state.recent_files == ["C:/logs/two/a.log"]
     assert state.notice == ""
 
     data = json.loads(store.path.read_text(encoding="utf-8"))
@@ -64,9 +86,14 @@ def test_round_trip_all_fields(store):
     assert set(data) == {
         "version",
         "recent_folders",
+        "recent_files",
         "sidebar_visible",
         "sort_order",
         "last_dialog_dir",
+        "theme",
+        "sidebar_width",
+        "drawer_height",
+        "drawer_tab",
     }
     assert "notice" not in data  # the notice is never stored
 
@@ -94,6 +121,115 @@ def test_recent_folders_stop_at_the_cap(store):
     assert recent[-1] == "C:/logs/f12"
 
 
+def test_recent_files_are_newest_first_without_duplicates(store):
+    for path in ["C:/logs/a.log", "C:/logs/b.log", "C:/logs/c.log", "C:/logs/a.log"]:
+        store.add_recent_file(path)
+
+    assert store.load().recent_files == [
+        "C:/logs/a.log",
+        "C:/logs/c.log",
+        "C:/logs/b.log",
+    ]
+
+    if sys.platform == "win32":  # file names that differ only in case are one
+        store.add_recent_file("c:/logs/A.LOG")
+        recent = store.load().recent_files
+        assert recent[0] == "c:/logs/A.LOG"
+        assert len([p for p in recent if p.casefold() == "c:/logs/a.log"]) == 1
+
+
+def test_recent_files_stop_at_the_cap(store):
+    for i in range(20):
+        store.add_recent_file(f"C:/logs/f{i}.log")
+
+    recent = store.load().recent_files
+    assert len(recent) == MAX_RECENT_FILES == 12
+    assert recent[0] == "C:/logs/f19.log"
+    assert recent[-1] == "C:/logs/f8.log"
+
+
+@pytest.mark.parametrize("bad", ["", "   ", None, 7, "x\x00y", "p" * (MAX_PATH + 1)])
+def test_unusable_file_paths_are_ignored(store, bad):
+    assert store.add_recent_file(bad).recent_files == []
+    assert not store.path.exists()
+
+
+def test_theme_only_accepts_the_three_modes(store):
+    assert store.set_theme("sepia").theme == "system"
+    assert not store.path.exists()
+
+    for mode in THEMES:
+        assert store.set_theme(mode).theme == mode
+        assert store.load().theme == mode
+
+    assert store.set_theme(None).theme == "dark"
+    assert store.set_theme("LIGHT").theme == "dark"
+
+
+def test_sidebar_width_is_validated_and_clamped(store):
+    assert store.set_sidebar_width(170).sidebar_width == SIDEBAR_MIN_WIDTH
+    assert store.set_sidebar_width(999).sidebar_width == SIDEBAR_MAX_WIDTH
+    assert store.set_sidebar_width(320).sidebar_width == 320
+    assert store.load().sidebar_width == 320
+    assert store.set_sidebar_width("wide").sidebar_width == 320
+    assert store.set_sidebar_width(True).sidebar_width == 320
+    assert store.set_sidebar_width(None).sidebar_width == 320
+
+
+def test_drawer_height_is_validated_and_clamped(store):
+    assert store.set_drawer_height(100).drawer_height == DRAWER_MIN_HEIGHT
+    assert store.set_drawer_height(999).drawer_height == DRAWER_MAX_HEIGHT
+    assert store.set_drawer_height(360).drawer_height == 360
+    assert store.load().drawer_height == 360
+    assert store.set_drawer_height("tall").drawer_height == 360
+    assert store.set_drawer_height(False).drawer_height == 360
+
+
+def test_drawer_tab_only_accepts_the_four_tabs(store):
+    assert store.set_drawer_tab("bogus").drawer_tab == "detail"
+    assert not store.path.exists()
+
+    for tab in DRAWER_TABS:
+        assert store.set_drawer_tab(tab).drawer_tab == tab
+        assert store.load().drawer_tab == tab
+
+    assert store.set_drawer_tab(None).drawer_tab == "sql"
+    assert store.set_drawer_tab("Detail").drawer_tab == "sql"
+
+
+def test_a_v1_file_without_the_new_keys_loads_with_defaults(store):
+    store.path.parent.mkdir(parents=True)
+    store.path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "recent_folders": ["C:/logs/old"],
+                "sidebar_visible": False,
+                "sort_order": "asc",
+                "last_dialog_dir": "C:/logs/old",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = store.load()
+    assert state.notice == ""  # a valid older file, not damage
+    assert state.recent_folders == ["C:/logs/old"]
+    assert state.theme == "system"
+    assert state.sidebar_width == 280
+    assert state.drawer_height == 260
+    assert state.drawer_tab == "detail"
+    assert state.recent_files == []
+
+    store.set_theme("light")
+    data = json.loads(store.path.read_text(encoding="utf-8"))
+    assert data["version"] == SCHEMA_VERSION
+    assert data["recent_folders"] == ["C:/logs/old"]
+    assert data["theme"] == "light"
+    assert data["recent_files"] == []
+    assert data["sidebar_width"] == 280 and data["drawer_height"] == 260
+
+
 @pytest.mark.parametrize(
     "bad", ["", "   ", None, 7, "x\x00y", "p" * (MAX_PATH + 1)]
 )
@@ -119,6 +255,7 @@ def test_sort_order_only_accepts_desc_and_asc(store):
 
 def test_unchanged_values_do_not_rewrite_the_file(store, monkeypatch):
     store.add_recent_folder("C:/logs")
+    store.add_recent_file("C:/logs/a.log")
     calls = []
     real = settings_mod.os.replace
 
@@ -128,9 +265,14 @@ def test_unchanged_values_do_not_rewrite_the_file(store, monkeypatch):
 
     monkeypatch.setattr(settings_mod.os, "replace", spy)
     store.add_recent_folder("C:/logs")
+    store.add_recent_file("C:/logs/a.log")
     store.set_sidebar_visible(True)
     store.set_sort_order("desc")
     store.set_last_dialog_dir("")
+    store.set_theme("system")
+    store.set_sidebar_width(280)
+    store.set_drawer_height(260)
+    store.set_drawer_tab("detail")
 
     assert calls == []
 
@@ -276,9 +418,14 @@ def test_a_newer_version_is_read_only_and_never_written(store):
 
     for change in (
         lambda: store.add_recent_folder("C:/logs"),
+        lambda: store.add_recent_file("C:/logs/a.log"),
         lambda: store.set_sidebar_visible(False),
         lambda: store.set_sort_order("asc"),
         lambda: store.set_last_dialog_dir("C:/logs"),
+        lambda: store.set_theme("dark"),
+        lambda: store.set_sidebar_width(300),
+        lambda: store.set_drawer_height(300),
+        lambda: store.set_drawer_tab("sql"),
     ):
         assert "newer version" in change().notice
 
@@ -319,9 +466,14 @@ def test_invalid_field_types_fall_back_to_defaults(store):
             {
                 "version": 1,
                 "recent_folders": "not a list",
+                "recent_files": {"not": "a list"},
                 "sidebar_visible": "yes",
                 "sort_order": "sideways",
                 "last_dialog_dir": 5,
+                "theme": "sepia",
+                "sidebar_width": "wide",
+                "drawer_height": True,
+                "drawer_tab": "bogus",
             }
         ),
         encoding="utf-8",
@@ -329,9 +481,14 @@ def test_invalid_field_types_fall_back_to_defaults(store):
 
     state = store.load()
     assert state.recent_folders == []
+    assert state.recent_files == []
     assert state.sidebar_visible is True
     assert state.sort_order == "desc"
     assert state.last_dialog_dir == ""
+    assert state.theme == "system"
+    assert state.sidebar_width == 280
+    assert state.drawer_height == 260
+    assert state.drawer_tab == "detail"
     assert state.notice == ""  # cleaned, not damaged
 
 

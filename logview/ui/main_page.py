@@ -25,6 +25,7 @@ delegates the widgets to the modules above.  Threading, in plain words
   is built, ``hub.unregister()`` when the tab goes away).
 """
 
+import inspect
 import time
 from pathlib import Path
 
@@ -33,7 +34,16 @@ from nicegui import Client, background_tasks, run, ui
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES, ORDERS
-from logview.services.settings import SettingsStore
+from logview.services.settings import (
+    DRAWER_MAX_HEIGHT,
+    DRAWER_MIN_HEIGHT,
+    DRAWER_TABS,
+    MAX_RECENT_FILES,
+    SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH,
+    SettingsStore,
+    remember_path,
+)
 from logview.services.workspace import (
     STATUS_CHANGED,
     STATUS_MISSING,
@@ -42,12 +52,47 @@ from logview.services.workspace import (
 from logview.ui import chips, filter_logic, logic, window_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
+from logview.ui.commands import Command, CommandRegistry
 from logview.ui.export_dialog import ExportDialog
 from logview.ui.folder_browser import FolderBrowser
 from logview.ui.log_grid import LogGrid
+from logview.ui.palette import CommandPalette
 from logview.ui.saved_panel import SavedFiltersPanel
-from logview.ui.sidebar import Sidebar
+from logview.ui.sidebar import RAIL_WIDTH, Sidebar
+from logview.ui.theme import ThemeController
 from logview.ui.toolbar import TopToolbar
+from logview.ui.welcome import WelcomeScreen
+
+SHORTCUT_SCRIPT = """
+<script>
+(function () {
+  if (window.__lvStudioShortcuts) return;
+  window.__lvStudioShortcuts = true;
+  const combos = {
+    KeyK: 'Ctrl+K',
+    KeyB: 'Ctrl+B',
+    KeyJ: 'Ctrl+J',
+    KeyG: 'Ctrl+G',
+    KeyO: 'Ctrl+O',
+  };
+  document.addEventListener('keydown', (event) => {
+    const ctrl = event.ctrlKey || event.metaKey;
+    let combo = null;
+    if (ctrl && !event.shiftKey && !event.altKey && combos[event.code]) {
+      combo = combos[event.code];
+    } else if (ctrl && event.shiftKey && !event.altKey && event.code === 'KeyS') {
+      combo = 'Ctrl+Shift+S';
+    } else if (event.altKey && !ctrl && !event.shiftKey && event.code === 'KeyT') {
+      combo = 'Alt+T';
+    }
+    if (combo) {
+      event.preventDefault();
+      emitEvent('lv-shortcut', {combo: combo});
+    }
+  }, true);
+})();
+</script>
+"""
 
 COLUMNS = [
     {"headerName": "Time", "field": "time", "width": 190},
@@ -127,6 +172,21 @@ class MainPage:
         self.source_statuses = []
         self.missing_sources = []  # [WorkspaceSource] shown in the sidebar
         self._stale_dismissed = False
+        # the Studio shell: theme, commands / palette, welcome screen and the
+        # two splitters (sidebar / inspector drawer)
+        self.theme = None
+        self.commands = CommandRegistry()
+        self.palette = None
+        self.welcome = None
+        self.grid_wrapper = None
+        self.side_splitter = None
+        self.main_splitter = None
+        self._welcome_shown = None
+        self._sidebar_guard = False
+        self._drawer_guard = False
+        self._sidebar_save_timer = None  # debounces splitter drag writes
+        self._drawer_save_timer = None
+        self._register_commands()
 
     @property
     def saved_active(self):
@@ -165,6 +225,8 @@ class MainPage:
         self.log_grid.order = self.settings_state.sort_order
         self.log_grid._want_order = self.settings_state.sort_order
 
+        self.theme = ThemeController(self)
+
         # the shell fills the viewport; NiceGUI's page padding would clip the
         # bottom status bar by 16 px on each side
         ui.add_css(".nicegui-content { padding: 0 !important; }")
@@ -172,52 +234,82 @@ class MainPage:
         with ui.column().classes("w-full gap-0 p-0").style(
             "height: 100vh; overflow: hidden;"
         ):
-            # zone 1: compact top toolbar
+            # zone 1: the two-row command bar
             self.toolbar = TopToolbar(self)
             self.toolbar.build()
 
-            with ui.row().classes(
-                "w-full grow no-wrap gap-0 items-stretch"
-            ).style("min-height: 0;"):
-                # zone 2: collapsible left sidebar
+            self.side_splitter = (
+                ui.splitter(
+                    value=self.settings_state.sidebar_width,
+                    limits=(RAIL_WIDTH, SIDEBAR_MAX_WIDTH),
+                    on_change=self.sidebar_resized,
+                )
+                .props("unit=px")
+                .classes("w-full grow")
+                .style("min-height: 0;")
+            )
+
+            with self.side_splitter.before:
+                # zone 2: activity rail + collapsible sidebar panels
                 self.sidebar = Sidebar(self)
                 self.sidebar.build()
-                self.sidebar.set_visible(self.settings_state.sidebar_visible)
 
-                with ui.column().classes("grow gap-0 h-full").style(
+            with self.side_splitter.after:
+                with ui.column().classes("w-full h-full gap-0").style(
                     "min-width: 0; min-height: 0;"
                 ):
                     # the non-blocking banner for files changed while closed
                     self.build_stale_banner()
 
-                    # zone 3: maximised log grid
-                    self.log_grid.build()
-                    self.log_grid.element.style(
-                        replace="flex: 1 1 0; min-height: 220px; width: 100%;"
+                    self.main_splitter = (
+                        ui.splitter(
+                            horizontal=True,
+                            reverse=True,
+                            value=0,
+                            limits=(0, DRAWER_MAX_HEIGHT),
+                            on_change=self.drawer_resized,
+                        )
+                        .props("unit=px")
+                        .classes("w-full grow")
+                        .style("min-height: 0;")
                     )
 
-                    # zone 4: collapsible bottom drawer (hidden at start)
-                    self.bottom_drawer = BottomDrawer(self)
-                    self.bottom_drawer.build()
+                    with self.main_splitter.before:
+                        with ui.column().classes(
+                            "w-full h-full gap-0 relative"
+                        ).style("min-height: 0;"):
+                            # zone 3: the grid is never deleted or re-created.
+                            # The empty-state Welcome Screen is an opaque
+                            # overlay on top of it, shown and hidden with
+                            # set_visibility; marker="grid" always stays in
+                            # the element tree and keeps its state.
+                            self.grid_wrapper = (
+                                ui.column()
+                                .classes("w-full h-full gap-0")
+                                .style("min-height: 0;")
+                            )
 
-            # the status bar carries the drawer toggle
-            with ui.row().classes(
-                "w-full items-start no-wrap gap-2 p-1 border-t bg-gray-50"
-            ):
-                with ui.column().classes("grow gap-0"):
-                    self.status = (
-                        ui.label(self.status_text)
-                        .classes("text-sm whitespace-pre-line")
-                        .mark("status")
-                    )
-                    self.count = ui.label("").classes("text-xs text-gray-600").mark("count")
+                            with self.grid_wrapper:
+                                self.log_grid.build()
+                                self.log_grid.element.style(
+                                    replace=(
+                                        "flex: 1 1 0; min-height: 0; "
+                                        "width: 100%; height: 100%;"
+                                    )
+                                )
 
-                self.drawer_button = (
-                    ui.button("Details", icon="expand_less", on_click=self.toggle_drawer)
-                    .props("dense flat no-caps")
-                    .mark("bottom-drawer-toggle")
-                    .tooltip("Show or hide the Detail / Chart / SQL panel")
-                )
+                            self.welcome = WelcomeScreen(self)
+                            self.welcome.build()
+                            self.welcome.container.classes(
+                                "absolute inset-0 z-10"
+                            )
+
+                    with self.main_splitter.after:
+                        # zone 4: resizable inspector drawer (hidden at start)
+                        self.bottom_drawer = BottomDrawer(self)
+                        self.bottom_drawer.build()
+
+            self.build_status_bar()
 
         # the page logic below uses these names; the widgets live in the modules
         self.path_input = self.toolbar.path_input
@@ -233,11 +325,20 @@ class MainPage:
         self.context_select = self.toolbar.context_select
         self.order_toggle = self.toolbar.order_toggle
         self.jump_input = self.toolbar.jump_input
-        self.rows_label = self.toolbar.rows_label
         self.file_row = self.sidebar.file_row
         self.missing_row = self.sidebar.missing_row
         self.saved_row = self.sidebar.saved_row
         self.saved_panel.bind(self.saved_row, self.history_menu)
+
+        # the shell's own pieces: palette, keyboard router, saved layout
+        self.palette = CommandPalette(self.commands)
+        self.build_keyboard()
+        self.theme.set_mode(self.settings_state.theme)
+        self.toolbar.sync_time_badge()
+        self.apply_sidebar_visibility()
+        self.apply_drawer_visibility()
+        self.update_welcome(force=True)
+        self.welcome.render()
 
         if self.order_toggle.value != self.settings_state.sort_order:
             # the grid already has the saved order: the toggle's change
@@ -270,7 +371,386 @@ class MainPage:
             ))
 
         ui.timer(0.2, self.tick)
+        # the grid wrapper is mounted after the first paint; sync its theme
+        # class once more so the initial load matches the saved mode
+        ui.timer(0.3, self.theme.apply_grid_theme, once=True)
         self._count_dirty = True  # count whatever is already loaded (second tab)
+
+    # ---- the Studio command registry / palette / keyboard ------------------
+
+    def _register_commands(self):
+        """Register every shell action once; the palette and the keyboard
+        router share this list."""
+        add = self.commands.register
+        add(Command("file.open_files", "Open Files...", "File",
+                    self.open_files_clicked, "Ctrl+O",
+                    ("open", "load", "files")))
+        add(Command("file.open_folder", "Open Folder...", "File",
+                    self.open_folder_clicked, "",
+                    ("open", "load", "folder", "directory")))
+        add(Command("file.browse", "Browse Files & Folders...", "File",
+                    self.browse_clicked, "",
+                    ("browse", "picker", "open")))
+        add(Command("workspace.new", "New Workspace", "Workspace",
+                    self.clear_all, "",
+                    ("clear", "reset", "new")))
+        add(Command("workspace.reload_changed", "Reload Changed Files",
+                    "Workspace", self.reload_changed_clicked, "",
+                    ("reload", "refresh", "changed", "disk")))
+        add(Command("filter.focus", "Focus Filter Box", "Filter",
+                    self.focus_filter, "/",
+                    ("search", "filter", "type")))
+        add(Command("filter.clear", "Clear All Filters", "Filter",
+                    self.clear_filters, "",
+                    ("clear", "reset", "filter")))
+        add(Command("filter.save", "Save Current Filter...", "Filter",
+                    self.save_clicked, "",
+                    ("save", "bookmark", "filter")))
+        add(Command("view.toggle_sidebar", "Toggle Sidebar", "View",
+                    self.toggle_sidebar, "Ctrl+B",
+                    ("sidebar", "rail", "panel")))
+        add(Command("view.toggle_drawer", "Toggle Inspector Drawer", "View",
+                    self.toggle_drawer, "Ctrl+J",
+                    ("inspector", "drawer", "bottom", "panel")))
+        add(Command("view.tab_detail", "Show Detail Tab", "View",
+                    lambda: self.show_drawer_tab("detail"), "",
+                    ("detail", "inspector", "tab")))
+        add(Command("view.tab_chart", "Show Timeline Tab", "View",
+                    lambda: self.show_drawer_tab("chart"), "Ctrl+G",
+                    ("timeline", "chart", "graph", "tab")))
+        add(Command("view.tab_patterns", "Show Patterns Tab", "View",
+                    lambda: self.show_drawer_tab("patterns"), "",
+                    ("patterns", "noise", "tab")))
+        add(Command("view.tab_sql", "Show SQL Console Tab", "View",
+                    lambda: self.show_drawer_tab("sql"), "",
+                    ("sql", "query", "console", "tab")))
+        add(Command("view.toggle_order", "Toggle Sort Order (Newest / Oldest)",
+                    "View", self.toggle_sort_order, "",
+                    ("order", "sort", "newest", "oldest")))
+        add(Command("view.palette", "Command Palette", "View",
+                    self.toggle_palette, "Ctrl+K",
+                    ("commands", "search", "palette", "go to")))
+        add(Command("nav.top", "Jump to Top", "Navigate",
+                    self.log_grid.go_top, "Home",
+                    ("top", "first", "scroll")))
+        add(Command("nav.bottom", "Jump to Bottom", "Navigate",
+                    self.log_grid.go_bottom, "End",
+                    ("bottom", "last", "scroll")))
+        add(Command("export.open", "Export Visible Rows...", "Export",
+                    self.export_clicked, "Ctrl+Shift+S",
+                    ("export", "save", "csv", "json")))
+        add(Command("theme.cycle", "Cycle Theme (System / Light / Dark)",
+                    "Theme", self.cycle_theme, "Alt+T",
+                    ("theme", "dark", "light", "system", "colour")))
+
+    def build_status_bar(self):
+        """The slim bottom strip: status, count, rows, jump and drawer tabs."""
+        with ui.row().classes(
+            "w-full items-center no-wrap gap-2 px-2 py-0 lv-bar lv-border border-t"
+        ).style("min-height: 28px;").mark("status-bar"):
+            self.status = (
+                ui.label(self.status_text)
+                .classes("text-xs whitespace-pre-line")
+                .mark("status")
+            )
+            self.count = ui.label("").classes("text-xs lv-muted").mark("count")
+
+            ui.space()
+
+            self.rows_label = (
+                ui.label("").classes("text-xs").mark("rows-label")
+            )
+            ui.button(
+                "Top", icon="vertical_align_top", on_click=self.log_grid.go_top
+            ).props("flat dense no-caps size=sm").mark("go-top").tooltip(
+                "Jump to the first row (Home)"
+            )
+            ui.button(
+                "Bottom",
+                icon="vertical_align_bottom",
+                on_click=self.log_grid.go_bottom,
+            ).props("flat dense no-caps size=sm").mark("go-bottom").tooltip(
+                "Jump to the last row (End)"
+            )
+
+            for name, label in (
+                ("detail", "Detail"),
+                ("chart", "Timeline"),
+                ("patterns", "Patterns"),
+                ("sql", "SQL"),
+            ):
+                ui.button(
+                    label, on_click=lambda value=name: self.show_drawer_tab(value)
+                ).props("flat dense no-caps size=sm").mark(
+                    f"status-tab-{name}"
+                ).tooltip(f"Show the {label} inspector tab")
+
+            self.drawer_button = (
+                ui.button(
+                    "Inspector", icon="expand_less", on_click=self.toggle_drawer
+                )
+                .props("flat dense no-caps size=sm")
+                .mark("bottom-drawer-toggle")
+                .tooltip("Show or hide the inspector (Ctrl+J)")
+            )
+
+    def build_keyboard(self):
+        """Global keys: the NiceGUI keyboard element plus a small browser
+        bridge that can ``preventDefault`` the browser's own Ctrl shortcuts
+        (Ctrl+K would otherwise jump to the address bar)."""
+        ui.keyboard(
+            on_key=self.handle_key,
+            ignore=["input", "textarea", "select"],
+        )
+        ui.add_body_html(SHORTCUT_SCRIPT)
+        ui.on("lv-shortcut", self.on_shortcut_event)
+
+    def handle_key(self, event):
+        """Keys that are safe without browser meddling: /, Home and End."""
+        if not event.action.keydown or event.action.repeat:
+            return
+
+        if self.palette is not None and self.palette.is_open:
+            if event.key.name == "Escape":
+                self.palette.close()
+            return
+
+        if event.modifiers.ctrl or event.modifiers.meta or event.modifiers.alt:
+            return  # the browser bridge handles these and prevents defaults
+
+        if event.key.name == "/":
+            self.run_shortcut("/")
+        elif event.key.name == "Home":
+            self.run_shortcut("Home")
+        elif event.key.name == "End":
+            self.run_shortcut("End")
+
+    def on_shortcut_event(self, event):
+        """A keydown from the browser bridge (Ctrl+K, Ctrl+B, ...)."""
+        args = event.args if isinstance(event.args, dict) else {}
+        combo = args.get("combo")
+
+        if isinstance(combo, str):
+            self.run_shortcut(combo)
+
+    def run_shortcut(self, shortcut):
+        """Run the command registered for a shortcut.  Returns True if one ran."""
+        command = self.commands.by_shortcut(shortcut)
+
+        if command is None:
+            return False
+
+        if command.enabled is not None and not command.enabled():
+            return False
+
+        result = command.action()
+
+        if inspect.isawaitable(result):
+            background_tasks.create(result, name=f"command {command.id}")
+
+        return True
+
+    # ---- theme / palette ----------------------------------------------------
+
+    def cycle_theme(self, _event=None):
+        self.theme.cycle(persist=True)
+
+    def toggle_palette(self, _event=None):
+        if self.palette is not None:
+            self.palette.toggle()
+
+    def open_palette(self, _event=None):
+        if self.palette is not None:
+            self.palette.open()
+
+    def close_palette(self, _event=None):
+        if self.palette is not None:
+            self.palette.close()
+
+    def focus_filter(self, _event=None):
+        self.filter_input.run_method("focus")
+
+    def toggle_sort_order(self, _event=None):
+        order = "asc" if self.order_toggle.value == "desc" else "desc"
+
+        if order != self.order_toggle.value:
+            # the toggle's own on_change handler applies it (the same path a
+            # click takes, including the rollback when the filter is invalid)
+            self.order_toggle.set_value(order)
+
+    # ---- the empty-state welcome screen ------------------------------------
+
+    def is_empty_workspace(self):
+        """No open sources, no counted rows and no load running."""
+        return (
+            not self.loading
+            and not self.session.ingest.sources
+            and not (self.total or 0)
+        )
+
+    def update_welcome(self, force=False):
+        """Show the welcome screen exactly while the workspace is empty."""
+        if self.welcome is None or self.grid_wrapper is None:
+            return
+
+        show = self.is_empty_workspace()
+
+        if not force and show == self._welcome_shown:
+            return
+
+        self._welcome_shown = show
+        self.welcome.set_visible(show)
+        # the grid stays mounted and visible underneath the opaque overlay
+        self.grid_wrapper.set_visibility(True)
+
+    # ---- sidebar / drawer layout helpers -----------------------------------
+
+    def apply_sidebar_visibility(self):
+        """Show the saved panel state; the rail and splitter follow it."""
+        if self.sidebar is None or self.side_splitter is None:
+            return
+
+        self.sidebar.set_visible(self.settings_state.sidebar_visible)
+        self._sidebar_guard = True
+
+        try:
+            self.side_splitter.set_value(
+                self.settings_state.sidebar_width
+                if self.sidebar.visible
+                else RAIL_WIDTH
+            )
+        finally:
+            self._sidebar_guard = False
+
+    def after_sidebar_change(self):
+        """The rail or the top-bar toggle changed the panel state."""
+        self.settings_state.sidebar_visible = self.sidebar.visible
+        self.apply_sidebar_visibility()
+        background_tasks.create(
+            run.io_bound(self.settings.set_sidebar_visible, self.sidebar.visible),
+            name="save sidebar setting",
+        )
+
+    def sidebar_resized(self, event):
+        """The splitter was released: remember the width in pixels."""
+        if (
+            self._sidebar_guard
+            or self.sidebar is None
+            or not self.sidebar.visible
+            or not isinstance(event.value, (int, float))
+        ):
+            return
+
+        width = int(event.value)
+
+        if width < SIDEBAR_MIN_WIDTH:
+            return
+
+        width = min(width, SIDEBAR_MAX_WIDTH)
+        self.settings_state.sidebar_width = width
+
+        # A drag fires many change events; replace the pending write so the
+        # file is written once, after the drag has settled.
+        if self._sidebar_save_timer is not None:
+            self._sidebar_save_timer.cancel()
+
+        self._sidebar_save_timer = ui.timer(
+            0.25, self._save_sidebar_width, once=True
+        )
+
+    def _save_sidebar_width(self):
+        self._sidebar_save_timer = None
+        background_tasks.create(
+            run.io_bound(
+                self.settings.set_sidebar_width,
+                self.settings_state.sidebar_width,
+            ),
+            name="save sidebar width",
+        )
+
+    def apply_drawer_visibility(self):
+        """Show / hide the drawer and give its height to the grid."""
+        if self.bottom_drawer is None or self.main_splitter is None:
+            return
+
+        self.bottom_drawer.set_visible(self.bottom_drawer.visible)
+        self._drawer_guard = True
+
+        try:
+            self.main_splitter.set_value(
+                self.settings_state.drawer_height
+                if self.bottom_drawer.visible
+                else 0
+            )
+        finally:
+            self._drawer_guard = False
+
+        self.sync_drawer_button()
+
+    def drawer_resized(self, event):
+        """The drawer splitter was released: remember the height."""
+        if (
+            self._drawer_guard
+            or self.bottom_drawer is None
+            or not self.bottom_drawer.visible
+            or not isinstance(event.value, (int, float))
+        ):
+            return
+
+        height = int(event.value)
+
+        if height < DRAWER_MIN_HEIGHT:
+            return
+
+        height = min(height, DRAWER_MAX_HEIGHT)
+        self.settings_state.drawer_height = height
+
+        if self._drawer_save_timer is not None:
+            self._drawer_save_timer.cancel()
+
+        self._drawer_save_timer = ui.timer(
+            0.25, self._save_drawer_height, once=True
+        )
+
+    def _save_drawer_height(self):
+        self._drawer_save_timer = None
+        background_tasks.create(
+            run.io_bound(
+                self.settings.set_drawer_height,
+                self.settings_state.drawer_height,
+            ),
+            name="save drawer height",
+        )
+
+    def show_drawer_tab(self, name):
+        """Open the drawer (if needed) and select one of its four tabs."""
+        if name not in DRAWER_TABS:
+            return
+
+        self.bottom_drawer.show_tab(name)
+
+        if not self.bottom_drawer.visible:
+            self.bottom_drawer.set_visible(True)
+            self.apply_drawer_visibility()
+
+        self.sync_drawer_button()
+
+    def drawer_tab_changed(self, name):
+        """The drawer tab changed: remember it in the Global Library."""
+        if name not in DRAWER_TABS or self.settings_state.drawer_tab == name:
+            return
+
+        self.settings_state.drawer_tab = name
+        background_tasks.create(
+            run.io_bound(self.settings.set_drawer_tab, name),
+            name="save drawer tab",
+        )
+
+    def sync_drawer_button(self):
+        if self.drawer_button is not None and not self.drawer_button.is_deleted:
+            self.drawer_button.set_text(
+                "Hide Inspector" if self.bottom_drawer.visible else "Inspector"
+            )
 
     def build_stale_banner(self):
         """The banner above the grid for files changed while the app was
@@ -278,16 +758,14 @@ class MainPage:
         finds changes, so resumed rows are never held back by it."""
         self.stale_banner = (
             ui.column()
-            .classes("w-full gap-0 px-2 py-1 border-b bg-amber-50")
+            .classes("w-full gap-0 px-2 py-1 border-b lv-banner-warn")
             .mark("stale-banner")
         )
 
         with self.stale_banner:
             with ui.row().classes("w-full items-center no-wrap gap-2"):
                 self.stale_label = (
-                    ui.label("")
-                    .classes("text-sm text-gray-800 grow")
-                    .mark("stale-text")
+                    ui.label("").classes("text-sm grow").mark("stale-text")
                 )
                 (
                     ui.button(
@@ -324,15 +802,11 @@ class MainPage:
 
     def toggle_sidebar(self, _event=None):
         self.sidebar.toggle()
-        self.settings_state.sidebar_visible = self.sidebar.visible
-        background_tasks.create(
-            run.io_bound(self.settings.set_sidebar_visible, self.sidebar.visible),
-            name="save sidebar setting",
-        )
+        self.after_sidebar_change()
 
     def toggle_drawer(self, _event=None):
         self.bottom_drawer.toggle()
-        self.drawer_button.set_text("Hide details" if self.bottom_drawer.visible else "Details")
+        self.apply_drawer_visibility()
 
     # ---- the auto-saved Workspace ------------------------------------------
 
@@ -414,6 +888,11 @@ class MainPage:
         self.order_toggle.set_value(order)
         self.context_select.set_value(context)
 
+        self.toolbar.sync_time_badge()
+
+        if self.welcome is not None:
+            self.welcome.render()
+
         if state.notice:
             ui.notify(
                 state.notice,
@@ -431,6 +910,7 @@ class MainPage:
         delays the resumed view."""
         await self.reload_saved()
         await self.apply_filter()
+        self.update_welcome()
         await self.check_resumed_sources()
 
     async def check_resumed_sources(self):
@@ -629,7 +1109,9 @@ class MainPage:
 
     def set_note(self, text, error=False):
         """The small line under the status: a hint or a plain error."""
-        self.count.classes(replace="text-sm text-red-700" if error else "text-xs text-gray-600")
+        self.count.classes(
+            replace="text-sm text-red-700" if error else "text-xs lv-muted"
+        )
         self.count.set_text(text)
 
     def update_rows_label(self):
@@ -720,6 +1202,7 @@ class MainPage:
 
         self.sync_cancel_button()
         self.sync_index_status()
+        self.update_welcome()
 
         if self.loading:
             # the loader sends no note per batch, so while it runs the count
@@ -770,6 +1253,7 @@ class MainPage:
         self._facets_dirty = True
         self._facets_after = 0.0
         self.update_rows_label()
+        self.update_welcome()
 
     async def run_count(self):
         """At most one count per tab at a time.  It uses its own database
@@ -930,6 +1414,7 @@ class MainPage:
             return False
 
         self._range_applied = (state["time_from"], state["time_to"])
+        self.toolbar.sync_time_badge()
         result, changed, committed = await self.log_grid.apply(
             filter_text=text, context=self.context_value()
         )
@@ -1283,6 +1768,10 @@ class MainPage:
 
         if files:
             self.remember_folder(str(Path(files[0]).parent))
+
+            for path in files:
+                self.remember_file(path)
+
             self.start_load(files)
 
     async def open_folder_clicked(self, _event=None):
@@ -1329,6 +1818,7 @@ class MainPage:
 
         if kind == "file":
             self.remember_folder(str(Path(path).parent))
+            self.remember_file(path)
             self.start_load([path])
             return
 
@@ -1388,6 +1878,27 @@ class MainPage:
 
         background_tasks.create(run.io_bound(save), name="save recent folder")
 
+        if self.welcome is not None:
+            self.welcome.render()
+
+    def remember_file(self, path):
+        """Remember an individually opened file in the Global Library."""
+        path = (path or "").strip()
+
+        if not path:
+            return
+
+        self.settings_state.recent_files = remember_path(
+            self.settings_state.recent_files, path, MAX_RECENT_FILES
+        )
+        background_tasks.create(
+            run.io_bound(self.settings.add_recent_file, path),
+            name="save recent file",
+        )
+
+        if self.welcome is not None:
+            self.welcome.render()
+
     async def confirm_many(self, path, count):
         with ui.dialog() as dialog, ui.card():
             ui.label(
@@ -1446,6 +1957,7 @@ class MainPage:
         await self.apply_filter()
         self.restart_view()
         self.set_status("Cleared. 0 files open. A new Workspace is ready.")
+        self.update_welcome(force=True)
         self.schedule_workspace_save()
 
     def start_load(self, files):
@@ -1465,6 +1977,7 @@ class MainPage:
         note = f" ({skipped:,} already open, skipped)" if skipped else ""
         self.set_status(f"Loading {len(new):,} file(s){note}...")
         self.session.ingest.add(new, self.parser_select.value or DEFAULT_PARSER)
+        self.update_welcome()
 
 
 def register_pages(session, hub):

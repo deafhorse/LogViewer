@@ -8,9 +8,14 @@ recently and a few simple screen preferences.  Layout::
 
     {"version": 1,
      "recent_folders": ["...", "..."],   # newest first
+     "recent_files": ["...", "..."],     # newest first
      "sidebar_visible": true,
      "sort_order": "desc",               # or "asc"
-     "last_dialog_dir": "..."}
+     "last_dialog_dir": "...",
+     "theme": "system",                  # or "light" / "dark"
+     "sidebar_width": 280,               # 180..520 pixels
+     "drawer_height": 260,               # 140..600 pixels
+     "drawer_tab": "detail"}             # detail / chart / patterns / sql
 
 Rules (the same ones as ``saved_filters.py``)
 ---------------------------------------------
@@ -30,8 +35,9 @@ Rules (the same ones as ``saved_filters.py``)
   version can add fields without this one dropping them.
 * Every field is validated on the way in: a bad value falls back to its
   default (or is left out of the list), it never breaks the page.
-* Limits: ``MAX_RECENT_FOLDERS`` folders (each up to ``MAX_PATH``
-  characters) and ``MAX_FILE_BYTES`` for the whole file.
+* Limits: ``MAX_RECENT_FOLDERS`` folders and ``MAX_RECENT_FILES`` files
+  (each path up to ``MAX_PATH`` characters) and ``MAX_FILE_BYTES`` for the
+  whole file.
 
 No NiceGUI here; the page only calls these methods through ``run.io_bound``.
 """
@@ -52,6 +58,9 @@ SCHEMA_VERSION = 1
 MAX_RECENT_FOLDERS = 8
 """How many recently opened folders are kept (newest first)."""
 
+MAX_RECENT_FILES = 12
+"""How many recently opened files are kept (newest first)."""
+
 MAX_PATH = 4096
 """Longest folder path that is stored (longer ones are ignored)."""
 
@@ -63,6 +72,24 @@ SETTINGS_NAME = "settings.json"
 SORT_ORDERS = ("desc", "asc")
 """The only sort orders the grid knows (newest first / oldest first)."""
 
+THEMES = ("system", "light", "dark")
+"""The colour modes of the shell (system follows the desktop setting)."""
+
+SIDEBAR_MIN_WIDTH = 180
+SIDEBAR_MAX_WIDTH = 520
+DEFAULT_SIDEBAR_WIDTH = 280
+"""The left rail + panel width in pixels (including the 44 px activity rail)."""
+
+DRAWER_MIN_HEIGHT = 140
+DRAWER_MAX_HEIGHT = 600
+DEFAULT_DRAWER_HEIGHT = 260
+"""The inspector drawer height in pixels."""
+
+DRAWER_TABS = ("detail", "chart", "patterns", "sql")
+"""The four inspector tabs; the active one is remembered."""
+
+DEFAULT_DRAWER_TAB = "detail"
+
 _RETRIES = 5
 _RETRY_WAIT = 0.05
 _KNOWN_KEYS = (
@@ -71,6 +98,11 @@ _KNOWN_KEYS = (
     "sidebar_visible",
     "sort_order",
     "last_dialog_dir",
+    "theme",
+    "sidebar_width",
+    "drawer_height",
+    "drawer_tab",
+    "recent_files",
 )
 
 
@@ -82,6 +114,11 @@ class SettingsState:
     sidebar_visible: bool = True
     sort_order: str = "desc"
     last_dialog_dir: str = ""
+    theme: str = "system"
+    sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
+    drawer_height: int = DEFAULT_DRAWER_HEIGHT
+    drawer_tab: str = DEFAULT_DRAWER_TAB
+    recent_files: list = field(default_factory=list)  # [str], newest first
     notice: str = ""  # plain-language warning; never stored in the file
 
 
@@ -91,7 +128,7 @@ def settings_file(app_dir=None):
 
 
 def _clean_path(value):
-    """A folder path as it is stored, or "" when it cannot be used."""
+    """A path as it is stored, or "" when it cannot be used."""
     value = (value if isinstance(value, str) else "").strip()
 
     if not value or len(value) > MAX_PATH or "\x00" in value:
@@ -101,25 +138,33 @@ def _clean_path(value):
 
 
 def _same_path(first, second):
-    """Folders that the file system treats as one compare equal on Windows."""
+    """Paths that the file system treats as one compare equal on Windows."""
     if sys.platform == "win32":
         return first.casefold() == second.casefold()
 
     return first == second
 
 
-def _remember_folder(recent, path):
-    """New recent list: ``path`` first, no duplicates, at most the cap."""
+def _clamped_int(value, default, low, high):
+    """A stored whole number inside ``low..high``, or ``default``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+
+    return max(low, min(high, value))
+
+
+def remember_path(recent, path, cap):
+    """New recent list: ``path`` first, no duplicates, at most ``cap``."""
     path = _clean_path(path)
 
     if not path:
         return list(recent)
 
     kept = [p for p in recent if not _same_path(p, path)]
-    return ([path] + kept)[:MAX_RECENT_FOLDERS]
+    return ([path] + kept)[:cap]
 
 
-def _clean_recent(entries):
+def clean_recent(entries, cap):
     """The usable entries of a stored list, in order, without duplicates."""
     result = []
 
@@ -131,19 +176,32 @@ def _clean_recent(entries):
 
         result.append(path)
 
-        if len(result) >= MAX_RECENT_FOLDERS:
+        if len(result) >= cap:
             break
 
     return result
 
 
+def _remember_folder(recent, path):
+    return remember_path(recent, path, MAX_RECENT_FOLDERS)
+
+
+def _clean_recent(entries):
+    return clean_recent(entries, MAX_RECENT_FOLDERS)
+
+
 def _copy(state):
     return SettingsState(
-        list(state.recent_folders),
-        state.sidebar_visible,
-        state.sort_order,
-        state.last_dialog_dir,
-        state.notice,
+        recent_folders=list(state.recent_folders),
+        sidebar_visible=state.sidebar_visible,
+        sort_order=state.sort_order,
+        last_dialog_dir=state.last_dialog_dir,
+        theme=state.theme,
+        sidebar_width=state.sidebar_width,
+        drawer_height=state.drawer_height,
+        drawer_tab=state.drawer_tab,
+        recent_files=list(state.recent_files),
+        notice=state.notice,
     )
 
 
@@ -239,14 +297,39 @@ class SettingsStore:
         if sort_order not in SORT_ORDERS:
             sort_order = "desc"
 
+        theme = data.get("theme")
+
+        if theme not in THEMES:
+            theme = "system"
+
+        drawer_tab = data.get("drawer_tab")
+
+        if drawer_tab not in DRAWER_TABS:
+            drawer_tab = DEFAULT_DRAWER_TAB
+
         extras = {k: v for k, v in data.items() if k not in _KNOWN_KEYS}
 
         return _Read(
             SettingsState(
-                _clean_recent(data.get("recent_folders")),
-                sidebar_visible,
-                sort_order,
-                _clean_path(data.get("last_dialog_dir")),
+                recent_folders=_clean_recent(data.get("recent_folders")),
+                sidebar_visible=sidebar_visible,
+                sort_order=sort_order,
+                last_dialog_dir=_clean_path(data.get("last_dialog_dir")),
+                theme=theme,
+                sidebar_width=_clamped_int(
+                    data.get("sidebar_width"),
+                    DEFAULT_SIDEBAR_WIDTH,
+                    SIDEBAR_MIN_WIDTH,
+                    SIDEBAR_MAX_WIDTH,
+                ),
+                drawer_height=_clamped_int(
+                    data.get("drawer_height"),
+                    DEFAULT_DRAWER_HEIGHT,
+                    DRAWER_MIN_HEIGHT,
+                    DRAWER_MAX_HEIGHT,
+                ),
+                drawer_tab=drawer_tab,
+                recent_files=clean_recent(data.get("recent_files"), MAX_RECENT_FILES),
             ),
             "ok",
             extras,
@@ -290,6 +373,80 @@ class SettingsStore:
                 return False
 
             state.recent_folders = recent
+
+        return self._change(change)
+
+    def add_recent_file(self, path):
+        """Put ``path`` first in the recent files (no duplicates, capped).
+        Nothing is written when it is already first.  Returns the state."""
+        path = _clean_path(path)
+
+        if not path:
+            return self.load()
+
+        def change(state):
+            recent = remember_path(state.recent_files, path, MAX_RECENT_FILES)
+
+            if recent == state.recent_files:
+                return False
+
+            state.recent_files = recent
+
+        return self._change(change)
+
+    def set_theme(self, theme):
+        """Store ``"system"``, ``"light"`` or ``"dark"``."""
+        if theme not in THEMES:
+            return self.load()
+
+        def change(state):
+            if state.theme == theme:
+                return False
+
+            state.theme = theme
+
+        return self._change(change)
+
+    def set_sidebar_width(self, width):
+        """Store the sidebar width, clamped to the usable range."""
+        if isinstance(width, bool) or not isinstance(width, int):
+            return self.load()
+
+        width = max(SIDEBAR_MIN_WIDTH, min(SIDEBAR_MAX_WIDTH, width))
+
+        def change(state):
+            if state.sidebar_width == width:
+                return False
+
+            state.sidebar_width = width
+
+        return self._change(change)
+
+    def set_drawer_height(self, height):
+        """Store the inspector drawer height, clamped to the usable range."""
+        if isinstance(height, bool) or not isinstance(height, int):
+            return self.load()
+
+        height = max(DRAWER_MIN_HEIGHT, min(DRAWER_MAX_HEIGHT, height))
+
+        def change(state):
+            if state.drawer_height == height:
+                return False
+
+            state.drawer_height = height
+
+        return self._change(change)
+
+    def set_drawer_tab(self, tab):
+        """Store the active inspector tab."""
+        if tab not in DRAWER_TABS:
+            return self.load()
+
+        def change(state):
+            if state.drawer_tab == tab:
+                return False
+
+            state.drawer_tab = tab
 
         return self._change(change)
 
@@ -360,6 +517,11 @@ class SettingsStore:
         data["sidebar_visible"] = state.sidebar_visible
         data["sort_order"] = state.sort_order
         data["last_dialog_dir"] = state.last_dialog_dir
+        data["theme"] = state.theme
+        data["sidebar_width"] = state.sidebar_width
+        data["drawer_height"] = state.drawer_height
+        data["drawer_tab"] = state.drawer_tab
+        data["recent_files"] = list(state.recent_files)
         temp = None
 
         try:
