@@ -19,6 +19,7 @@ from pathlib import Path
 
 from nicegui import run, ui
 
+from logview.core.redact import RedactionProfile, Redactor
 from logview.services import export as export_service
 from logview.ui import window_dialog
 
@@ -47,6 +48,10 @@ class ExportDialog:
         self.dialog = None
         self.format = None  # the toggle
         self.context_box = None  # "Include context entries"
+        self.redact_box = None  # "Redact sensitive data (Safe-Share)"
+        self.redact_options = None  # the collapsible detail switches
+        self.redact_toggles = {}  # profile field -> checkbox
+        self.redact_salt = None  # "Reusable salt (optional)"
         self.status = None  # the line inside the dialog
         self.go_button = None
         self.close_button = None
@@ -83,6 +88,52 @@ class ExportDialog:
                     "match; a match column tells them apart."
                 ).classes("text-xs text-gray-600")
 
+            self.redact_box = (
+                ui.checkbox(
+                    "Redact sensitive data (Safe-Share)",
+                    value=False,
+                    on_change=self.redaction_toggled,
+                )
+                .mark("export-redact")
+            )
+
+            with ui.expansion("Redaction options", icon="shield").classes(
+                "w-full"
+            ).mark("export-redact-options") as options:
+                self.redact_options = options
+                ui.label(
+                    "Addresses and names become readable aliases (IP_001, "
+                    "MAIL_001); passwords always become <REDACTED_SECRET>."
+                ).classes("text-xs text-gray-600")
+
+                with ui.column().classes("gap-0"):
+                    for field, label in (
+                        ("ipv4", "IPs"),
+                        ("ipv6", "IPv6 addresses"),
+                        ("email", "Emails"),
+                        ("sip_uri", "SIP URIs"),
+                        ("mac", "MACs"),
+                        ("secrets", "Secrets"),
+                        ("phone", "Phones"),
+                    ):
+                        self.redact_toggles[field] = (
+                            ui.checkbox(label, value=field != "phone")
+                            .props("dense")
+                            .mark(f"export-redact-{field}")
+                        )
+
+                self.redact_salt = (
+                    ui.input(
+                        "Reusable salt (optional)",
+                        placeholder="the same salt gives the same aliases again",
+                    )
+                    .props("dense outlined clearable")
+                    .classes("w-full")
+                    .mark("export-redact-salt")
+                )
+
+            self.redact_options.set_visibility(False)
+
             self.status = (
                 ui.label("")
                 .classes("text-xs text-gray-700 whitespace-pre-line")
@@ -112,6 +163,38 @@ class ExportDialog:
         value = getattr(self.page.log_grid, "context", 0)
 
         return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    def redaction_toggled(self, _event=None):
+        """Show the detail switches only while Safe-Share is on."""
+        if self.redact_options is not None:
+            self.redact_options.set_visibility(bool(self.redact_box.value))
+
+    def redaction_profile(self):
+        """The profile described by the dialog's switches."""
+        def on(name, default=True):
+            box = self.redact_toggles.get(name)
+
+            return default if box is None else bool(box.value)
+
+        return RedactionProfile(
+            ipv4=on("ipv4"),
+            ipv6=on("ipv6"),
+            email=on("email"),
+            sip_uri=on("sip_uri"),
+            mac=on("mac"),
+            secrets=on("secrets"),
+            phone=on("phone", False),
+        )
+
+    def redactor(self):
+        """The redactor for this export, or None when Safe-Share is off."""
+        if self.redact_box is None or not self.redact_box.value:
+            return None
+
+        salt = (self.redact_salt.value or "").strip() if self.redact_salt else ""
+        # An empty box means "use a fresh random salt": exports cannot be
+        # correlated with each other by accident.
+        return Redactor(self.redaction_profile(), salt=salt or None)
 
     def _dialog_gone(self):
         return self.dialog is None or self.dialog.is_deleted
@@ -222,6 +305,7 @@ class ExportDialog:
         """Stream the export in a worker thread and report progress."""
         context = self.context_value()
         include_context = bool(self.context_box.value) and context > 0
+        redactor = self.redactor()
         progress = {"rows": 0}
 
         def on_progress(rows):
@@ -247,6 +331,7 @@ class ExportDialog:
                 context=context,
                 include_context=include_context,
                 on_progress=on_progress,
+                redactor=redactor,
             )
         except export_service.ExportError as exc:
             text = str(exc)

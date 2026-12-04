@@ -2515,3 +2515,170 @@ async def _sql_console_scenario(app_dir):
 
 def test_sql_console_recipe_and_click_through(tmp_path):
     asyncio.run(_sql_console_scenario(tmp_path / "app"))
+
+
+# ---- S3: Smart Detail Inspector and Safe-Share export -----------------------
+
+
+async def _detail_inspector_scenario(app_dir, export_dir):
+    fake = FakeWindowPicker()
+    window = install_window_picker(fake)
+    message = (
+        "=CMD(192.0.2.10:5060)\r\n"
+        "Call-ID: C-0000000a1b2c3d4e\r\n"
+        "Status: SIP/2.0 486 Busy Here\r\n"
+        "password=hunter2\r\n"
+        'payload {"code": 7, "user": "alice"}'
+    )
+
+    try:
+        async with simulated_app(app_dir) as (user, hub, session):
+            await user.open("/")
+            page = toolbar_page(user)
+            lg = page.log_grid
+            lg._js = lambda call: None
+            session.db.insert(
+                [
+                    (
+                        "2026-12-02 10:00:00.000",
+                        "ERROR",
+                        "/logs/a.log",
+                        message,
+                        1,
+                        '{"token": "abc", "host": "198.51.100.7"}',
+                    ),
+                    (
+                        "2026-12-02 10:00:01.000",
+                        "INFO",
+                        "/logs/b.log",
+                        "other row from 203.0.113.5",
+                        2,
+                        None,
+                    ),
+                ]
+            )
+            hub.put(Event("refresh"))
+            assert await wait_for(lambda: label_text(user, "rows-label") == "2 rows")
+
+            first = session.search("", order="asc").rows[0]
+
+            with user.client:
+                row = await page.select_row(first["id"])
+
+            assert row is not None
+            await user.should_see(marker="detail-pane")
+            assert present(user, "detail-structured")
+            assert label_text(user, "detail-message") == message
+            assert "Line: 1" in label_text(user, "detail-line")
+            assert "Time: 2026-12-02 10:00:00.000" in label_text(user, "detail-time")
+
+            # entities: the IP:port is the first one in the message
+            assert present(user, "detail-entity-0")
+            assert present(user, "detail-entity-1")
+            assert "192.0.2.10:5060" in chip_of(user, "detail-entity-0").text
+            assert any(
+                "Call-ID" in chip_of(user, f"detail-entity-{index}").text
+                for index in range(4)
+            )
+
+            # JSON fields: the record parser's extra object wins over the
+            # inline payload, exactly as in the export
+            assert present(user, "detail-json-field-0")
+            assert present(user, "detail-json-field-1")
+
+            # clicking an entity chip opens the Only / Hide / Copy menu
+            user.find(marker="detail-entity-0").click()
+            await user.should_see(marker="detail-entity-only")
+            user.find(marker="detail-entity-only").click()
+            assert await wait_for(lambda: "192.0.2.10:5060" in lg.filter)
+            assert await wait_for(lambda: label_text(user, "rows-label") == "1 matching row")
+
+            # a JSON field has its own Only action (the record parser's extra
+            # object wins over the inline payload, exactly as in the export)
+            assert "token: abc" in chip_of(user, "detail-json-field-0").text
+            user.find(marker="detail-json-only-0").click()
+            assert await wait_for(lambda: "*abc*" in lg.filter)
+
+            # Copy Safe never contains the raw values
+            with user.client:
+                safe = await page.detail_pane.copy_safe()
+
+            assert "192.0.2.10" not in safe
+            assert "hunter2" not in safe
+            assert "IP_" in safe
+            assert "<REDACTED_SECRET>" in safe
+
+            # export with Safe-Share on: redacted, and the formula guard still runs
+            user.find(marker="clear-filters").click()
+            assert await wait_for(lambda: lg.filter == "")
+            assert await wait_for(lambda: label_text(user, "rows-label") == "2 rows")
+
+            csv_path = export_dir / "safe-share.csv"
+            fake.save = native_dialog.DialogResult.picked([str(csv_path)])
+            user.find(marker="export").click()
+            await user.should_see(marker="export-format")
+            assert chip_of(user, "export-redact").value is False
+            assert visible(user, "export-redact-salt") is False
+            chip_of(user, "export-redact").set_value(True)
+            assert await wait_for(lambda: visible(user, "export-redact-salt"))
+
+            user.find(marker="export-go").click()
+            assert await wait_for(
+                lambda: csv_path.is_file()
+                and "Exported 2 rows" in label_text(user, "status")
+            ), (label_text(user, "status"), label_text(user, "export-status"))
+
+            rows = read_csv_rows(csv_path)
+            assert any(row["message"].startswith("'=CMD(") for row in rows)
+            assert any("<REDACTED_SECRET>" in row["message"] for row in rows)
+            assert all("IP_" in row["message"] for row in rows)
+            text = csv_path.read_text(encoding="utf-8")
+
+            for raw in ("192.0.2.10", "198.51.100.7", "203.0.113.5", "hunter2"):
+                assert raw not in text
+
+            user.find(marker="export-close").click()
+            assert await wait_for(lambda: not present(user, "export-format"))
+
+            # a real grid click goes through the same inspector
+            second = session.search("", order="asc").rows[1]
+            with user.client:
+                await page._on_grid_cell_clicked(
+                    SimpleNamespace(
+                        args={
+                            "data": {
+                                "id": second["id"],
+                                "time": second["time"],
+                                "level": second["level"],
+                                "file": second["file"],
+                                "message": second["message"],
+                                "line": second["line"],
+                            }
+                        }
+                    )
+                )
+
+            assert page.selected_row_id == second["id"]
+            assert label_text(user, "detail-message") == second["message"]
+
+            # Clear all empties the inspector again
+            user.find(marker="clear").click()
+            assert await wait_for(lambda: page.detail_pane.row is None)
+            assert await wait_for(lambda: visible(user, "detail-empty"))
+            with user.client:
+                empty_text = label_text(user, "detail-empty")
+            assert empty_text == (
+                "Click any log row to inspect its full message, parsed fields, "
+                "and clickable entities."
+            )
+            assert not present(user, "detail-message")
+    finally:
+        window.stop()
+
+
+def test_smart_detail_inspector_and_safe_share_export(tmp_path):
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    asyncio.run(
+        _detail_inspector_scenario(tmp_path / "app", export_dir)
+    )

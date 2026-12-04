@@ -182,7 +182,12 @@ def _cell(row, name):
     return row.get(name)
 
 
-def _csv_row(row, has_extra, include_context):
+def _csv_row(row, has_extra, include_context, redactor=None):
+    if redactor is not None:
+        # Redact first: the formula guard must still see (and neutralise) the
+        # final text, including a payload that starts with "=".
+        row = redactor.redact_row(row)
+
     values = [
         guard_csv_cell(_cell(row, "time")),
         guard_csv_cell(_cell(row, "level")),
@@ -203,7 +208,10 @@ def _csv_row(row, has_extra, include_context):
     return values
 
 
-def _json_entry(row, include_context):
+def _json_entry(row, include_context, redactor=None):
+    if redactor is not None:
+        row = redactor.redact_row(row)
+
     entry = {
         "time": _cell(row, "time"),
         "level": _cell(row, "level"),
@@ -297,6 +305,7 @@ def export_csv(
     chunk_size=EXPORT_CHUNK_SIZE,
     on_progress=None,
     cancelled=None,
+    redactor=None,
 ):
     """Write the filtered rows as CSV to ``dest`` (atomically).
 
@@ -308,6 +317,8 @@ def export_csv(
 
     ``on_progress(rows_written)`` is called after every chunk;
     ``cancelled`` may be a ``threading.Event`` or a callable returning True.
+    A ``redactor`` (``core.redact.Redactor``) replaces sensitive values before
+    the CSV formula guard runs; ``None`` leaves the existing output unchanged.
     Raises :class:`ExportError` with a plain-language message on a bad filter,
     a cancellation or a write problem; the destination file is never left
     half written.
@@ -344,7 +355,9 @@ def export_csv(
 
         while chunk:
             for row in chunk:
-                writer.writerow(_csv_row(row, has_extra, include_context))
+                writer.writerow(
+                    _csv_row(row, has_extra, include_context, redactor)
+                )
 
             offset += len(chunk)
             rows_written = offset
@@ -380,6 +393,7 @@ def export_json(
     chunk_size=EXPORT_CHUNK_SIZE,
     on_progress=None,
     cancelled=None,
+    redactor=None,
 ):
     """Write the filtered rows as one JSON array to ``dest`` (atomically).
 
@@ -391,7 +405,8 @@ def export_json(
     ``include_context`` every entry also has a boolean ``match``.
 
     ``on_progress``, ``cancelled`` and the plain-language
-    :class:`ExportError` behave as in :func:`export_csv`.
+    :class:`ExportError` behave as in :func:`export_csv`.  A ``redactor``
+    replaces sensitive values in every entry before it is written.
     """
     dest = Path(dest)
     query_context = _query_context(include_context, context)
@@ -423,7 +438,10 @@ def export_json(
                     handle.write(",\n")
 
                 handle.write(
-                    json.dumps(_json_entry(row, include_context), ensure_ascii=False)
+                    json.dumps(
+                        _json_entry(row, include_context, redactor),
+                        ensure_ascii=False,
+                    )
                 )
                 first_row = False
 
@@ -455,6 +473,7 @@ def export(
     chunk_size=EXPORT_CHUNK_SIZE,
     on_progress=None,
     cancelled=None,
+    redactor=None,
 ):
     """Call :func:`export_csv` or :func:`export_json` by name."""
     if format == "csv":
@@ -468,6 +487,7 @@ def export(
             chunk_size,
             on_progress,
             cancelled,
+            redactor,
         )
 
     if format == "json":
@@ -481,6 +501,7 @@ def export(
             chunk_size,
             on_progress,
             cancelled,
+            redactor,
         )
 
     raise ExportError(
