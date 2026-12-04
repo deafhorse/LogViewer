@@ -27,11 +27,20 @@ delegates the widgets to the modules above.  Threading, in plain words
 
 import inspect
 import time
+import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from nicegui import Client, background_tasks, run, ui
 
+from logview.core.highlight import (
+    AppHighlightRule,
+    DEFAULT_HIGHLIGHT_COLOR,
+    validate_rule_pattern,
+)
 from logview.services import browse
+from logview.services.find import FindService
+from logview.services.highlights import HighlightStore
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES, ORDERS
 from logview.services.settings import (
@@ -55,7 +64,9 @@ from logview.ui.cell_menu import CellMenu, cell_choices
 from logview.ui.chart_panel import ChartPanel
 from logview.ui.commands import Command, CommandRegistry
 from logview.ui.export_dialog import ExportDialog
+from logview.ui.find_bar import FindBar
 from logview.ui.folder_browser import FolderBrowser
+from logview.ui.highlight_panel import HighlightPanel
 from logview.ui.log_grid import LogGrid
 from logview.ui.palette import CommandPalette
 from logview.ui.saved_panel import SavedFiltersPanel
@@ -76,6 +87,7 @@ SHORTCUT_SCRIPT = """
     KeyJ: 'Ctrl+J',
     KeyG: 'Ctrl+G',
     KeyO: 'Ctrl+O',
+    KeyF: 'Ctrl+F',
   };
   document.addEventListener('keydown', (event) => {
     const ctrl = event.ctrlKey || event.metaKey;
@@ -86,6 +98,8 @@ SHORTCUT_SCRIPT = """
       combo = 'Ctrl+Shift+S';
     } else if (event.altKey && !ctrl && !event.shiftKey && event.code === 'KeyT') {
       combo = 'Alt+T';
+    } else if (event.code === 'F3' && !ctrl && !event.altKey) {
+      combo = event.shiftKey ? 'Shift+F3' : 'F3';
     }
     if (combo) {
       event.preventDefault();
@@ -151,6 +165,17 @@ class MainPage:
         self.chart_panel = ChartPanel(self)
         self.sql_panel = None  # built with the inspector drawer
         self.log_grid.context_handler = self.open_cell_menu
+        # S4: highlights (Global Library presets + in-memory Workspace rules)
+        # and the inline Find overlay.  The grid asks for both per block.
+        self.highlight_store = HighlightStore(session.app_dir)
+        self.global_highlight_rules = []
+        self.highlight_rules = []
+        self.highlights_loaded = False
+        self.highlight_panel = HighlightPanel(self)
+        self.find_spec = None
+        self.find_service = FindService(session)
+        self.find_bar = FindBar(self)
+        self.log_grid.highlight_provider = self.highlight_provider
         # the click-built part of the filter (chips, time range, right click)
         self.level_chips = filter_logic.ChipSet()
         self.file_chips = filter_logic.ChipSet()
@@ -257,6 +282,7 @@ class MainPage:
                 # zone 2: activity rail + collapsible sidebar panels
                 self.sidebar = Sidebar(self)
                 self.sidebar.build()
+                self.highlight_panel.build(self.sidebar.highlights_panel)
 
             with self.side_splitter.after:
                 with ui.column().classes("w-full h-full gap-0").style(
@@ -289,7 +315,7 @@ class MainPage:
                             # the element tree and keeps its state.
                             self.grid_wrapper = (
                                 ui.column()
-                                .classes("w-full h-full gap-0")
+                                .classes("w-full h-full gap-0 relative")
                                 .style("min-height: 0;")
                             )
 
@@ -301,6 +327,7 @@ class MainPage:
                                         "width: 100%; height: 100%;"
                                     )
                                 )
+                                self.find_bar.build(self.grid_wrapper)
 
                             self.welcome = WelcomeScreen(self)
                             self.welcome.build()
@@ -376,6 +403,8 @@ class MainPage:
         self._facets_dirty = True  # chips for whatever is already loaded
         # read filters.json and show the resumed Workspace (off the page build)
         ui.timer(0.05, self.resume_workspace, once=True)
+        # Global highlight presets are a small file too; read them once.
+        ui.timer(0.05, self.load_highlights, once=True)
 
         if self.loading:  # a second tab opened while a load is running
             progress = self.session.ingest.progress()
@@ -419,6 +448,15 @@ class MainPage:
         add(Command("filter.save", "Save Current Filter...", "Filter",
                     self.save_clicked, "",
                     ("save", "bookmark", "filter")))
+        add(Command("find.open", "Find in Logs...", "Find",
+                    self.find_bar.open, "Ctrl+F",
+                    ("find", "search", "inline", "highlight")))
+        add(Command("find.next", "Find Next Match", "Find",
+                    self.find_bar.next_clicked, "F3",
+                    ("find", "next", "forward", "search")))
+        add(Command("find.prev", "Find Previous Match", "Find",
+                    self.find_bar.prev_clicked, "Shift+F3",
+                    ("find", "previous", "back", "search")))
         add(Command("view.toggle_sidebar", "Toggle Sidebar", "View",
                     self.toggle_sidebar, "Ctrl+B",
                     ("sidebar", "rail", "panel")))
@@ -528,6 +566,14 @@ class MainPage:
                 self.palette.close()
             return
 
+        if (
+            self.find_bar is not None
+            and self.find_bar.is_open
+            and event.key.name == "Escape"
+        ):
+            self.find_bar.close()
+            return
+
         if event.modifiers.ctrl or event.modifiers.meta or event.modifiers.alt:
             return  # the browser bridge handles these and prevents defaults
 
@@ -590,6 +636,174 @@ class MainPage:
             # the toggle's own on_change handler applies it (the same path a
             # click takes, including the rollback when the filter is invalid)
             self.order_toggle.set_value(order)
+
+    # ---- highlights (S4): Workspace rules + Global Library presets ----------
+
+    def highlight_provider(self):
+        """What the grid asks for per block: ``(rules, find_spec)``."""
+        return self.active_highlight_rules(), self.find_spec
+
+    def active_highlight_rules(self):
+        """Enabled Global presets first, then the Workspace's own rules."""
+        global_rules = [
+            rule for rule in self.global_highlight_rules if rule.enabled
+        ]
+        workspace_rules = [rule for rule in self.highlight_rules if rule.enabled]
+
+        return global_rules + workspace_rules
+
+    def refresh_highlights(self):
+        """Re-read the cached blocks in place (scroll position stays)."""
+        self.log_grid.refresh_highlights()
+
+    async def load_highlights(self):
+        """Read the Global Library once, then redraw the panel and the grid."""
+        try:
+            state = await run.io_bound(self.highlight_store.load)
+        except Exception:
+            state = None
+
+        if state is not None:
+            self.global_highlight_rules = list(state.rules)
+
+            if state.notice:
+                ui.notify(
+                    state.notice,
+                    type="warning",
+                    multi_line=True,
+                    close_button=True,
+                    timeout=0,
+                )
+
+        self.highlights_loaded = True
+        self.highlight_panel.render()
+        self.refresh_highlights()
+
+    def add_workspace_highlight(
+        self,
+        pattern,
+        mode="text",
+        scope="span",
+        color=DEFAULT_HIGHLIGHT_COLOR,
+        case_sensitive=False,
+    ):
+        """Add an in-memory Workspace rule; returns it or raises ``ValueError``."""
+        pattern = pattern if isinstance(pattern, str) else ("" if pattern is None else str(pattern))
+        pattern = pattern.strip()
+        problem = validate_rule_pattern(pattern, mode)
+
+        if problem:
+            raise ValueError(problem)
+
+        rule = AppHighlightRule(
+            id=uuid.uuid4().hex,
+            pattern=pattern,
+            mode=mode,
+            color=color,
+            scope=scope,
+            case_sensitive=case_sensitive,
+            enabled=True,
+            is_global=False,
+        )
+        self.highlight_rules.append(rule)
+        self.refresh_highlights()
+        return rule
+
+    async def promote_highlight(self, rule_id):
+        """Copy one Workspace rule into the Global Library and drop it here."""
+        rule = next(
+            (item for item in self.highlight_rules if item.id == rule_id), None
+        )
+
+        if rule is None:
+            return
+
+        promoted = replace(rule, id=uuid.uuid4().hex, is_global=True)
+
+        try:
+            state = await run.io_bound(self.highlight_store.add, promoted)
+        except Exception as exc:
+            self.set_note(f"The highlight could not be saved: {exc}", error=True)
+            return
+
+        if any(item.id == promoted.id for item in state.rules):
+            self.highlight_rules = [
+                item for item in self.highlight_rules if item.id != rule_id
+            ]
+
+        self.global_highlight_rules = list(state.rules)
+        self.highlight_panel.render()
+        self.refresh_highlights()
+
+        if state.notice:
+            ui.notify(
+                state.notice,
+                type="warning",
+                multi_line=True,
+                close_button=True,
+                timeout=0,
+            )
+
+    async def delete_highlight(self, rule_id, is_global=False):
+        """Remove a Workspace rule or a Global Library preset."""
+        if is_global:
+            try:
+                state = await run.io_bound(
+                    self.highlight_store.remove, rule_id
+                )
+            except Exception as exc:
+                self.set_note(f"The highlight could not be removed: {exc}", error=True)
+                return
+
+            self.global_highlight_rules = list(state.rules)
+
+            if state.notice:
+                ui.notify(
+                    state.notice,
+                    type="warning",
+                    multi_line=True,
+                    close_button=True,
+                    timeout=0,
+                )
+        else:
+            self.highlight_rules = [
+                item for item in self.highlight_rules if item.id != rule_id
+            ]
+
+        self.highlight_panel.render()
+        self.refresh_highlights()
+
+    async def toggle_highlight_rule(self, rule_id, enabled, is_global=False):
+        """Switch one Workspace rule or Global preset on or off."""
+        enabled = bool(enabled)
+
+        if is_global:
+            try:
+                state = await run.io_bound(
+                    self.highlight_store.toggle, rule_id, enabled
+                )
+            except Exception as exc:
+                self.set_note(f"The highlight could not be changed: {exc}", error=True)
+                return
+
+            self.global_highlight_rules = list(state.rules)
+
+            if state.notice:
+                ui.notify(
+                    state.notice,
+                    type="warning",
+                    multi_line=True,
+                    close_button=True,
+                    timeout=0,
+                )
+        else:
+            self.highlight_rules = [
+                replace(item, enabled=enabled) if item.id == rule_id else item
+                for item in self.highlight_rules
+            ]
+
+        self.highlight_panel.render()
+        self.refresh_highlights()
 
     # ---- the empty-state welcome screen ------------------------------------
 
@@ -2073,6 +2287,11 @@ class MainPage:
         self.load_errors = []
         self.load_notices = []
         self.reset_filter_bar()
+        # Workspace ad-hoc highlights belong to the Workspace; Global presets
+        # (highlights.json) stay in the Global Library.
+        self.highlight_rules = []
+        self.highlight_panel.render()
+        self.find_bar.close()
         await self.apply_filter()
         self.restart_view()
         self.set_status("Cleared. 0 files open. A new Workspace is ready.")
