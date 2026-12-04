@@ -436,6 +436,10 @@ class LogSession:
 
         self._workspace_lock = threading.Lock()
         self._workspace_stamp = 0  # newest state that was handed to save_workspace
+        # Live Tail is owned by the session (one flag for every tab); Ingest
+        # only asks it whether to keep polling.
+        self._tail_lock = threading.Lock()
+        self._tail_enabled = False
         self.workspace = WorkspaceStore(self.app_dir) if records else None
 
         # The active Workspace is read before the database is opened: a named
@@ -501,6 +505,8 @@ class LogSession:
 
             callbacks["on_source_added"] = on_source_added
             callbacks["on_sources_cleared"] = on_sources_cleared
+            # The session owns Live Tail: every tab toggles the same flag.
+            callbacks["live_tail"] = lambda: self.live_tail_enabled
             self.ingest = Ingest(
                 self.db,
                 self.parsers,
@@ -532,6 +538,123 @@ class LogSession:
         )
 
     # ---- the auto-saved Workspace ----------------------------------------
+
+    @property
+    def live_tail_enabled(self):
+        """True while the session's Live Tail should keep polling files."""
+        with self._tail_lock:
+            return self._tail_enabled
+
+    def _max_stored_line(self, source):
+        """The highest line number the Log Store holds for ``source`` (0 if
+        none).  Used to number resumed tail rows on from the saved rows."""
+        try:
+            _, found = self.db.read_query(
+                "SELECT MAX(line) FROM logs WHERE source = ?", [str(source)]
+            )
+        except sqlite3.Error:
+            return 0
+
+        if not found:
+            return 0
+
+        try:
+            return int(found[0][0] or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    def set_live_tail(self, enabled):
+        """Turn Live Tail on or off; return what happened (plain dict).
+
+        Turning it on first seeds a tail position for every resumed source
+        that the Log Store already holds but this process never loaded: the
+        saved Workspace snapshot says how many bytes are already in the Log
+        Store, so tail reads only what was appended afterwards (no duplicate
+        rows).  The highest stored line number seeds ``line_counts`` so records
+        mode continues line numbers seamlessly.
+
+        A file that shrank / was rotated, or whose content changed in place
+        while the app was closed, cannot be tailed safely: it is named in
+        ``stale`` and left without a position so the user can reload it.
+
+        Returns ``{"enabled": bool, "seeded": int, "stale": [paths]}``.
+        """
+        if not enabled:
+            with self._tail_lock:
+                self._tail_enabled = False
+
+            return {"enabled": False, "seeded": 0, "stale": []}
+
+        if self.ingest.cancel_event.is_set():
+            return {"enabled": False, "seeded": 0, "stale": []}
+
+        with self._workspace_lock:
+            snapshots = {
+                _source_key(entry.path): entry
+                for entry in self.workspace_state.sources
+                if isinstance(entry, WorkspaceSource) and entry.path
+            }
+
+        with self.ingest._state:
+            untracked = [
+                source
+                for source in self.ingest.sources
+                if source not in self.ingest.positions
+            ]
+
+        seeded = 0
+        stale = []
+
+        for source in untracked:
+            if str(source).endswith(paths.COMPRESSED):
+                continue  # tail never reads compressed files
+
+            entry = snapshots.get(_source_key(source))
+            saved_size = entry.size if entry is not None else None
+            saved_mtime = entry.mtime_ns if entry is not None else None
+
+            try:
+                info = os.stat(source)
+            except (OSError, ValueError, TypeError):
+                stale.append(source)
+                continue
+
+            size = int(info.st_size)
+            mtime = int(info.st_mtime_ns)
+
+            if saved_size is None:
+                # The snapshot could not read the file when it was opened:
+                # start at the current end instead of re-reading old rows.
+                offset = size
+            elif size < int(saved_size):
+                # Shrank / rotated while closed: its old rows in the Log
+                # Store no longer line up with the file.  Let the user reload.
+                stale.append(source)
+                continue
+            else:
+                offset = int(saved_size)
+
+                if (
+                    size == offset
+                    and saved_mtime is not None
+                    and mtime != int(saved_mtime)
+                ):
+                    # Rewritten in place: no new bytes, but the stored rows may
+                    # not match the file any more.  Do not tail from 0 (that
+                    # would duplicate them); ask the user to reload instead.
+                    stale.append(source)
+
+            self.ingest.seed_position(
+                source, offset, self._max_stored_line(source)
+            )
+            seeded += 1
+
+        with self._tail_lock:
+            self._tail_enabled = True
+
+        self.ingest.start_tail()
+
+        return {"enabled": True, "seeded": seeded, "stale": stale}
 
     def _note_source(self, source, parser_name):
         """Remember one source (with its size and mtime) in the Workspace."""
@@ -1629,8 +1752,12 @@ class LogSession:
         """Stop background jobs, wait for the loader to stop (up to
         ``CLOSE_TIMEOUT`` seconds), save the Workspace, close the database,
         release the lock."""
+        with self._tail_lock:
+            self._tail_enabled = False
+
         self.ingest.cancel()
         self.ingest.wait_idle()
+        self.ingest.wait_tail()
 
         if self.workspace is not None:
             try:

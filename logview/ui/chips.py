@@ -68,11 +68,36 @@ def render_level_chips(row, groups, chips, on_toggle):
     row.set_visibility(bool(shown))
 
 
-def render_file_chips(row, groups, chips, on_toggle, file_colors=None, on_color=None):
+def _is_pulsing(pulsing, source):
+    """Interpret the optional ``pulsing`` argument of ``render_file_chips``
+    (a callable, a collection of sources, or a plain bool)."""
+    if not pulsing:
+        return False
+
+    if callable(pulsing):
+        try:
+            return bool(pulsing(source))
+        except Exception:
+            return False
+
+    if isinstance(pulsing, dict):
+        return bool(pulsing.get(source))
+
+    if isinstance(pulsing, (set, frozenset, list, tuple)):
+        return source in pulsing
+
+    return bool(pulsing)
+
+
+def render_file_chips(
+    row, groups, chips, on_toggle, file_colors=None, on_color=None, pulsing=False
+):
     """Draw the file chips for the "Open Files" panel of the sidebar.
 
     Each chip gets a small deterministic colour dot; clicking the dot cycles
     that file's colour (``on_color(source)``) without changing the filter.
+    ``pulsing`` (a callable, a collection of sources or a bool) adds a subtle
+    green dot when that file received tail rows in the last 30 seconds.
     """
     row.clear()
     shown = filter_logic.chip_entries(groups, chips)
@@ -104,6 +129,18 @@ def render_file_chips(row, groups, chips, on_toggle, file_colors=None, on_color=
 
                 if on_color is not None:
                     dot.on("click", lambda _event, s=source: on_color(s))
+
+                if _is_pulsing(pulsing, source):
+                    (
+                        ui.element("div")
+                        .classes("rounded-full animate-pulse shrink-0")
+                        .style(
+                            "width: 8px; height: 8px; margin-right: 4px; "
+                            "background: #22c55e;"
+                        )
+                        .mark(f"file-pulse-{marker}")
+                        .tooltip("New data is arriving in this file")
+                    )
 
                 make_chip(
                     f"{label}  {count:,}",
