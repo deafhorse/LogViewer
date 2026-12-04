@@ -56,6 +56,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from logview.core import colors, paths
+from logview.core.time_offset import MAX_OFFSET_MS
 from logview.services.ingest import DEFAULT_PARSER
 
 SCHEMA_VERSION = 1
@@ -110,6 +111,7 @@ _KNOWN_KEYS = (
     "lenses",
     "file_colors",
     "column_state",
+    "file_offsets",
 )
 
 _LOCKS = {}
@@ -166,6 +168,9 @@ class WorkspaceState:
     lenses: list = field(default_factory=list)  # pinned filters (max MAX_LENSES)
     file_colors: dict = field(default_factory=dict)  # source -> "#rrggbb"
     column_state: list = field(default_factory=list)  # column layout dicts
+    file_offsets: dict = field(default_factory=dict)  # source path -> offset_ms
+    """Per-file clock offsets (S10), in milliseconds within +-365 days; an
+    absent / 0 entry means the file's own clock is used."""
 
 
 def snapshot_source(path, parser=DEFAULT_PARSER):
@@ -525,6 +530,35 @@ def _clean_file_colors(value):
     return cleaned
 
 
+def _clean_file_offsets(value):
+    """``{source path: offset_ms}`` within one year of milliseconds.
+
+    Values that are not whole numbers, booleans, 0 (no offset) and offsets
+    beyond ``MAX_OFFSET_MS`` are dropped, so a damaged or hand-edited
+    Workspace can never move a file by an absurd amount.
+    """
+    offsets = {}
+
+    for source, offset in value.items() if isinstance(value, dict) else ():
+        source = _text(source, MAX_PATH).strip()
+
+        if not source or source in offsets:
+            continue
+
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            continue
+
+        if offset == 0 or abs(offset) > MAX_OFFSET_MS:
+            continue
+
+        offsets[source] = offset
+
+        if len(offsets) >= MAX_SOURCES:
+            break
+
+    return offsets
+
+
 def _clean_column_state(value):
     """Grid column layout dicts (``colId`` / ``width`` / ``hide`` / ``pinned``)."""
     columns = []
@@ -583,6 +617,9 @@ def _clean_state(state):
         lenses=_clean_lenses(state.lenses),
         file_colors=_clean_file_colors(state.file_colors),
         column_state=_clean_column_state(state.column_state),
+        file_offsets=_clean_file_offsets(
+            getattr(state, "file_offsets", {})
+        ),
     )
 
 
@@ -679,6 +716,7 @@ class WorkspaceStore:
             lenses=_clean_lenses(data.get("lenses")),
             file_colors=_clean_file_colors(data.get("file_colors")),
             column_state=_clean_column_state(data.get("column_state")),
+            file_offsets=_clean_file_offsets(data.get("file_offsets")),
         )
         try:
             extras = {
@@ -777,6 +815,7 @@ class WorkspaceStore:
         ]
         data["file_colors"] = dict(state.file_colors)
         data["column_state"] = [dict(column) for column in state.column_state]
+        data["file_offsets"] = dict(state.file_offsets)
         temp = None
 
         try:

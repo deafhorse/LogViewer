@@ -42,6 +42,7 @@ from logview.core.filter.timevalue import (  # noqa: F401  (re-exported)
 from logview.core.parsers import ParserRegistry
 from logview.core.queries import ROW_LIMIT
 from logview.core.storage import Database
+from logview.core.time_offset import MAX_OFFSET_MS
 from logview.services.ingest import DEFAULT_PARSER, Ingest
 from logview.services.workspace import (
     MAX_SOURCES,
@@ -511,6 +512,7 @@ class LogSession:
                 self.db,
                 self.parsers,
                 records=records,
+                source_offset_fn=self.source_offset_ms,
                 **callbacks,
             )
 
@@ -774,6 +776,94 @@ class LogSession:
 
         return None
 
+    # ---- per-file clock offsets (S10) ------------------------------------
+
+    def source_offset_ms(self, source):
+        """The clock offset (milliseconds) saved for ``source``, else 0.
+
+        Any spelling of the path matches (case, slashes, relative or
+        absolute), like the source list itself.  A value outside one year is
+        treated as no offset.
+        """
+        try:
+            key = _source_key(source)
+        except (TypeError, ValueError):
+            return 0
+
+        offsets = getattr(self.workspace_state, "file_offsets", None)
+
+        if not isinstance(offsets, dict):
+            return 0
+
+        for path, value in offsets.items():
+            try:
+                if _source_key(path) != key:
+                    continue
+            except (TypeError, ValueError):
+                continue
+
+            try:
+                offset = int(value)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+            if offset == 0 or abs(offset) > MAX_OFFSET_MS:
+                return 0
+
+            return offset
+
+        return 0
+
+    def set_source_offset(
+        self, source, offset_ms, cancel_event=None, on_progress=None
+    ):
+        """Shift every stored row of ``source`` by ``offset_ms`` (0 reverts).
+
+        The rows are changed in one transaction by ``Database``; when a
+        large source made it drop the full-text index, a background build is
+        started here.  The saved Workspace keeps the offset, so rows loaded
+        (or tailed) later are shifted at once.  Returns the dict of
+        ``Database.set_source_offset``.  A database problem is raised; a
+        cancel comes back as ``cancelled=True`` and changes nothing.
+        """
+        source = str(source)
+        offset_ms = int(offset_ms or 0)
+        result = self.db.set_source_offset(
+            source,
+            offset_ms,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+
+        if result.get("cancelled"):
+            return result
+
+        key = _source_key(source)
+
+        with self._workspace_lock:
+            # An older save that is still in flight must not put the state
+            # from before this change back (it would lose the offset).
+            self._workspace_stamp = time.monotonic_ns()
+            offsets = {
+                path: value
+                for path, value in getattr(
+                    self.workspace_state, "file_offsets", {}
+                ).items()
+                if _source_key(path) != key
+            }
+
+            if offset_ms != 0:
+                offsets[source] = offset_ms
+
+            self.workspace_state.file_offsets = offsets
+
+        self._invalidate_context_caches()
+
+        if result.get("needs_fts_rebuild"):
+            self.ingest.start_indexing()
+
+        return result
+
     def _invalidate_context_caches(self):
         """Forget the remembered match lists and context sets (data changed)."""
         with self._ctx_lock:
@@ -935,6 +1025,13 @@ class LogSession:
                     for entry in self.workspace_state.sources
                     if _source_key(entry.path) != key
                 ]
+                self.workspace_state.file_offsets = {
+                    path: value
+                    for path, value in getattr(
+                        self.workspace_state, "file_offsets", {}
+                    ).items()
+                    if _source_key(path) != key
+                }
 
             self.save_workspace()
 
@@ -1253,6 +1350,14 @@ class LogSession:
             item["line"] = row["line"]
             item["extra"] = row["extra"]
 
+            try:
+                raw_time = row["raw_timestamp"]
+            except (IndexError, KeyError):
+                raw_time = None
+
+            if raw_time:
+                item["raw_time"] = raw_time
+
         return item
 
     def _context_page(self, cset, offset, limit, order):
@@ -1274,7 +1379,7 @@ class LogSession:
         columns = "id, timestamp, level, source, message"
 
         if self.db.records:
-            columns += ", line, extra"
+            columns += ", line, extra, raw_timestamp"
 
         _, found = self.db.read_query(
             f"SELECT {columns} FROM logs WHERE id IN (SELECT value FROM json_each(?))",
@@ -1345,7 +1450,7 @@ class LogSession:
             columns = "id, timestamp, level, source, message"
 
             if self.db.records:
-                columns += ", line, extra"
+                columns += ", line, extra, raw_timestamp"
 
             sql = f"SELECT {columns} FROM logs"
 
@@ -1658,10 +1763,17 @@ class LogSession:
 
     def row_by_id(self, row_id):
         """One row (``time``, ``level``, ``file``, ``source``, ``message``)
-        or None.  Never raises.  The text is the whole stored message."""
+        or None.  Never raises.  The text is the whole stored message.  In
+        records mode a shifted row also has ``raw_time`` (the file's own
+        time)."""
+        columns = "timestamp, level, source, message"
+
+        if self.db.records:
+            columns += ", raw_timestamp"
+
         try:
             _, found = self.db.read_query(
-                "SELECT timestamp, level, source, message FROM logs WHERE id = ?",
+                f"SELECT {columns} FROM logs WHERE id = ?",
                 [int(row_id)],
             )
         except (sqlite3.Error, OverflowError, TypeError, ValueError):
@@ -1671,14 +1783,21 @@ class LogSession:
             return None
 
         row = found[0]
-
-        return {
+        item = {
             "time": row["timestamp"],
             "level": row["level"],
             "file": _file_name(row["source"]),
             "source": row["source"],
             "message": row["message"],
         }
+
+        if self.db.records:
+            raw_time = row["raw_timestamp"]
+
+            if raw_time:
+                item["raw_time"] = raw_time
+
+        return item
 
     def index_progress(self):
         """Percent (0-99) of the full-text index build that is running over a

@@ -35,6 +35,7 @@ from logview.core.parsers import timestamps
 from logview.core.parsers.base import plain_text_row
 from logview.core.paths import COMPRESSED
 from logview.core.readers import SourceReader, plain_file_encoding, text_stream
+from logview.core.time_offset import shift_canonical_timestamp
 
 log = logging.getLogger(__name__)
 
@@ -482,6 +483,26 @@ def _noop(*args, **kwargs):
     return None
 
 
+def _shifted_row(row, offset_ms):
+    """A records row with its ``timestamp`` shifted and the file's own time
+    kept in the seventh value; a row whose time is not canonical (or does not
+    move) is returned as it is, so ``raw_timestamp`` stays NULL."""
+    if not (isinstance(row, (tuple, list)) and len(row) == 6):
+        return row
+
+    timestamp = row[0]
+
+    if not isinstance(timestamp, str) or not timestamp:
+        return row
+
+    shifted = shift_canonical_timestamp(timestamp, offset_ms)
+
+    if shifted == timestamp:
+        return row
+
+    return (shifted, row[1], row[2], row[3], row[4], row[5], timestamp)
+
+
 def _call_directly(fn, *args):
     return fn(*args)
 
@@ -562,6 +583,11 @@ class Ingest:
     on_notice        ``(text)`` - worker thread, at most once per file: some
                      of its lines could not be read and were kept as plain
                      text (``bad_lines_text``)
+    source_offset_fn ``(source) -> offset_ms`` - the per-file clock offset
+                     (S10); default: None, and no row is ever shifted.  Only
+                     used in records mode: rows are then stored with the
+                     shifted ``timestamp`` and the file's own time in
+                     ``raw_timestamp``.
 
     Rules (3.5b):
 
@@ -636,6 +662,7 @@ class Ingest:
         on_notice=_noop,
         records=False,
         on_tail_batch=None,
+        source_offset_fn=None,
     ):
         self.db = db
         self.records = bool(records)
@@ -653,6 +680,7 @@ class Ingest:
         self.on_cancelled = on_cancelled
         self.on_notice = on_notice
         self.on_tail_batch = on_tail_batch
+        self.source_offset_fn = source_offset_fn
         self.cancel_event = threading.Event()
         self.sources = []
         self.parsers = {}
@@ -1125,6 +1153,7 @@ class Ingest:
                     state,
                     canonicalise=True,
                 )
+                rows = self._offset_rows(rows, source)
                 stopped = self._store(rows, written)
 
                 if not stopped:
@@ -1148,8 +1177,36 @@ class Ingest:
 
             if self.records:  # a plugin's own multi-line reader: no line numbers
                 rows = ((*_canonical_row(row), None, None) for row in rows)
+                rows = self._offset_rows(rows, source)
 
             return self._store(rows, written)
+
+    def source_offset(self, source):
+        """The clock offset (milliseconds) configured for ``source`` right
+        now; 0 when there is none or the callback fails."""
+        callback = self.source_offset_fn
+
+        if callback is None:
+            return 0
+
+        try:
+            value = int(callback(source) or 0)
+        except Exception:
+            return 0
+
+        return value
+
+    def _offset_rows(self, rows, source):
+        """Records mode: shift the timestamps of these rows by the source's
+        configured clock offset (the file's own time goes to
+        ``raw_timestamp``).  Without an offset the iterator is returned
+        untouched: zero extra work."""
+        offset_ms = self.source_offset(source)
+
+        if not self.records or not offset_ms:
+            return rows
+
+        return (_shifted_row(row, offset_ms) for row in rows)
 
     def _members(self, source):
         """The line iterables of a source (see ``_record_rows``): one per
@@ -1448,6 +1505,11 @@ class Ingest:
                                 if self.records
                                 else row
                             )
+
+                offset_ms = self.source_offset(source)
+
+                if self.records and offset_ms:
+                    rows = [_shifted_row(row, offset_ms) for row in rows]
 
                 repaired = self.db.insert(rows)
                 added += len(rows)

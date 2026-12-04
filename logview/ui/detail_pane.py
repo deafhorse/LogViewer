@@ -64,7 +64,7 @@ def load_full_row(session, row_id):
         if getattr(result, "ok", False) and result.rows:
             full = result.rows[0]
 
-            for key in ("line", "extra"):
+            for key in ("line", "extra", "raw_time"):
                 if key in full:
                     row[key] = full[key]
     except Exception:  # the optional fields must never break the inspector
@@ -189,7 +189,7 @@ class DetailPane:
         known = self._known
 
         if known is not None and known.get("id") == row_id:
-            for key in ("line", "extra"):
+            for key in ("line", "extra", "raw_time"):
                 if key in known and key not in row:
                     row[key] = known[key]
 
@@ -251,6 +251,19 @@ class DetailPane:
                 ("detail-line", f"Line: {line}"),
             ):
                 ui.badge(text).props("color=grey-8").mark(marker)
+
+            raw_time = self.row.get("raw_time")
+
+            if raw_time:
+                badge = (
+                    ui.badge(f"Original: {raw_time}")
+                    .props("color=orange-8")
+                    .mark("detail-raw-time")
+                )
+                badge.tooltip(
+                    "The time as written in the file; the grid shows it "
+                    "shifted by this file's clock offset."
+                )
 
     def _build_actions(self):
         with ui.row().classes("w-full items-center gap-1 flex-wrap"):

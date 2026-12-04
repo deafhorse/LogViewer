@@ -39,6 +39,7 @@ from logview.core.highlight import (
     DEFAULT_HIGHLIGHT_COLOR,
     validate_rule_pattern,
 )
+from logview.core.time_offset import MAX_OFFSET_MS, format_offset_short
 from logview.services import browse
 from logview.services.events import Event
 from logview.services.find import FindService
@@ -74,6 +75,7 @@ from logview.ui.folder_browser import FolderBrowser
 from logview.ui.highlight_panel import HighlightPanel
 from logview.ui.lenses import PinnedLensesPanel
 from logview.ui.log_grid import LogGrid
+from logview.ui.offset_dialog import OffsetDialog
 from logview.ui.palette import CommandPalette
 from logview.ui.patterns_panel import PatternsPanel
 from logview.ui.saved_panel import SavedFiltersPanel
@@ -198,6 +200,7 @@ class MainPage:
         self.export_dialog = ExportDialog(self)
         self.chart_panel = ChartPanel(self)
         self.detail_pane = DetailPane(self)
+        self.offset_dialog = OffsetDialog(self)
         self.selected_row_id = None
         self.sql_panel = None  # built with the inspector drawer
         self.patterns_panel = PatternsPanel(self)
@@ -559,6 +562,9 @@ class MainPage:
         add(Command("theme.cycle", "Cycle Theme (System / Light / Dark)",
                     "Theme", self.cycle_theme, "Alt+T",
                     ("theme", "dark", "light", "system", "colour")))
+        add(Command("time.offset", "Set Per-File Clock Offset...", "Time",
+                    self.open_offset_dialog, "",
+                    ("clock", "offset", "skew", "time", "align", "timezone")))
         self.tail_controls.register_commands(self.commands)
 
     def build_status_bar(self):
@@ -572,6 +578,10 @@ class MainPage:
                 .mark("status")
             )
             self.count = ui.label("").classes("text-xs lv-muted").mark("count")
+            self.offset_indicator = (
+                ui.label("").classes("text-xs").mark("offset-indicator")
+            )
+            self.offset_indicator.set_visibility(False)
             self.tail_controls.build_status(status_row)
 
             ui.space()
@@ -1362,6 +1372,9 @@ class MainPage:
             lenses=[dict(lens) for lens in self.lenses],
             file_colors=dict(self.file_colors),
             column_state=[dict(column) for column in self.column_state],
+            file_offsets=dict(
+                getattr(self.session.workspace_state, "file_offsets", {}) or {}
+            ),
         )
 
     def schedule_workspace_save(self, _event=None):
@@ -1414,6 +1427,7 @@ class MainPage:
         self.source_statuses = []
         self.missing_sources = []
         self.restore_workspace_state()
+        self.update_offset_indicator()
 
         if getattr(self, "stale_banner", None) is not None:
             self.render_stale_banner()
@@ -2343,6 +2357,8 @@ class MainPage:
             file_colors=self.file_colors,
             on_color=self.cycle_file_color,
             pulsing=self.tail_controls.is_pulsing,
+            offset_labels=self.file_offset_labels(),
+            on_offset_click=self.open_offset_dialog,
         )
         chips.render_missing_files(
             self.missing_row,
@@ -2350,6 +2366,187 @@ class MainPage:
             self.remove_missing_clicked,
         )
         chips.render_extra_chips(self.extras_row, self.extras, self.remove_extra)
+        self.update_offset_indicator()
+
+    def file_offset_labels(self):
+        """``{source: "+1h"}`` for the file chips (only files with an offset
+        get a text label; the others still get the small clock icon)."""
+        labels = {}
+
+        for _key, source, _count in self.facet_files:
+            try:
+                offset = self.session.source_offset_ms(source)
+            except Exception:
+                offset = 0
+
+            if offset:
+                labels[source] = format_offset_short(offset)
+
+        return labels
+
+    def update_offset_indicator(self):
+        """The status-bar line naming the files whose clock is shifted."""
+        indicator = getattr(self, "offset_indicator", None)
+
+        if indicator is None or indicator.is_deleted:
+            return
+
+        try:
+            offsets = dict(
+                getattr(self.session.workspace_state, "file_offsets", {}) or {}
+            )
+        except Exception:
+            offsets = {}
+
+        active = [
+            (str(path), int(value))
+            for path, value in offsets.items()
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and value != 0
+            and abs(value) <= MAX_OFFSET_MS
+        ]
+
+        if not active:
+            indicator.set_text("")
+            indicator.set_visibility(False)
+            return
+
+        parts = [
+            f"{Path(path).name or path} {format_offset_short(value)}"
+            for path, value in active[:3]
+        ]
+
+        if len(active) > 3:
+            parts.append(f"+{len(active) - 3} more")
+
+        indicator.set_text("Clock offset: " + ", ".join(parts))
+        indicator.tooltip(
+            "Times are shown shifted for these files; the Detail inspector "
+            "shows the original time of each row."
+        )
+        indicator.set_visibility(True)
+
+    def _offset_default_source(self):
+        """The file the offset dialog should start on: the selected row's
+        file, else the first open file."""
+        if self.selected_row_id is not None:
+            try:
+                row = self.session.row_by_id(self.selected_row_id)
+            except Exception:
+                row = None
+
+            if isinstance(row, dict) and row.get("source"):
+                return str(row["source"])
+
+        for entry in self.session.workspace_sources():
+            path = str(getattr(entry, "path", entry) or "")
+
+            if path:
+                return path
+
+        for source in list(getattr(self.session.ingest, "sources", [])):
+            if source:
+                return str(source)
+
+        return ""
+
+    def open_offset_dialog(self, source=None):
+        """Open the Clock Offset dialog for ``source`` (or the selected /
+        first open file).  Also the ``time.offset`` palette command."""
+        try:
+            source = str(source or self._offset_default_source())
+        except Exception:
+            source = ""
+
+        if not source:
+            self.set_note(
+                "Open a log file first, then set its clock offset.", error=True
+            )
+            return
+
+        try:
+            current = self.session.source_offset_ms(source)
+        except Exception:
+            current = 0
+
+        self.offset_dialog.open(source, current_offset_ms=current)
+
+    async def apply_source_offset(self, source, offset_ms):
+        """Shift one file's stored rows and show the result at once.
+
+        The database work runs off the event loop in one transaction; the
+        grid, facets, chart, patterns and the saved Workspace are refreshed
+        afterwards.  Returns True on success, False when nothing changed.
+        """
+        try:
+            source = str(source)
+            offset_ms = int(offset_ms or 0)
+        except (TypeError, ValueError, OverflowError):
+            self.set_note(
+                "The clock offset must be a whole number of milliseconds.",
+                error=True,
+            )
+            return False
+
+        if abs(offset_ms) > MAX_OFFSET_MS:
+            self.set_note(
+                "The clock offset is larger than one year; choose a smaller one.",
+                error=True,
+            )
+            return False
+
+        name = Path(source).name or source
+        self.set_status(f"Applying clock offset to {name}...")
+
+        try:
+            result = await run.io_bound(
+                self.session.set_source_offset, source, offset_ms
+            )
+        except Exception as exc:
+            self.set_note(
+                f"The clock offset could not be applied to {name}: {exc}",
+                error=True,
+            )
+            self.set_status("Clock offset failed; nothing was changed.")
+            return False
+
+        if result.get("cancelled"):
+            self.set_status("Clock offset cancelled; nothing was changed.")
+            return False
+
+        # A new view: rows changed order and every cached block is stale.
+        self.log_grid.reset(interrupt=True)
+        self._facets_dirty = True
+        background_tasks.create(self.run_facets(), name="offset facets")
+        self.render_chips()
+
+        try:
+            await self.apply_filter()
+        except Exception:
+            pass  # a filter error is already shown by apply_filter itself
+
+        self.chart_panel.schedule_refresh()
+        self.patterns_panel.schedule_refresh()
+        self.update_offset_indicator()
+        self.schedule_workspace_save()
+
+        if result.get("needs_fts_rebuild"):
+            self.set_status(
+                f"Clock offset applied to {name}; rebuilding the search "
+                "index in the background..."
+            )
+        elif offset_ms:
+            self.set_status(
+                f"Clock offset {format_offset_short(offset_ms)} applied to "
+                f"{name}. The original times are kept."
+            )
+        else:
+            self.set_status(
+                f"Clock offset removed from {name}; its own times are shown again."
+            )
+
+        return True
 
     # ---- right click on a cell (the dialog lives in cell_menu) --------------
 

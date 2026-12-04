@@ -3269,3 +3269,135 @@ async def _highlights_and_find_scenario(app_dir):
 
 def test_highlights_everywhere_and_inline_find(tmp_path):
     asyncio.run(_highlights_and_find_scenario(tmp_path / "app"))
+
+
+# ---- S10: per-file clock-skew offsets --------------------------------------
+
+S10_A_ROWS = [
+    "2026-12-02 10:00:00.000 INFO alpha zero",
+    "2026-12-02 10:00:01.000 ERROR alpha one",
+    "2026-12-02 10:00:02.000 WARNING alpha two",
+]
+S10_B_ROWS = [
+    "2026-12-02 10:00:03.000 INFO bravo three",
+    "2026-12-02 10:00:04.000 ERROR bravo four",
+]
+
+
+async def _clock_offset_scenario(app_dir, folder):
+    from logview.services.workspace import WorkspaceStore
+
+    first, second = folder / "a.log", folder / "b.log"
+    write_log(first, S10_A_ROWS)
+    write_log(second, S10_B_ROWS)
+    workspace = WorkspaceStore(app_dir)
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+        lg = page.log_grid
+        lg._js = lambda call: None
+        await open_two_logs(user, first, second)
+
+        rows = await shown_rows(user)
+        assert [r["file"] for r in rows] == [
+            "b.log", "b.log", "a.log", "a.log", "a.log"
+        ]
+        assert rows[0]["time"] == "2026-12-02 10:00:04.000"
+
+        # the command palette offers the new action
+        assert page.commands.get("time.offset") is not None
+        assert page.commands.get("time.offset").title == "Set Per-File Clock Offset..."
+
+        # Applying +1h to a.log reorders its rows at once.
+        with user.client:
+            assert await page.apply_source_offset(str(first), 3_600_000)
+
+        assert await wait_for(lambda: present(user, "file-offset-a_log"))
+        badge = chip_of(user, "file-offset-a_log")
+        assert getattr(badge, "text", "") == "+1h"
+
+        rows = await shown_rows(user)
+        assert [r["file"] for r in rows] == [
+            "a.log", "a.log", "a.log", "b.log", "b.log"
+        ]
+        assert [r["time"] for r in rows[:3]] == [
+            "2026-12-02 11:00:02.000",
+            "2026-12-02 11:00:01.000",
+            "2026-12-02 11:00:00.000",
+        ]
+        assert "raw_time" in session.search("", 0, 5, "asc").rows[2]
+
+        # the Detail inspector shows the shifted time and the original one
+        with user.client:
+            row = await page.select_row(rows[0]["id"])
+
+        assert row is not None
+        await user.should_see(marker="detail-raw-time")
+        assert "Time: 2026-12-02 11:00:02.000" == label_text(user, "detail-time")
+        assert (
+            "Original: 2026-12-02 10:00:02.000"
+            == label_text(user, "detail-raw-time")
+        )
+
+        # the status bar names the shifted file
+        assert await wait_for(lambda: visible(user, "offset-indicator"))
+        indicator = label_text(user, "offset-indicator")
+        assert "a.log" in indicator and "+1h" in indicator
+
+        # the offset is saved in the Workspace
+        assert await wait_for(
+            lambda: workspace.load().file_offsets.get(str(first)) == 3_600_000
+        )
+
+        # the dialog opens with the three click-first modes
+        with user.client:
+            page.open_offset_dialog(str(first))
+
+        assert present(user, "offset-relative")
+        assert present(user, "offset-tz-hours")
+        assert present(user, "offset-align-source")
+        assert present(user, "offset-align-target")
+
+        # the live preview follows a typed shift and a quick hour preset
+        user.find(marker="offset-relative").clear()
+        user.find(marker="offset-relative").type("+3.5s")
+        assert await wait_for(
+            lambda: "11:00:02.000 -> 11:00:05.500" in label_text(user, "offset-preview")
+        ), label_text(user, "offset-preview")
+
+        user.find(marker="offset-preset-plus-1h").click()
+        assert await wait_for(
+            lambda: "11:00:02.000 -> 12:00:02.000" in label_text(user, "offset-preview")
+        ), label_text(user, "offset-preview")
+
+        # align mode computes the same offset from two timestamps
+        user.find(marker="offset-align-source").clear()
+        user.find(marker="offset-align-source").type("2026-12-02 10:00:00.000")
+        user.find(marker="offset-align-target").clear()
+        user.find(marker="offset-align-target").type("2026-12-02 10:00:03.500")
+        assert await wait_for(
+            lambda: "11:00:02.000 -> 11:00:05.500" in label_text(user, "offset-preview")
+        ), label_text(user, "offset-preview")
+        page.offset_dialog.close()
+
+        # Reverting to 0 restores the original order and drops raw_time.
+        with user.client:
+            assert await page.apply_source_offset(str(first), 0)
+
+        assert await wait_for(lambda: not visible(user, "offset-indicator"))
+        assert await wait_for(lambda: workspace.load().file_offsets == {})
+
+        rows = await shown_rows(user)
+        assert [r["file"] for r in rows] == [
+            "b.log", "b.log", "a.log", "a.log", "a.log"
+        ]
+        assert rows[0]["time"] == "2026-12-02 10:00:04.000"
+
+        restored = session.search("", 0, 5, "asc")
+
+        assert all("raw_time" not in row for row in restored.rows)
+
+
+def test_clock_offset_page(tmp_path):
+    asyncio.run(_clock_offset_scenario(tmp_path / "app", tmp_path))
