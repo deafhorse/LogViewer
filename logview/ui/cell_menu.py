@@ -86,6 +86,7 @@ def cell_choices(row, column, selection=""):
             "buttons": [
                 ("ctx-only", f"Show only rows with {chosen}", ("only_text", text)),
                 ("ctx-hide", f"Hide rows with {chosen}", ("hide_text", text)),
+                ("ctx-highlight", "Highlight this", ("highlight_text", text)),
             ],
         }
 
@@ -165,6 +166,19 @@ class CellMenu:
 
         if kind == "show_context":
             await self.show_in_context(*value)
+            return
+
+        if kind == "highlight_text":
+            try:
+                page.add_workspace_highlight(
+                    value, mode="text", scope="span"
+                )
+            except ValueError as exc:
+                page.set_note(f"The highlight was not added: {exc}", error=True)
+                return
+
+            page.highlight_panel.render()
+            page.set_note(f"Highlight added: {value[:60]}")
             return
 
         def mutate():

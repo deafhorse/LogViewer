@@ -3120,3 +3120,152 @@ async def _live_tail_scenario(app_dir, tmp_path):
 
 def test_live_tail_page(tmp_path):
     asyncio.run(_live_tail_scenario(tmp_path / "app", tmp_path))
+
+
+# ---- S4: highlights everywhere and the inline Find bar ----------------------
+
+
+async def _highlights_and_find_scenario(app_dir):
+    from logview.services.highlights import HighlightStore
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        page = lg.highlight_provider.__self__  # the MainPage that owns the grid
+        sent = []
+        lg._js = sent.append
+
+        assert await wait_for(lambda: page.highlights_loaded)
+        user.find(marker="rail-highlights").click()
+        assert await wait_for(lambda: page.sidebar.active == "highlights")
+        await user.should_see(marker="hl-pattern")
+        await user.should_see(marker="hl-list")
+
+        session.db.insert(
+            [
+                ("2026-12-02 10:00:00.000", "INFO", "a.log", "needle one"),
+                ("2026-12-02 10:00:01.000", "ERROR", "a.log", "needle two"),
+                ("2026-12-02 10:00:02.000", "INFO", "a.log", "plain text"),
+                ("2026-12-02 10:00:03.000", "ERROR", "a.log", "target row"),
+                ("2026-12-02 10:00:04.000", "INFO", "a.log", "nothing here"),
+                ("2026-12-02 10:00:05.000", "ERROR", "a.log", "needle three"),
+            ]
+        )
+        hub.put(Event("refresh"))
+        assert await wait_for(
+            lambda: label_text(user, "rows-label") == "6 rows"
+        ), label_text(user, "rows-label")
+
+        # ---- adding a Workspace rule tags the fetched block ---------------
+        user.find(marker="hl-pattern").type("needle")
+        user.find(marker="hl-add").click()
+        assert await wait_for(lambda: len(page.highlight_rules) == 1)
+
+        rows = (await lg.fetch_block(lg.key, 0, 50))["rows"]
+        tagged = [row for row in rows if row.get("hl_spans")]
+
+        assert len(tagged) == 3
+        assert all(
+            span[2] == "#f59e0b" and span[3] in ("#000000", "#ffffff")
+            for row in tagged
+            for span in row["hl_spans"]
+        )
+        assert all(
+            row["hl_spans"] == sorted(row["hl_spans"], key=lambda span: span[0])
+            for row in tagged
+        )
+        assert any(call.startswith("refreshHighlights(") for call in sent)
+
+        # ---- a whole-row rule tints the row --------------------------------
+        user.find(marker="hl-pattern").type("target")
+        page.highlight_panel.scope_toggle.set_value("row")
+        user.find(marker="hl-add").click()
+        assert await wait_for(lambda: len(page.highlight_rules) == 2)
+
+        rows = (await lg.fetch_block(lg.key, 0, 50))["rows"]
+        row_backs = [row.get("hl_row_bg") for row in rows]
+        assert "#f59e0b" in row_backs
+        target_row = next(row for row in rows if row["message"] == "target row")
+        assert target_row["hl_row_bg"] == "#f59e0b"
+        assert target_row["hl_spans"] == []
+
+        # ---- Promote to Global writes the Global Library -------------------
+        workspace_rule = next(
+            rule for rule in page.highlight_rules if rule.pattern == "needle"
+        )
+        user.find(marker=f"hl-promote-{workspace_rule.id}").click()
+        assert await wait_for(
+            lambda: any(
+                rule.pattern == "needle"
+                for rule in HighlightStore(app_dir).load().rules
+            )
+        )
+        assert await wait_for(
+            lambda: all(
+                rule.pattern != "needle" for rule in page.highlight_rules
+            )
+        )
+
+        # the promoted preset still highlights the block
+        rows = (await lg.fetch_block(lg.key, 0, 50))["rows"]
+        assert sum(1 for row in rows if row.get("hl_spans")) == 3
+
+        # ---- Ctrl+F opens the overlay; F3 seeks without hiding rows --------
+        before_label = label_text(user, "rows-label")
+        assert page.run_shortcut("Ctrl+F") is True
+        assert await wait_for(lambda: page.find_bar.is_open)
+
+        user.find(marker="find-input").type("needle")
+        assert await wait_for(
+            lambda: page.find_spec is not None
+            and page.find_spec.get("pattern") == "needle"
+        )
+        live = (await lg.fetch_block(lg.key, 0, 50))["rows"]
+        assert any(
+            span[4] for row in live for span in row.get("hl_spans", [])
+        )
+        sent.clear()
+        assert page.run_shortcut("F3") is True
+        assert await wait_for(
+            lambda: any(call.startswith("jump(") for call in sent)
+        ), sent
+        assert any(call.startswith("flash(") for call in sent)
+        assert any(call.startswith("select(") for call in sent)
+        assert "Match at row 1" in label_text(user, "find-status")
+
+        # next match after the newest one is row 5 in newest-first order
+        sent.clear()
+        assert page.run_shortcut("F3") is True
+        assert await wait_for(
+            lambda: "Match at row 5" in label_text(user, "find-status")
+        ), label_text(user, "find-status")
+
+        # Shift+F3 goes back
+        sent.clear()
+        assert page.run_shortcut("Shift+F3") is True
+        assert await wait_for(
+            lambda: "Match at row 1" in label_text(user, "find-status")
+        )
+
+        # the rows did not change: Find never filters
+        assert label_text(user, "rows-label") == before_label
+        assert len((await lg.fetch_block(lg.key, 0, 50))["rows"]) == 6
+        assert page.log_grid.filter == ""
+
+        # ---- no more matches gives the plain status -----------------------
+        user.find(marker="find-input").clear()
+        user.find(marker="find-input").type("absent-needle")
+        user.find(marker="find-next").click()
+        assert await wait_for(
+            lambda: "No more matches" in label_text(user, "find-status")
+        )
+
+        # ---- closing removes the inline find highlight, rows stay ----------
+        user.find(marker="find-close").click()
+        assert await wait_for(lambda: not page.find_bar.is_open)
+        assert page.find_spec is None
+        assert len((await lg.fetch_block(lg.key, 0, 50))["rows"]) == 6
+
+
+def test_highlights_everywhere_and_inline_find(tmp_path):
+    asyncio.run(_highlights_and_find_scenario(tmp_path / "app"))

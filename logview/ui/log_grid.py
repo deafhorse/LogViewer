@@ -26,6 +26,7 @@ import json
 
 from nicegui import run, ui
 
+from logview.core.highlight import resolve_row_highlights
 from logview.services.session import MAX_OFFSET, MAX_PAGE_SIZE
 from logview.ui import logic
 
@@ -78,6 +79,65 @@ window.logview = (() => {
     if (!p) return;
     lv.pending.delete(id);
     p.failCallback();
+  };
+
+  // Message cells are built from DOM nodes only: text from createTextNode,
+  // highlights from <mark>.textContent.  No HTML string is ever parsed, so a
+  // log line can never inject markup, whatever it contains.
+  const HEX = /^#[0-9a-fA-F]{6}$/;
+  lv.contrast = (bg) => {
+    if (typeof bg !== "string" || !HEX.test(bg)) return "#ffffff";
+    const r = parseInt(bg.slice(1, 3), 16);
+    const g = parseInt(bg.slice(3, 5), 16);
+    const b = parseInt(bg.slice(5, 7), 16);
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? "#000000" : "#ffffff";
+  };
+  lv.renderMessage = (params) => {
+    const value = params && params.value != null ? params.value : "";
+    const text = String(value);
+    const data = params && params.data;
+    const spans = data && Array.isArray(data.hl_spans) ? data.hl_spans : [];
+
+    if (!spans.length) return document.createTextNode(text);
+
+    // Server indices are character (code point) offsets; JS slicing uses
+    // UTF-16 units, so the text is split by code point to keep emoji and
+    // other astral characters aligned.
+    const chars = Array.from(text);
+    const total = chars.length;
+    const box = document.createElement("span");
+    let at = 0;
+
+    for (let i = 0; i < spans.length; i++) {
+      const span = spans[i];
+      if (!Array.isArray(span) || span.length < 3) continue;
+      const start = Number(span[0]);
+      const end = Number(span[1]);
+      const bg = span[2];
+
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      if (end <= start || start < at || end > total) continue;
+      if (typeof bg !== "string" || !HEX.test(bg)) continue;
+
+      if (start > at) {
+        box.appendChild(document.createTextNode(chars.slice(at, start).join("")));
+      }
+
+      const mark = document.createElement("mark");
+      mark.textContent = chars.slice(start, end).join("");
+      mark.style.backgroundColor = bg;
+      mark.style.color = (typeof span[3] === "string" && HEX.test(span[3]))
+        ? span[3]
+        : lv.contrast(bg);
+      if (span[4]) mark.className = "lv-find-mark";
+      box.appendChild(mark);
+      at = end;
+    }
+
+    if (at < total) {
+      box.appendChild(document.createTextNode(chars.slice(at).join("")));
+    }
+    return box;
   };
 
   // Every scroll made by this script goes through go(), so a scroll that
@@ -162,7 +222,26 @@ window.logview = (() => {
     }, %(flash)d);
   };
 
+  // The selected row lives here, not in the row data: a block that was
+  // evicted comes back with the same row id, so its styling returns too.
+  lv.selectedId = null;
+  lv.select = (gridId, id) => {
+    lv.gridId = gridId; lv.selectedId = id;
+    const a = api(); if (a) a.redrawRows();
+  };
+  lv.pick = (p) => {
+    if (!p || !p.data) return;
+    lv.selectedId = p.data.id;
+    const a = api(); if (a) a.redrawRows();
+  };
+
   lv.refresh = (gridId) => { lv.gridId = gridId; const a = api(); if (a) a.refreshInfiniteCache(); };
+  // Highlights changed: re-read the cached blocks in place.  The key and the
+  // scroll position stay as they are.
+  lv.refreshHighlights = (gridId) => {
+    lv.gridId = gridId;
+    const a = api(); if (a) a.refreshInfiniteCache();
+  };
   // Jump to row `index` (the row at the time `pin`).  The server found that
   // row in the database, so it exists even if the grid's row count is behind
   // (a load is running, or the count is unknown): the grid is told about it
@@ -197,18 +276,47 @@ window.logview = (() => {
     "flash": FLASH_MS,
 }
 
-# Context rows (not matches themselves) are grey; the flashed row is yellow.
+# Context rows (not matches themselves) are grey; the flashed row is yellow;
+# the found / clicked row keeps a quiet blue tint while it is selected.
 _STYLE = """
 <style>
 .lv-context .ag-cell { color: #8a8f98 !important; font-weight: normal !important; }
 .lv-flash { background-color: #fff3a8 !important; }
+.lv-selected:not(.lv-flash) { background-color: #2563eb22 !important; box-shadow: inset 3px 0 0 #2563eb; }
+.lv-find-mark { border-radius: 2px; padding: 0 1px; }
 </style>
 """
 
 ROW_CLASS_RULES = (
     "{ 'lv-context': (p) => !!(p.data && p.data.dim),"
-    " 'lv-flash': (p) => !!(p.data && window.logview.flashId === p.data.id) }"
+    " 'lv-flash': (p) => !!(p.data && window.logview.flashId === p.data.id),"
+    " 'lv-selected': (p) => !!(p.data && window.logview.selectedId === p.data.id) }"
 )
+
+ROW_STYLE_JS = (
+    "(p) => {"
+    " const c = p.data && p.data.hl_row_bg;"
+    " if (!c || !/^#[0-9a-fA-F]{6}$/.test(c)) return undefined;"
+    " return { backgroundColor: c + '26', borderLeft: '3px solid ' + c };"
+    " }"
+)
+
+
+def _highlight_rows(rows, rules, find_spec):
+    """Attach ``hl_spans`` / ``hl_row_bg`` to every row of one block.
+
+    Called through ``run.io_bound`` (a few hundred capped messages are
+    scanned here, never on the event loop).
+    """
+    for row in rows:
+        message = row.get("message")
+        row_bg, highlighted = resolve_row_highlights(
+            row, message or "", rules, find_spec
+        )
+        row["hl_spans"] = highlighted
+        row["hl_row_bg"] = row_bg
+
+    return rows
 
 
 class LogGrid:
@@ -231,6 +339,8 @@ class LogGrid:
         self._seq = 0  # numbers the calls of apply(); only the newest wins
         self._inflight = 0  # block requests being read right now (this view)
         self.context_handler = None  # async (row_id, column, selection) for a right click
+        self.highlight_provider = None  # () -> (active_rules, find_spec)
+        self.selected_id = None  # the row shown as selected (server side copy)
 
     # ---- building ---------------------------------------------------------
 
@@ -241,10 +351,23 @@ class LogGrid:
         ui.on(LOCATE_EVENT, self.on_locate)
         ui.on(CONTEXT_EVENT, self.on_context)
 
+        columns = []
+
+        for column in self.columns:
+            column = dict(column)
+
+            # The message column is drawn by the DOM-node renderer above:
+            # strings stay text, highlight indices become <mark> elements,
+            # never HTML.
+            if column.get("field") == "message":
+                column[":cellRenderer"] = "window.logview.renderMessage"
+
+            columns.append(column)
+
         self.element = (
             ui.aggrid(
                 {
-                    "columnDefs": self.columns,
+                    "columnDefs": columns,
                     "rowModelType": "infinite",
                     "cacheBlockSize": logic.BLOCK_SIZE,
                     "maxBlocksInCache": logic.MAX_CACHED_BLOCKS,
@@ -259,7 +382,9 @@ class LogGrid:
                     "preventDefaultOnContextMenu": True,
                     "enableCellTextSelection": True,
                     ":onCellContextMenu": "(p) => window.logview.context(p)",
+                    ":onCellClicked": "(p) => window.logview.pick(p)",
                     ":rowClassRules": ROW_CLASS_RULES,
+                    ":getRowStyle": ROW_STYLE_JS,
                 }
             )
             .classes("w-full")
@@ -373,6 +498,27 @@ class LogGrid:
         if self.element is not None:
             self._js(f"flash({self.element.id}, {int(row_id)})")
 
+    def select_row(self, row_id):
+        """Mark one row as selected; the class follows it across block reloads."""
+        try:
+            row_id = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            return
+
+        self.selected_id = row_id
+
+        if self.element is not None:
+            self._js(f"select({self.element.id}, {row_id})")
+
+    def refresh_highlights(self):
+        """Re-read the cached blocks so new highlight rules show at once.
+
+        The view key and the scroll position are not touched, so the rows on
+        screen stay exactly where they are.
+        """
+        if self.element is not None:
+            self._js(f"refreshHighlights({self.element.id})")
+
     def go_top(self):
         if self.element is not None:
             self._js(f"top({self.element.id})")
@@ -411,6 +557,30 @@ class LogGrid:
             return None
 
         rows = logic.grid_rows(result.rows)
+        provider = self.highlight_provider
+        rules, find_spec = [], None
+
+        if provider is not None:
+            try:
+                rules, find_spec = provider()
+            except Exception:  # highlights are a convenience: never lose rows
+                rules, find_spec = [], None
+
+        active_rules = [
+            rule for rule in (rules or []) if getattr(rule, "enabled", True)
+        ]
+
+        if active_rules or find_spec:
+            try:
+                rows = await run.io_bound(
+                    _highlight_rows, rows, active_rules, find_spec
+                )
+            except Exception:  # highlights must never lose the rows
+                pass
+
+            if key != self.key:
+                return None  # the view changed while highlighting: drop it
+
         last = start + len(rows) if len(rows) < limit else -1
         return {"rows": rows, "last": last}
 
