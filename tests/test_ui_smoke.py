@@ -2251,16 +2251,18 @@ async def _palette_arrow_scenario(app_dir):
         assert page.palette.is_open is True
         user.find(marker="palette-input").type("toggle")
 
-        # The list is ranked by title: drawer, sidebar, order.
-        assert [command.id for command in page.palette.results][:3] == [
+        # The list is ranked by title: drawer, Live Tail, sidebar, order.
+        assert [command.id for command in page.palette.results][:4] == [
             "view.toggle_drawer",
+            "tail.toggle",
             "view.toggle_sidebar",
             "view.toggle_order",
         ]
         assert page.palette._last_query == "toggle"
 
         user.find(marker="palette-input").trigger("keydown.down.prevent")
-        assert page.palette.selected == 1
+        user.find(marker="palette-input").trigger("keydown.down.prevent")
+        assert page.palette.selected == 2
 
         page.palette.execute_selected()  # Enter must not reset to the top
 
@@ -2674,3 +2676,104 @@ async def _s2_file_color_dot_scenario(app_dir):
 
 def test_s2_per_file_colour_dot_cycles_and_saves(tmp_path):
     asyncio.run(_s2_file_color_dot_scenario(tmp_path / "app"))
+
+# ---- Lane E / S9: Live Tail follow, pause and resume ----------------------
+
+
+async def _live_tail_scenario(app_dir, tmp_path):
+    log = tmp_path / "tail.log"
+    log.write_text(
+        "2026-12-02 10:00:00.000 INFO first\n"
+        "2026-12-02 10:00:01.000 INFO second\n",
+        encoding="utf-8",
+    )
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        # One tail pass is run by hand, so the test never waits for the
+        # background polling loop (the UI path is the same).
+        session.ingest.start_tail = lambda: None
+
+        await user.open("/")
+        page = toolbar_page(user)
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        sent = []
+        lg._js = sent.append
+
+        # the palette / keyboard commands are registered (Alt+L toggles)
+        assert page.commands.by_shortcut("Alt+L").id == "tail.toggle"
+        assert page.commands.get("tail.resume") is not None
+
+        user.find(marker="path").clear()
+        user.find(marker="path").type(str(log))
+        user.find(marker="open").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "2 rows")
+        assert label_text(user, "tail-status") == "Tail: Off"
+
+        # Live Tail ON: the toolbar dot shows, the status says Following
+        sent.clear()
+        user.find(marker="tail-toggle").click()
+        assert await wait_for(
+            lambda: session.live_tail_enabled
+            and page.tail_controls.state == "FOLLOWING"
+        )
+        assert label_text(user, "tail-status") == "Tail: Following"
+        assert visible(user, "tail-dot")
+
+        # appending two lines updates the rows and keeps the live edge (top)
+        with open(log, "a", encoding="utf-8", newline="") as handle:
+            handle.write(
+                "2026-12-02 10:00:02.000 INFO third\n"
+                "2026-12-02 10:00:03.000 INFO fourth\n"
+            )
+
+        assert session.ingest._tail_source(str(log)) == 2
+        assert await wait_for(lambda: label_text(user, "rows-label") == "4 rows")
+        assert await wait_for(
+            lambda: any(call.startswith(f"top({lg.element.id})") for call in sent)
+        ), sent
+
+        # the file chip gets the 30 s "new data" pulse
+        assert await wait_for(lambda: visible(user, "file-pulse-tail_log"))
+
+        # the reader scrolls away: following pauses, nothing is yanked
+        sent.clear()
+        page.tail_controls.on_user_scroll()
+        assert page.tail_controls.state == "PAUSED_FOLLOW"
+
+        with open(log, "a", encoding="utf-8", newline="") as handle:
+            handle.write(
+                "2026-12-02 10:00:04.000 INFO fifth\n"
+                "2026-12-02 10:00:05.000 INFO sixth\n"
+            )
+
+        assert session.ingest._tail_source(str(log)) == 2
+        assert await wait_for(lambda: label_text(user, "rows-label") == "6 rows")
+        assert await wait_for(
+            lambda: page.tail_controls.pending_rows == 2
+        )
+        assert await wait_for(lambda: visible(user, "tail-resume-pill"))
+        assert label_text(user, "tail-resume-pill") == "+2 new rows \u00b7 Resume Follow"
+        assert label_text(user, "tail-status") == "Tail: Paused (+2 new)"
+        assert not any(call.startswith(f"top({lg.element.id})") for call in sent)
+
+        # the pill resumes following and jumps back to the live edge
+        sent.clear()
+        user.find(marker="tail-resume-pill").click()
+        assert await wait_for(lambda: page.tail_controls.state == "FOLLOWING")
+        assert await wait_for(
+            lambda: any(call.startswith(f"top({lg.element.id})") for call in sent)
+        ), sent
+        assert page.tail_controls.pending_rows == 0
+        assert not visible(user, "tail-resume-pill")
+        assert label_text(user, "tail-status") == "Tail: Following"
+
+        # the toolbar toggle turns it off again
+        user.find(marker="tail-toggle").click()
+        assert await wait_for(lambda: not session.live_tail_enabled)
+        assert page.tail_controls.state == "OFF"
+        assert label_text(user, "tail-status") == "Tail: Off"
+        assert not visible(user, "tail-dot")
+
+
+def test_live_tail_page(tmp_path):
+    asyncio.run(_live_tail_scenario(tmp_path / "app", tmp_path))

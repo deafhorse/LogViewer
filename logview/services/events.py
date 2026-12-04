@@ -19,6 +19,7 @@ How ``Ingest`` uses the callbacks (see ``logview.services.ingest``):
     on_error(title, message)               worker thread
     on_loaded(total)                       via ``schedule``, worker thread
     on_refresh()                           via ``schedule``, worker thread
+    on_tail_batch(source, count)           worker thread
     on_progress(LoadProgress)              worker thread, at most 4 per second
     on_cancelled(LoadResult)               via ``schedule``, worker thread
     on_notice(text)                        worker thread, once per file
@@ -36,11 +37,13 @@ touch UI elements: do not pass your own UI function as ``on_loaded`` etc.
 Put an event in and let the page's timer handle it.
 
 Memory is bounded: a mailbox holds at most ``max_events`` events (default
-1000).  Consecutive "status" events replace each other, and a "refresh" is not
-queued twice while one is still waiting (they carry no data).  If a tab stops
-draining and the mailbox is still full, the oldest status/refresh event (or,
-failing that, the oldest event) is dropped and counted; the next ``drain()``
-starts with a ``dropped`` event telling how many were lost.
+1000).  Consecutive "status" events replace each other, a "refresh" is not
+queued twice while one is still waiting (they carry no data), and
+"tail_batch" events are added up per source, so a tail storm does not fill
+the mailbox.  If a tab stops draining and the mailbox is still full, the
+oldest status/refresh/tail_batch event (or, failing that, the oldest event)
+is dropped and counted; the next ``drain()`` starts with a ``dropped`` event
+telling how many were lost.
 """
 
 import threading
@@ -60,9 +63,10 @@ KINDS = (
     "progress",
     "cancelled",
     "notice",
+    "tail_batch",
 )
 
-_DISPOSABLE = ("status", "refresh", "progress")
+_DISPOSABLE = ("status", "refresh", "progress", "tail_batch")
 
 
 @dataclass(frozen=True)
@@ -79,8 +83,9 @@ class Event:
              the stopped job (cancelled) or number of lost events (dropped)
     files_done / files_total   progress: files finished / files in this load
     source   (also) progress: the file being read; cancelled: the file that
-             was cut short ("" if none)
-    count    cancelled: rows of the cut file that were written
+             was cut short ("" if none); tail_batch: the file that grew
+    count    cancelled: rows of the cut file that were written;
+             tail_batch: rows just added to that file
     skipped  cancelled: files that were never started
     """
 
@@ -107,6 +112,7 @@ class EventQueue:
         self._lock = threading.Lock()
         self._events = deque()
         self._dropped = 0
+        self._dropped_total = 0
         self._closed = False
 
     def put(self, event):
@@ -116,6 +122,19 @@ class EventQueue:
                 return
 
             events = self._events
+
+            if event.kind == "tail_batch":
+                # A tail storm is many small notes for the same file: add
+                # them up instead of filling the mailbox (and never lose the
+                # rows that were counted).
+                for index, queued in enumerate(events):
+                    if queued.kind == "tail_batch" and queued.source == event.source:
+                        events[index] = Event(
+                            "tail_batch",
+                            source=queued.source,
+                            count=queued.count + event.count,
+                        )
+                        return
 
             if events:
                 last = events[-1]
@@ -144,6 +163,7 @@ class EventQueue:
             self._events.popleft()
 
         self._dropped += 1
+        self._dropped_total += 1
 
     def drain(self, max_items=None):
         """Take pending events out, oldest first (never blocks).
@@ -183,6 +203,15 @@ class EventQueue:
     @property
     def closed(self):
         return self._closed
+
+    @property
+    def dropped_count(self):
+        """How many events this mailbox has lost since it was created.
+
+        ``drain()`` reports each loss once; this counter never resets, so the
+        Status Bar can keep a tail storm visible."""
+        with self._lock:
+            return self._dropped_total
 
 
 class EventHub:
@@ -266,6 +295,9 @@ def ingest_callbacks(sink):
     def on_notice(text):
         sink.put(Event("notice", text=str(text)))
 
+    def on_tail_batch(source, count):
+        sink.put(Event("tail_batch", source=str(source), count=int(count)))
+
     def on_cancelled(result):
         sink.put(
             Event(
@@ -292,5 +324,6 @@ def ingest_callbacks(sink):
         "on_error": on_error,
         "on_loaded": on_loaded,
         "on_refresh": on_refresh,
+        "on_tail_batch": on_tail_batch,
         "schedule": schedule,
     }

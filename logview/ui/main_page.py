@@ -65,6 +65,7 @@ from logview.ui.palette import CommandPalette
 from logview.ui.saved_panel import SavedFiltersPanel
 from logview.ui.sidebar import RAIL_WIDTH, Sidebar
 from logview.ui.sql_panel import SqlPanel
+from logview.ui.tail_controls import TailControls, TailState
 from logview.ui.theme import ThemeController
 from logview.ui.toolbar import TopToolbar
 from logview.ui.welcome import WelcomeScreen
@@ -90,6 +91,8 @@ SHORTCUT_SCRIPT = """
       combo = 'Ctrl+Shift+S';
     } else if (event.altKey && !ctrl && !event.shiftKey && event.code === 'KeyT') {
       combo = 'Alt+T';
+    } else if (event.altKey && !ctrl && !event.shiftKey && event.code === 'KeyL') {
+      combo = 'Alt+L';
     }
     if (combo) {
       event.preventDefault();
@@ -169,6 +172,7 @@ class MainPage:
         self.lenses_panel = PinnedLensesPanel(self)
         self._lens_after = 0.0  # throttles the live lens match counts
         self.log_grid = LogGrid(session, COLUMNS)
+        self.tail_controls = TailControls(self)
         self.cell_menu = CellMenu(self)
         self.export_dialog = ExportDialog(self)
         self.chart_panel = ChartPanel(self)
@@ -324,6 +328,8 @@ class MainPage:
                                         "width: 100%; height: 100%;"
                                     )
                                 )
+                                self.tail_controls.build_pill(self.grid_wrapper)
+                                self.tail_controls.install_scroll_hook()
 
                             self.welcome = WelcomeScreen(self)
                             self.welcome.build()
@@ -371,6 +377,7 @@ class MainPage:
         self.build_keyboard()
         self.theme.set_mode(self.settings_state.theme)
         self.toolbar.sync_time_badge()
+        self.tail_controls.sync()
         self.apply_sidebar_visibility()
         self.apply_drawer_visibility()
         self.update_welcome(force=True)
@@ -486,18 +493,20 @@ class MainPage:
         add(Command("theme.cycle", "Cycle Theme (System / Light / Dark)",
                     "Theme", self.cycle_theme, "Alt+T",
                     ("theme", "dark", "light", "system", "colour")))
+        self.tail_controls.register_commands(self.commands)
 
     def build_status_bar(self):
         """The slim bottom strip: status, count, rows, jump and drawer tabs."""
         with ui.row().classes(
             "w-full items-center no-wrap gap-2 px-2 py-0 lv-bar lv-border border-t"
-        ).style("min-height: 28px;").mark("status-bar"):
+        ).style("min-height: 28px;").mark("status-bar") as status_row:
             self.status = (
                 ui.label(self.status_text)
                 .classes("text-xs whitespace-pre-line")
                 .mark("status")
             )
             self.count = ui.label("").classes("text-xs lv-muted").mark("count")
+            self.tail_controls.build_status(status_row)
 
             ui.space()
 
@@ -548,6 +557,7 @@ class MainPage:
         )
         ui.add_body_html(SHORTCUT_SCRIPT)
         ui.on("lv-shortcut", self.on_shortcut_event)
+        ui.on("lv-user-scroll", self.tail_controls.on_user_scroll)
 
     def handle_key(self, event):
         """Keys that are safe without browser meddling: /, Home and End."""
@@ -1524,6 +1534,8 @@ class MainPage:
         if self.queue is None:
             return
 
+        tail_batches = 0
+
         for event in self.queue.drain():
             kind = event.kind
 
@@ -1547,6 +1559,15 @@ class MainPage:
                     ))
             elif kind == "notice":
                 self.load_notices.append(event.text)
+            elif kind == "tail_batch":
+                # rows grew in one open file: the count, the chips and (when
+                # following) the live edge follow; a paused reader is never
+                # moved (the floating pill just counts the new rows)
+                self.tail_controls.on_tail_batch(event.source, event.count)
+                self._count_dirty = True
+                self._facets_dirty = True
+                self.chart_panel.schedule_refresh()
+                tail_batches += 1
             elif kind == "cancelled":
                 self._cancel_note = logic.cancelled_text(
                     event.source, event.count, event.total, event.skipped
@@ -1580,6 +1601,9 @@ class MainPage:
             elif kind in ("sources_cleared", "dropped"):
                 # everything may have changed (or events were lost): start
                 # again from the top and re-read the count
+                if kind == "dropped":
+                    self.tail_controls.note_dropped(event.total)
+
                 self.restart_view()
 
                 if kind == "sources_cleared":
@@ -1598,6 +1622,9 @@ class MainPage:
                     self.schedule_workspace_save()
 
                 self.chart_panel.schedule_refresh()
+
+        if tail_batches:
+            self.tail_controls.after_tail_batches()
 
         self.sync_cancel_button()
         self.sync_index_status()
@@ -1689,6 +1716,11 @@ class MainPage:
                 if result.ok:
                     self.total = result.total
                     self.log_grid.set_total(self.total)
+
+                    if self.tail_controls.state == TailState.FOLLOWING:
+                        # oldest first: the live edge is the bottom, which
+                        # only exists after the new count is known
+                        self.tail_controls.follow_edge()
 
                     # live lens badges follow the data, at most every 5 s and
                     # one count at a time (never on the paging path)
@@ -2051,6 +2083,7 @@ class MainPage:
             self.toggle_file,
             file_colors=self.file_colors,
             on_color=self.cycle_file_color,
+            pulsing=self.tail_controls.is_pulsing,
         )
         chips.render_missing_files(
             self.missing_row,

@@ -550,6 +550,9 @@ class Ingest:
                      default: call it directly
     live_tail        ``() -> bool`` - keep tailing while true
                      (1951: ``app.live_tail``); default: always false
+    on_tail_batch    ``(source, count)`` - a tail pass added ``count`` rows to
+                     ``source`` (worker thread); default: None (nothing is
+                     called, so existing callers behave exactly as before)
 
     Additive callbacks (logp.py has no equivalent; default: do nothing):
 
@@ -632,6 +635,7 @@ class Ingest:
         on_cancelled=_noop,
         on_notice=_noop,
         records=False,
+        on_tail_batch=None,
     ):
         self.db = db
         self.records = bool(records)
@@ -648,6 +652,7 @@ class Ingest:
         self.on_progress = on_progress
         self.on_cancelled = on_cancelled
         self.on_notice = on_notice
+        self.on_tail_batch = on_tail_batch
         self.cancel_event = threading.Event()
         self.sources = []
         self.parsers = {}
@@ -662,6 +667,8 @@ class Ingest:
         self._io_lock = threading.Lock()  # tail pass / loader start per file
         self._pending = {}  # source -> times queued or loading
         self._tail_running = threading.Lock()
+        self._tail_start_lock = threading.Lock()
+        self._tail_thread = None
         self._state = threading.Lock()
         self._load_cancel = threading.Event()
         self._jobs = deque()
@@ -794,6 +801,15 @@ class Ingest:
             indexer.join(timeout)  # a step is short; the app is closing
 
         return not self._busy
+
+    def wait_tail(self, timeout=TAIL_INTERVAL + 1.0):
+        """Wait until the background tail loop has stopped (or timeout)."""
+        thread = self._tail_thread
+
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+        return thread is None or not thread.is_alive()
 
     def _stopping(self):
         return self.cancel_event.is_set() or self._load_cancel.is_set()
@@ -1261,6 +1277,41 @@ class Ingest:
         if self.records:
             self.line_counts[source] = lines_read
 
+    def seed_position(self, source, offset, line_count=None):
+        """Remember where tail should start for a source that was not loaded
+        in this process (a resumed Workspace).
+
+        A position that is already known is never overwritten: a running load
+        or tail owns it.  ``line_count`` (records mode) numbers the next tailed
+        row on from the last line the Log Store holds for that source.
+        """
+        with self._state:
+            if source not in self.positions:
+                self.positions[source] = int(offset)
+
+            if line_count is not None:
+                self.line_counts[source] = int(line_count)
+
+    def start_tail(self):
+        """Run the tail loop in one background daemon thread.
+
+        ``tail()`` itself refuses to run a second loop, so a second call is
+        harmless; this only avoids creating a new thread while the previous
+        one is still leaving (tail switched off and on again quickly)."""
+        with self._tail_start_lock:
+            if self.cancel_event.is_set():
+                return
+
+            thread = self._tail_thread
+
+            if thread is not None and thread.is_alive():
+                return
+
+            self._tail_thread = threading.Thread(
+                target=self.tail, daemon=True, name="logview-tail"
+            )
+            self._tail_thread.start()
+
     def tail(self):
         """Poll the plain files for new lines while ``live_tail()`` is true
         (blocking: the caller runs it in its own thread).  Only one loop runs
@@ -1408,6 +1459,12 @@ class Ingest:
 
                 if isinstance(repaired, int):
                     bad += repaired
+
+                if rows and self.on_tail_batch is not None:
+                    try:
+                        self.on_tail_batch(source, len(rows))
+                    except Exception:
+                        pass  # a broken callback must not stop tailing
 
         if bad:
             # on its own (a status line): not a note of some later load

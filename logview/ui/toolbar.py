@@ -204,6 +204,14 @@ class TopToolbar:
                                 "dense flat no-caps size=sm"
                             ).mark("jump-go")
 
+                # Live Tail lives right next to Time (built by tail_controls)
+                self.tail_slot = (
+                    ui.row()
+                    .classes("items-center no-wrap gap-1")
+                    .mark("tail-slot")
+                )
+                page.tail_controls.build_toggle(self.tail_slot)
+
                 self.cancel_button = (
                     ui.button("Cancel", on_click=page.cancel_clicked)
                     .props("dense color=negative size=sm")

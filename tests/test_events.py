@@ -190,6 +190,7 @@ def test_callbacks_only_enqueue_with_the_ingest_signatures():
         "on_error",
         "on_loaded",
         "on_refresh",
+        "on_tail_batch",
         "on_progress",
         "on_cancelled",
         "on_notice",
