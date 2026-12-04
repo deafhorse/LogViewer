@@ -252,6 +252,14 @@ class DetailPane:
             ):
                 ui.badge(text).props("color=grey-8").mark(marker)
 
+            ui.button(
+                "Bookmark (B)",
+                icon="star",
+                on_click=self.bookmark_row,
+            ).props("dense flat no-caps size=sm").mark("detail-bookmark").tooltip(
+                "Add or remove a bookmark for this row (B / F9)"
+            )
+
     def _build_actions(self):
         with ui.row().classes("w-full items-center gap-1 flex-wrap"):
             ui.button(
@@ -353,6 +361,17 @@ class DetailPane:
                                 ).props("dense flat no-caps size=sm").mark(
                                     f"detail-json-hide-{index}"
                                 )
+                                ui.button(
+                                    "Pin as column",
+                                    icon="view_column",
+                                    on_click=lambda k=key: self.page.toggle_json_column(
+                                        k
+                                    ),
+                                ).props("dense flat no-caps size=sm").mark(
+                                    f"detail-pin-col-{self._safe_key(key)}"
+                                ).tooltip(
+                                    "Show this JSON field as a grid column"
+                                )
                 else:
                     ui.label("No top-level scalar fields.").classes(
                         "text-xs lv-muted"
@@ -388,6 +407,30 @@ class DetailPane:
                 ).mark("detail-json-empty")
 
     # ---- actions ------------------------------------------------------------
+
+    @staticmethod
+    def _safe_key(key):
+        return "".join(
+            char if char.isalnum() else "_" for char in str(key)
+        )[:48] or "field"
+
+    async def bookmark_row(self, _event=None):
+        """Add or remove the bookmark of the row shown in the inspector."""
+        row_id = self.row_id if self.row_id is not None else (
+            self.row.get("id") if isinstance(self.row, dict) else None
+        )
+
+        if row_id is None:
+            self._notify("That row cannot be bookmarked (it has no id).")
+            return
+
+        try:
+            row_id = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            self._notify("That row cannot be bookmarked (its id is not valid).")
+            return
+
+        await self.page.toggle_bookmark_row(row_id)
 
     def _pretty_changed(self, event=None):
         value = getattr(event, "value", None)

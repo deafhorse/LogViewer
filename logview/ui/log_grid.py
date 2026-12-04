@@ -22,10 +22,13 @@ Nothing here is tested with a real browser by the unit tests (they do not run
 JavaScript); the Python side (``fetch_block`` and the state) is.
 """
 
+import inspect
 import json
+import re
 
 from nicegui import run, ui
 
+from logview.core.bookmarks import attach_deltas, bookmark_key
 from logview.core.highlight import resolve_row_highlights
 from logview.services.session import MAX_OFFSET, MAX_PAGE_SIZE
 from logview.ui import logic
@@ -33,11 +36,27 @@ from logview.ui import logic
 EVENT_NAME = "logview_rows"
 LOCATE_EVENT = "logview_locate"
 CONTEXT_EVENT = "logview_ctx"
+STAR_EVENT = "logview_star"
 CONTEXT_COLUMNS = ("time", "level", "file", "message", "line")
 FLASH_MS = 2000  # how long "Show in context" highlights the row
 MAX_SELECTION = 1000  # characters of selected text taken from the browser
 ROW_BUFFER = 10  # rows the grid draws above/below the visible ones (its default)
 MAX_IN_FLIGHT = 2  # block reads at once per grid (the grid asks for 2 at most)
+
+DENSITY_PRESETS = {"compact": 24, "normal": 30, "preview": 62}
+"""The three fixed row heights (pixels).  Never a variable ``autoHeight``."""
+
+DEFAULT_DENSITY = "normal"
+MAX_JSON_COLUMNS = 8
+"""At most this many promoted ``logs.extra`` fields become grid columns."""
+
+_JSON_KEY = re.compile(r"^[A-Za-z0-9_@-]{1,64}$")
+"""A safe JSON field name for an AG Grid ``field`` (no dots: they mean nesting)."""
+
+BOOKMARK_COLUMN_WIDTH = 34
+DELTA_COLUMN_WIDTH = 90
+JSON_COLUMN_WIDTH = 160
+
 
 # Browser side.  ``emitEvent`` and ``getElement`` come from NiceGUI.
 _SCRIPT = """
@@ -140,6 +159,23 @@ window.logview = (() => {
     return box;
   };
 
+  // The bookmark star cell: a DOM node only, so log text never becomes HTML.
+  lv.renderStar = (params) => {
+    const on = !!(params && params.data && params.data.bookmarked);
+    const star = document.createElement("span");
+    star.textContent = on ? "★" : "☆";
+    star.className = "lv-star " + (on ? "lv-star-on" : "lv-star-off");
+    star.title = on ? "Remove bookmark" : "Bookmark this row";
+    return star;
+  };
+
+  // Δt cells: gaps of five seconds or more get an amber accent.
+  lv.deltaStyle = (p) => {
+    const value = p && p.data ? Number(p.data.delta_ms) : NaN;
+    if (!Number.isFinite(value) || value < %(delta_accent)d) return undefined;
+    return { color: "#d97706", fontWeight: "600" };
+  };
+
   // Every scroll made by this script goes through go(), so a scroll that
   // is not ours (the user's wheel, bar or keys) can be told apart.
   lv.go = (a, index, position) => {
@@ -231,8 +267,50 @@ window.logview = (() => {
   };
   lv.pick = (p) => {
     if (!p || !p.data) return;
+    // Clicking the star toggles the bookmark; the server does the work and
+    // re-reads the blocks so the star flips everywhere.
+    if (p.colDef && (p.colDef.field === "bookmarked" || p.colDef.colId === "bookmarked")) {
+      try { emitEvent("%(star)s", { id: p.data.id }); } catch (e) {}
+      return;
+    }
     lv.selectedId = p.data.id;
     const a = api(); if (a) a.redrawRows();
+  };
+
+  // Column changes (Δt / promoted JSON fields) are applied in place: the AG
+  // Grid element and its row cache are never re-created.
+  lv.fixColumns = (defs) => defs.map((definition) => {
+    const out = Object.assign({}, definition);
+    const renderer = out.__renderer;
+    const style = out.__style;
+    const tooltip = out.__tooltip;
+    delete out.__renderer; delete out.__style; delete out.__tooltip;
+    if (renderer === "message") out.cellRenderer = lv.renderMessage;
+    if (renderer === "star") out.cellRenderer = lv.renderStar;
+    if (style === "level") out.cellStyle = (%(level_style)s);
+    if (style === "file") out.cellStyle = (%(file_style)s);
+    if (style === "delta") out.cellStyle = lv.deltaStyle;
+    if (tooltip === "message") out.tooltipValueGetter = (p) => (p.data ? (p.data.tip || p.data.message) : undefined);
+    if (tooltip === "delta") out.tooltipValueGetter = (p) => (p.data && p.data.delta_ms != null ? p.data.delta_ms + " ms" : undefined);
+    return out;
+  });
+  lv.setColumns = (gridId, defs) => {
+    lv.gridId = gridId;
+    const a = api(); if (!a) return;
+    a.setGridOption("columnDefs", lv.fixColumns(defs));
+  };
+
+  // Fixed density presets: one row height and a CSS class for the wrap
+  // preview.  Never autoHeight: infinite scrolling must keep its row model.
+  lv.setDensity = (gridId, px, preview) => {
+    lv.gridId = gridId;
+    const el = getElement(gridId);
+    if (el && el.$el && el.$el.classList) {
+      el.$el.classList.toggle("lv-grid-preview", !!preview);
+    }
+    const a = api(); if (!a) return;
+    a.setGridOption("rowHeight", px);
+    if (a.resetRowHeights) a.resetRowHeights();
   };
 
   lv.refresh = (gridId) => { lv.gridId = gridId; const a = api(); if (a) a.refreshInfiniteCache(); };
@@ -272,6 +350,10 @@ window.logview = (() => {
     "locate": LOCATE_EVENT,
     "buffer": ROW_BUFFER,
     "ctx": CONTEXT_EVENT,
+    "star": STAR_EVENT,
+    "delta_accent": 5000,
+    "level_style": logic.level_style_js(),
+    "file_style": logic.file_style_js(),
     "maxsel": MAX_SELECTION,
     "flash": FLASH_MS,
 }
@@ -284,8 +366,25 @@ _STYLE = """
 .lv-flash { background-color: #fff3a8 !important; }
 .lv-selected:not(.lv-flash) { background-color: #2563eb22 !important; box-shadow: inset 3px 0 0 #2563eb; }
 .lv-find-mark { border-radius: 2px; padding: 0 1px; }
+.lv-star { cursor: pointer; font-size: 15px; line-height: 20px; }
+.lv-star-on { color: #f59e0b; }
+.lv-star-off { color: #9ca3af; }
+.lv-grid-preview .ag-cell[col-id="message"] {
+  white-space: pre-wrap;
+  line-height: 18px;
+  overflow: hidden;
+}
+.lv-grid-preview .ag-cell[col-id="message"] .ag-cell-value {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  white-space: pre-wrap;
+  line-height: 18px;
+  overflow: hidden;
+}
 </style>
 """
+
 
 ROW_CLASS_RULES = (
     "{ 'lv-context': (p) => !!(p.data && p.data.dim),"
@@ -300,6 +399,116 @@ ROW_STYLE_JS = (
     " return { backgroundColor: c + '26', borderLeft: '3px solid ' + c };"
     " }"
 )
+
+DELTA_STYLE_JS = (
+    "(p) => {"
+    " const value = p && p.data ? Number(p.data.delta_ms) : NaN;"
+    " if (!Number.isFinite(value) || value < 5000) return undefined;"
+    " return { color: '#d97706', fontWeight: '600' };"
+    " }"
+)
+
+MAX_JSON_TEXT = 120
+"""One promoted JSON value is shown as a single line of at most this length."""
+
+
+def sanitize_json_columns(columns, limit=MAX_JSON_COLUMNS):
+    """Validated, de-duplicated promoted JSON field names (order kept).
+
+    Dots are refused: AG Grid reads a dot in ``field`` as a nested path, and
+    a literal JSON key with a dot would silently show nothing.
+    """
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError, OverflowError):
+        limit = MAX_JSON_COLUMNS
+
+    result = []
+
+    for column in columns if isinstance(columns, (list, tuple)) else []:
+        if len(result) >= limit:
+            break
+
+        if not isinstance(column, str):
+            continue
+
+        key = column.strip()
+
+        if not _JSON_KEY.match(key) or key in result:
+            continue
+
+        result.append(key)
+
+    return result
+
+
+def json_column_field(key):
+    """The row field name of one promoted JSON column."""
+    return f"json_{key}"
+
+
+def _json_text(value):
+    """A one-line display string for a JSON value, capped at 120 characters."""
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        text = json.dumps(value)
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = str(value)
+
+    text = " ".join(str(text).split())
+
+    if len(text) > MAX_JSON_TEXT:
+        text = text[: MAX_JSON_TEXT - 1] + "…"
+
+    return text
+
+
+def annotate_rows(rows, bookmark_keys=None, json_columns=None):
+    """Tag raw session rows before they become grid rows.
+
+    ``bookmarked`` is a plain set lookup (no SQL); ``json_<key>`` values are
+    parsed from the row's ``extra`` JSON (only the block's rows, never the
+    whole result).  Returns the same list.
+    """
+    keys = bookmark_keys if isinstance(bookmark_keys, (set, frozenset)) else set()
+    columns = list(json_columns or [])
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        row["bookmarked"] = bookmark_key(row.get("source"), row.get("line")) in keys
+
+        if not columns:
+            continue
+
+        extra = row.get("extra")
+        data = extra
+
+        if isinstance(extra, str):
+            try:
+                data = json.loads(extra)
+            except (ValueError, TypeError, RecursionError):
+                data = None
+
+        if not isinstance(data, dict):
+            for key in columns:
+                row[json_column_field(key)] = ""
+            continue
+
+        for key in columns:
+            row[json_column_field(key)] = _json_text(data.get(key))
+
+    return rows
+
 
 
 def _highlight_rows(rows, rules, find_spec):
@@ -341,6 +550,13 @@ class LogGrid:
         self.context_handler = None  # async (row_id, column, selection) for a right click
         self.highlight_provider = None  # () -> (active_rules, find_spec)
         self.selected_id = None  # the row shown as selected (server side copy)
+        # S5: bookmark stars, merged-view Δt and promoted JSON columns
+        self.bookmark_keys_provider = None  # () -> set[(norm_source, line)]
+        self.star_handler = None  # async (row_id) when the ★ cell is clicked
+        self.show_delta = False
+        self.json_columns = []
+        self.density = DEFAULT_DENSITY
+
 
     # ---- building ---------------------------------------------------------
 
@@ -350,19 +566,13 @@ class LogGrid:
         ui.on(EVENT_NAME, self.on_rows)
         ui.on(LOCATE_EVENT, self.on_locate)
         ui.on(CONTEXT_EVENT, self.on_context)
+        ui.on(STAR_EVENT, self.on_star)
 
-        columns = []
+        columns = self.nicegui_column_defs()
+        css = "w-full"
 
-        for column in self.columns:
-            column = dict(column)
-
-            # The message column is drawn by the DOM-node renderer above:
-            # strings stay text, highlight indices become <mark> elements,
-            # never HTML.
-            if column.get("field") == "message":
-                column[":cellRenderer"] = "window.logview.renderMessage"
-
-            columns.append(column)
+        if self.density == "preview":
+            css += " lv-grid-preview"
 
         self.element = (
             ui.aggrid(
@@ -373,6 +583,9 @@ class LogGrid:
                     "maxBlocksInCache": logic.MAX_CACHED_BLOCKS,
                     "blockLoadDebounceMillis": 60,
                     "rowBuffer": ROW_BUFFER,
+                    "rowHeight": DENSITY_PRESETS.get(
+                        self.density, DENSITY_PRESETS[DEFAULT_DENSITY]
+                    ),
                     "maxConcurrentDatasourceRequests": 2,
                     "animateRows": False,
                     "overlayNoRowsTemplate": "No rows to show.",
@@ -387,7 +600,7 @@ class LogGrid:
                     ":getRowStyle": ROW_STYLE_JS,
                 }
             )
-            .classes("w-full")
+            .classes(css)
             .style("height: calc(100vh - 360px); min-height: 300px")
             .mark("grid")
         )
@@ -397,6 +610,178 @@ class LogGrid:
         )
         self.element.log_grid = self
         return self.element
+
+    # ---- column configuration (S5) ------------------------------------------
+
+    def column_defs(self):
+        """The clean column definitions of the current view.
+
+        One pinned ``★`` column on the left, Time, an optional ``Δt``, the
+        existing columns, promoted ``json_<key>`` fields, and Message last.
+        ``__renderer`` / ``__style`` / ``__tooltip`` are browser-side markers;
+        ``nicegui_column_defs`` and the runtime ``setColumns`` JS turn them
+        into real AG Grid functions.
+        """
+        defs = [
+            {
+                "headerName": "★",
+                "field": "bookmarked",
+                "width": BOOKMARK_COLUMN_WIDTH,
+                "minWidth": BOOKMARK_COLUMN_WIDTH,
+                "maxWidth": BOOKMARK_COLUMN_WIDTH,
+                "pinned": "left",
+                "sortable": False,
+                "resizable": False,
+                "suppressMenu": True,
+                "suppressMovable": True,
+                "__renderer": "star",
+            }
+        ]
+
+        for column in self.columns:
+            base = {
+                key: value
+                for key, value in dict(column).items()
+                if not str(key).startswith(":")
+            }
+            field = base.get("field")
+
+            if field == "message":
+                continue  # always the last column
+
+            if field == "level":
+                base["__style"] = "level"
+            elif field == "file":
+                base["__style"] = "file"
+
+            defs.append(base)
+
+            if field == "time" and self.show_delta:
+                defs.append(
+                    {
+                        "headerName": "Δt",
+                        "field": "delta_text",
+                        "width": DELTA_COLUMN_WIDTH,
+                        "type": "rightAligned",
+                        "__style": "delta",
+                        "__tooltip": "delta",
+                    }
+                )
+
+        for key in sanitize_json_columns(self.json_columns):
+            defs.append(
+                {
+                    "headerName": key,
+                    "field": json_column_field(key),
+                    "width": JSON_COLUMN_WIDTH,
+                    "minWidth": 80,
+                }
+            )
+
+        message = None
+
+        for column in self.columns:
+            if dict(column).get("field") == "message":
+                message = {
+                    key: value
+                    for key, value in dict(column).items()
+                    if not str(key).startswith(":")
+                }
+                break
+
+        if message is None:
+            message = {"headerName": "Message", "field": "message", "flex": 1}
+
+        message["__renderer"] = "message"
+        message["__tooltip"] = "message"
+        defs.append(message)
+
+        return defs
+
+    def nicegui_column_defs(self):
+        """``column_defs`` with NiceGUI's ``:function`` keys for the initial
+        element (the browser evaluates them when the grid is created)."""
+        columns = []
+
+        for definition in self.column_defs():
+            column = dict(definition)
+            renderer = column.pop("__renderer", None)
+            style = column.pop("__style", None)
+            tooltip = column.pop("__tooltip", None)
+
+            if renderer == "message":
+                column[":cellRenderer"] = "window.logview.renderMessage"
+            elif renderer == "star":
+                column[":cellRenderer"] = "window.logview.renderStar"
+
+            if style == "level":
+                column[":cellStyle"] = logic.level_style_js()
+            elif style == "file":
+                column[":cellStyle"] = logic.file_style_js()
+            elif style == "delta":
+                column[":cellStyle"] = DELTA_STYLE_JS
+
+            if tooltip == "message":
+                column[":tooltipValueGetter"] = logic.TOOLTIP_JS
+            elif tooltip == "delta":
+                column[":tooltipValueGetter"] = (
+                    "(p) => (p.data && p.data.delta_ms != null "
+                    "? p.data.delta_ms + ' ms' : undefined)"
+                )
+
+            columns.append(column)
+
+        return columns
+
+    def set_columns_config(self, show_delta, json_columns):
+        """Rebuild the columns in place (the grid element is never replaced)."""
+        self.show_delta = bool(show_delta)
+        self.json_columns = sanitize_json_columns(json_columns)
+
+        if self.element is not None:
+            try:
+                self.element.options["columnDefs"] = self.nicegui_column_defs()
+            except (AttributeError, TypeError):
+                pass
+
+            self._js(
+                f"setColumns({self.element.id}, "
+                f"{json.dumps(self.column_defs(), ensure_ascii=False)})"
+            )
+
+        return self.column_defs()
+
+    def set_density(self, mode):
+        """Switch between the three fixed row heights (never ``autoHeight``)."""
+        if mode not in DENSITY_PRESETS:
+            mode = DEFAULT_DENSITY
+
+        self.density = mode
+        pixel_height = DENSITY_PRESETS[mode]
+        preview = mode == "preview"
+
+        if self.element is not None:
+            try:
+                if preview:
+                    self.element.classes(add="lv-grid-preview")
+                else:
+                    self.element.classes(remove="lv-grid-preview")
+            except (AttributeError, TypeError):
+                pass
+
+            try:
+                self.element.options["rowHeight"] = pixel_height
+                self.element.options.pop("autoHeight", None)
+            except (AttributeError, TypeError):
+                pass
+
+            self._js(
+                f"setDensity({self.element.id}, {pixel_height}, "
+                f"{'true' if preview else 'false'})"
+            )
+
+        return mode
+
 
     # ---- calls into the browser (fire and forget) -----------------------------
 
@@ -532,7 +917,12 @@ class LogGrid:
     async def fetch_block(self, key, start, end):
         """Rows ``start..end`` of the current view as ``{"rows", "last"}``,
         or None when the request is out of date or failed.  ``last`` is the
-        exact row count when this block reached the end, else -1 (unknown)."""
+        exact row count when this block reached the end, else -1 (unknown).
+
+        One extra row is read around the block so the merged view can show a
+        Δt for every visible row (the row just above / below the block).  The
+        extra row is never part of the block and never changes ``last``.
+        """
         if key != self.key:
             return None
 
@@ -543,8 +933,10 @@ class LogGrid:
             return None
 
         text, order, context = self.filter, self.order, self.context
+        descending = order != "asc"
+        fetch_start = start - 1 if (not descending and start > 0) else start
         result = await run.io_bound(
-            self.session.search, text, start, limit, order, context
+            self.session.search, text, fetch_start, limit + 1, order, context
         )
 
         if key != self.key or (text, order, context) != (
@@ -556,7 +948,41 @@ class LogGrid:
             self.last_error = result.error
             return None
 
-        rows = logic.grid_rows(result.rows)
+        fetched = list(result.rows or [])
+        neighbor = None
+
+        if not descending and start > 0:
+            if fetched:
+                neighbor = fetched[0]
+            raw_rows = fetched[1 : 1 + limit]
+        else:
+            raw_rows = fetched[:limit]
+
+            if descending and len(fetched) > limit:
+                neighbor = fetched[limit]
+
+        provider = self.bookmark_keys_provider
+        bookmark_keys = set()
+
+        if provider is not None:
+            try:
+                bookmark_keys = provider()
+            except Exception:  # bookmarks are a convenience: never lose rows
+                bookmark_keys = set()
+
+        try:
+            annotate_rows(
+                raw_rows,
+                bookmark_keys,
+                sanitize_json_columns(self.json_columns),
+            )
+        except Exception:  # a bad extra JSON must never lose the block
+            for row in raw_rows:
+                row.setdefault("bookmarked", False)
+
+        rows = logic.grid_rows(raw_rows)
+        attach_deltas(rows, neighbor, order)
+
         provider = self.highlight_provider
         rules, find_spec = [], None
 
@@ -646,6 +1072,28 @@ class LogGrid:
         try:
             await self.context_handler(row_id, column, selection[:MAX_SELECTION])
         except Exception:  # never show a traceback; the menu just does not open
+            pass
+
+    async def on_star(self, event):
+        """The browser clicked the ★ cell (event ``logview_star``)."""
+        args = event.args if isinstance(event.args, dict) else {}
+
+        try:
+            row_id = int(args["id"])
+        except (KeyError, TypeError, ValueError):
+            return
+
+        handler = self.star_handler
+
+        if handler is None:
+            return
+
+        try:
+            result = handler(row_id)
+
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # never show a traceback; the star just stays
             pass
 
     async def on_locate(self, event):

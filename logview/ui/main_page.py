@@ -34,18 +34,26 @@ from pathlib import Path
 from nicegui import Client, background_tasks, run, ui
 
 from logview.core import colors, paths
+from logview.core.bookmarks import (
+    Bookmark,
+    bookmark_key,
+    bookmark_sort_key,
+    compute_message_hash,
+)
 from logview.core.highlight import (
     AppHighlightRule,
     DEFAULT_HIGHLIGHT_COLOR,
     validate_rule_pattern,
 )
 from logview.services import browse
+from logview.services.bookmarks import BookmarkResolver, BookmarkStore
 from logview.services.events import Event
 from logview.services.find import FindService
 from logview.services.highlights import HighlightStore
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES, ORDERS
 from logview.services.settings import (
+    DENSITIES,
     DRAWER_MAX_HEIGHT,
     DRAWER_MIN_HEIGHT,
     DRAWER_TABS,
@@ -63,6 +71,7 @@ from logview.services.workspace import (
 )
 from logview.services.workspaces import NamedWorkspaceStore
 from logview.ui import chips, dnd, filter_logic, logic, window_dialog
+from logview.ui.bookmark_panel import BookmarkPanel
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
 from logview.ui.chart_panel import ChartPanel
@@ -73,7 +82,12 @@ from logview.ui.find_bar import FindBar
 from logview.ui.folder_browser import FolderBrowser
 from logview.ui.highlight_panel import HighlightPanel
 from logview.ui.lenses import PinnedLensesPanel
-from logview.ui.log_grid import LogGrid
+from logview.ui.log_grid import (
+    DEFAULT_DENSITY,
+    MAX_JSON_COLUMNS,
+    LogGrid,
+    sanitize_json_columns,
+)
 from logview.ui.palette import CommandPalette
 from logview.ui.patterns_panel import PatternsPanel
 from logview.ui.saved_panel import SavedFiltersPanel
@@ -83,6 +97,7 @@ from logview.ui.tail_controls import TailControls, TailState
 from logview.ui.theme import ThemeController
 from logview.ui.toolbar import TopToolbar
 from logview.ui.welcome import WelcomeScreen
+
 
 SHORTCUT_SCRIPT = """
 <script>
@@ -108,6 +123,12 @@ SHORTCUT_SCRIPT = """
       combo = 'Alt+T';
     } else if (event.altKey && !ctrl && !event.shiftKey && event.code === 'KeyL') {
       combo = 'Alt+L';
+    } else if (event.altKey && !ctrl && !event.shiftKey && event.code === 'ArrowUp') {
+      combo = 'Alt+Up';
+    } else if (event.altKey && !ctrl && !event.shiftKey && event.code === 'ArrowDown') {
+      combo = 'Alt+Down';
+    } else if (event.code === 'F9' && !ctrl && !event.altKey) {
+      combo = 'F9';
     } else if (event.code === 'F3' && !ctrl && !event.altKey) {
       combo = event.shiftKey ? 'Shift+F3' : 'F3';
     }
@@ -193,6 +214,21 @@ class MainPage:
         self._lens_after = 0.0  # throttles the live lens match counts
         self.log_grid = LogGrid(session, COLUMNS)
         self.log_grid.page = self  # the detail pane is reached from a row click
+        # S5: bookmarks, the merged-view Δt column and promoted JSON columns
+        self.show_delta = False
+        self.json_columns = self.json_columns_from_state()
+        self._columns_guard = False
+        self.bookmarks = []  # [Bookmark] of the active Workspace
+        self.bookmarks_store = BookmarkStore(session.app_dir)
+        self.bookmark_resolver = BookmarkResolver(session)
+        self.bookmark_keys = set()  # {(normcase(source), line)} for the grid
+        self.bookmark_panel = BookmarkPanel(self)
+        self._bookmark_pos = -1
+        self._bm_save_task = None
+        self._bm_dirty = False
+        self.log_grid.bookmark_keys_provider = self.bookmark_key_set
+        self.log_grid.star_handler = self.toggle_bookmark_row
+        self.log_grid.density = DEFAULT_DENSITY
         self.tail_controls = TailControls(self)
         self.cell_menu = CellMenu(self)
         self.export_dialog = ExportDialog(self)
@@ -296,6 +332,14 @@ class MainPage:
         self.settings_state = self.settings.load()
         self.log_grid.order = self.settings_state.sort_order
         self.log_grid._want_order = self.settings_state.sort_order
+        self.show_delta = bool(self.settings_state.show_delta)
+        self.json_columns = self.json_columns_from_state()
+        self.log_grid.set_columns_config(self.show_delta, self.json_columns)
+        self.log_grid.density = (
+            self.settings_state.density
+            if self.settings_state.density in DENSITIES
+            else DEFAULT_DENSITY
+        )
 
         self.theme = ThemeController(self)
 
@@ -326,6 +370,10 @@ class MainPage:
                 self.sidebar = Sidebar(self)
                 self.sidebar.build()
                 self.highlight_panel.build(self.sidebar.highlights_panel)
+                # S5: the Bookmarks rail view (the placeholder goes)
+                self.sidebar.bookmarks_panel.clear()
+                self.sidebar.bookmarks_panel.mark("bookmarks-panel")
+                self.bookmark_panel.build(self.sidebar.bookmarks_panel)
 
             with self.side_splitter.after:
                 with ui.column().classes("w-full h-full gap-0").style(
@@ -465,6 +513,8 @@ class MainPage:
         ui.timer(0.05, self.reload_named_workspaces, once=True)
         # Global highlight presets are a small file too; read them once.
         ui.timer(0.05, self.load_highlights, once=True)
+        # S5: the active Workspace's bookmarks (a small file, off the build)
+        ui.timer(0.05, self.load_bookmarks, once=True)
 
         if self.loading:  # a second tab opened while a load is running
             progress = self.session.ingest.progress()
@@ -559,6 +609,27 @@ class MainPage:
         add(Command("theme.cycle", "Cycle Theme (System / Light / Dark)",
                     "Theme", self.cycle_theme, "Alt+T",
                     ("theme", "dark", "light", "system", "colour")))
+        add(Command("bookmark.toggle", "Bookmark Selected Row", "Bookmarks",
+                    self.toggle_bookmark_selected, "B",
+                    ("bookmark", "star", "pin", "row")))
+        add(Command("bookmark.next", "Next Bookmark", "Bookmarks",
+                    self.next_bookmark, "Alt+Down",
+                    ("bookmark", "next", "jump")))
+        add(Command("bookmark.prev", "Previous Bookmark", "Bookmarks",
+                    self.prev_bookmark, "Alt+Up",
+                    ("bookmark", "previous", "back", "jump")))
+        add(Command("view.toggle_delta", "Show/Hide Elapsed Time (Δt) Column",
+                    "View", self.toggle_delta_column, "",
+                    ("delta", "elapsed", "time", "column", "gap", "toggle")))
+        add(Command("view.density_compact", "Density: Compact", "View",
+                    lambda: self.set_density("compact"), "",
+                    ("density", "compact", "rows", "height")))
+        add(Command("view.density_normal", "Density: Normal", "View",
+                    lambda: self.set_density("normal"), "",
+                    ("density", "normal", "rows", "height")))
+        add(Command("view.density_preview", "Density: Wrap Preview", "View",
+                    lambda: self.set_density("preview"), "",
+                    ("density", "preview", "wrap", "rows", "height")))
         self.tail_controls.register_commands(self.commands)
 
     def build_status_bar(self):
@@ -648,6 +719,10 @@ class MainPage:
 
         if event.key.name == "/":
             self.run_shortcut("/")
+        elif event.key.name in ("b", "B"):
+            self.run_shortcut("B")
+        elif event.key.name == "F9":
+            self.run_shortcut("F9")
         elif event.key.name == "Home":
             self.run_shortcut("Home")
         elif event.key.name == "End":
@@ -663,7 +738,8 @@ class MainPage:
 
     def run_shortcut(self, shortcut):
         """Run the command registered for a shortcut.  Returns True if one ran."""
-        command = self.commands.by_shortcut(shortcut)
+        aliases = {"F9": "B"}
+        command = self.commands.by_shortcut(aliases.get(shortcut, shortcut))
 
         if command is None:
             return False
@@ -873,6 +949,421 @@ class MainPage:
 
         self.highlight_panel.render()
         self.refresh_highlights()
+
+    # ---- bookmarks (S5) -----------------------------------------------------
+
+    def bookmark_key_set(self):
+        """The set the grid uses for its O(1) star lookup (no SQL)."""
+        return self.bookmark_keys
+
+    def _rebuild_bookmark_keys(self):
+        self.bookmark_keys = {
+            bookmark_key(bookmark.source, bookmark.line)
+            for bookmark in self.bookmarks
+            if bookmark.line is not None
+        }
+
+    def sorted_bookmarks(self):
+        """The bookmarks in chronological order (panel, exports, next/prev)."""
+        return sorted(self.bookmarks, key=bookmark_sort_key)
+
+    def remember_bookmark_position(self, bookmark):
+        for index, item in enumerate(self.sorted_bookmarks()):
+            if item.id == bookmark.id:
+                self._bookmark_pos = index
+                return
+
+    async def load_bookmarks(self):
+        """Read the active Workspace's bookmarks, off the event loop."""
+        workspace_id = self.workspace_id
+
+        try:
+            bookmarks = await run.io_bound(self.bookmarks_store.load, workspace_id)
+        except Exception:
+            bookmarks = []
+
+        if workspace_id != self.workspace_id:
+            return  # the user switched Workspaces while the file was read
+
+        self.bookmarks = list(bookmarks or [])
+        self._rebuild_bookmark_keys()
+        self._bookmark_pos = -1
+        self.bookmark_panel.render()
+
+        if self.bookmarks_store.last_notice:
+            ui.notify(
+                self.bookmarks_store.last_notice,
+                type="warning",
+                multi_line=True,
+                close_button=True,
+                timeout=0,
+            )
+
+        # stars may already be cached in the grid: re-read the blocks in place
+        self.log_grid.refresh()
+
+    async def save_bookmarks_now(self):
+        """Write the current list at once (a star, a delete, a jump)."""
+        try:
+            saved = await run.io_bound(
+                self.bookmarks_store.save, list(self.bookmarks), self.workspace_id
+            )
+            if isinstance(saved, list):
+                self.bookmarks = saved
+        except Exception:
+            pass
+
+        self._rebuild_bookmark_keys()
+
+        if self.bookmarks_store.last_notice:
+            self.set_note(self.bookmarks_store.last_notice, error=True)
+
+        return self.bookmarks
+
+    def schedule_bookmark_save(self):
+        """Notes save in the background; rapid typing shares one write."""
+        self._bm_dirty = True
+
+        if self._bm_save_task is None or self._bm_save_task.done():
+            self._bm_save_task = background_tasks.create(
+                self._save_bookmarks_loop(), name="save bookmarks"
+            )
+
+    async def _save_bookmarks_loop(self):
+        while self._bm_dirty:
+            self._bm_dirty = False
+            await self.save_bookmarks_now()
+
+    async def flush_bookmark_save(self):
+        """Finish a pending note save before the Workspace is switched."""
+        self._bm_dirty = True
+        task = self._bm_save_task
+
+        if task is not None and not task.done():
+            try:
+                await task
+            except Exception:
+                pass
+        else:
+            await self.save_bookmarks_now()
+
+    def _bookmark_row_data(self, row_id):
+        """One row with its line number and extra JSON (records mode)."""
+        row = self.session.row_by_id(row_id)
+
+        if row is None:
+            return None
+
+        try:
+            result = self.session.search(f"id={row_id}", offset=0, limit=1)
+
+            if getattr(result, "ok", False) and result.rows:
+                full = result.rows[0]
+
+                for key in ("line", "extra", "source", "time", "message"):
+                    if key in full:
+                        row[key] = full[key]
+        except Exception:
+            pass
+
+        row["id"] = row_id
+        return row
+
+    async def toggle_bookmark_row(self, row_id):
+        """Add or remove the bookmark of one row (star cell, B, detail button)."""
+        try:
+            row_id = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            return
+
+        row = await run.io_bound(self._bookmark_row_data, row_id)
+
+        if not row:
+            self.set_note(
+                f"Log entry {row_id:,} is not in the loaded rows any more.",
+                error=True,
+            )
+            return
+
+        source = row.get("source")
+        message = row.get("message") or ""
+        message_hash = compute_message_hash(message)
+        line = row.get("line")
+        line = line if isinstance(line, int) and not isinstance(line, bool) else None
+        existing = None
+
+        if isinstance(source, str) and source:
+            if line is not None:
+                key = bookmark_key(source, line)
+
+                for bookmark in self.bookmarks:
+                    if bookmark.line is not None and bookmark_key(
+                        bookmark.source, bookmark.line
+                    ) == key:
+                        existing = bookmark
+                        break
+            else:
+                for bookmark in self.bookmarks:
+                    if (
+                        bookmark.line is None
+                        and bookmark.source == source
+                        and bookmark.message_hash == message_hash
+                    ):
+                        existing = bookmark
+                        break
+
+        if existing is not None:
+            self.bookmarks = [
+                bookmark
+                for bookmark in self.bookmarks
+                if bookmark.id != existing.id
+            ]
+            message_text = f"Bookmark removed from log entry {row_id:,}."
+        else:
+            snippet = message.replace("\r", " ").replace("\n", " ").strip()[:120]
+            bookmark = Bookmark(
+                id=uuid.uuid4().hex[:12],
+                source=source or row.get("file") or "",
+                line=line,
+                timestamp_hint=row.get("time"),
+                message_hash=message_hash,
+                snippet=snippet,
+                note="",
+                created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            )
+            self.bookmarks.append(bookmark)
+            message_text = (
+                f"Bookmarked log entry {row_id:,}."
+                if line is not None
+                else f"Bookmarked log entry {row_id:,} (matched by its message)."
+            )
+
+        await self.save_bookmarks_now()
+        self.bookmark_panel.render()
+        self.log_grid.refresh()
+        self.set_note(message_text)
+
+    async def toggle_bookmark_selected(self, _event=None):
+        """The B / F9 command: bookmark the row selected in the grid."""
+        if self.selected_row_id is None:
+            self.set_note(
+                "Select a grid row first, then press B to bookmark it.",
+                error=True,
+            )
+            return
+
+        await self.toggle_bookmark_row(self.selected_row_id)
+
+    def next_bookmark(self, _event=None):
+        background_tasks.create(self._step_bookmark(1), name="next bookmark")
+
+    def prev_bookmark(self, _event=None):
+        background_tasks.create(self._step_bookmark(-1), name="previous bookmark")
+
+    async def _step_bookmark(self, step):
+        bookmarks = self.sorted_bookmarks()
+
+        if not bookmarks:
+            self.set_note("There are no bookmarks yet. Select a row and press B.")
+            return
+
+        if self._bookmark_pos < 0:
+            self._bookmark_pos = 0 if step > 0 else len(bookmarks) - 1
+        else:
+            self._bookmark_pos = (self._bookmark_pos + step) % len(bookmarks)
+
+        await self.bookmark_panel.jump(bookmarks[self._bookmark_pos])
+
+    def update_bookmark_note(self, bookmark_id, note):
+        """Inline note edit; saved in the background."""
+        text = note if isinstance(note, str) else ("" if note is None else str(note))
+        text = text[:2000]
+
+        for bookmark in self.bookmarks:
+            if bookmark.id == bookmark_id:
+                if bookmark.note == text:
+                    return
+
+                bookmark.note = text
+                self.schedule_bookmark_save()
+                return
+
+    async def delete_bookmark(self, bookmark_id):
+        before = len(self.bookmarks)
+        self.bookmarks = [
+            bookmark for bookmark in self.bookmarks if bookmark.id != bookmark_id
+        ]
+
+        if len(self.bookmarks) == before:
+            return
+
+        await self.save_bookmarks_now()
+        self.bookmark_panel.render()
+        self.log_grid.refresh()
+        self.set_note("Bookmark deleted.")
+
+    # ---- columns: Δt, density and promoted JSON fields (S5) ----------------
+
+    def json_columns_from_state(self):
+        """Promoted JSON fields kept in the Workspace's ``column_state``."""
+        columns = []
+
+        for entry in self.column_state:
+            if not isinstance(entry, dict):
+                continue
+
+            col_id = entry.get("colId")
+
+            if isinstance(col_id, str) and col_id.startswith("json_"):
+                key = col_id[5:]
+
+                if key and key not in columns:
+                    columns.append(key)
+
+        return sanitize_json_columns(columns)
+
+    def _sync_column_state(self):
+        """Keep the pinned JSON fields in the existing ``column_state`` shape,
+        so the Workspace saves them without touching ``workspace.py``."""
+        kept = [
+            dict(column)
+            for column in self.column_state
+            if not (
+                isinstance(column, dict)
+                and str(column.get("colId", "")).startswith("json_")
+            )
+        ]
+        kept.extend(
+            {
+                "colId": f"json_{key}",
+                "width": 160,
+                "hide": False,
+                "pinned": "",
+            }
+            for key in self.json_columns
+        )
+        self.column_state = kept
+
+    def render_columns_menu(self):
+        toolbar = getattr(self, "toolbar", None)
+
+        if toolbar is not None:
+            toolbar.render_columns()
+
+    def toggle_json_column(self, key):
+        """Pin / unpin one ``logs.extra`` field as a grid column."""
+        cleaned = sanitize_json_columns([key])
+
+        if not cleaned:
+            self.set_note(
+                "That JSON field name cannot be a grid column (use letters, "
+                "digits, _ @ or -, without dots).",
+                error=True,
+            )
+            return
+
+        key = cleaned[0]
+
+        if key in self.json_columns:
+            self.json_columns.remove(key)
+            note = f"Unpinned the {key} column."
+        elif len(self.json_columns) >= MAX_JSON_COLUMNS:
+            self.set_note(
+                f"At most {MAX_JSON_COLUMNS} JSON columns can be pinned. "
+                "Unpin one first.",
+                error=True,
+            )
+            return
+        else:
+            self.json_columns.append(key)
+            note = f"Pinned the {key} column."
+
+        self._sync_column_state()
+        self.log_grid.set_columns_config(self.show_delta, self.json_columns)
+        self.render_columns_menu()
+        self.schedule_workspace_save()
+        self.set_note(note)
+
+    def reset_json_columns(self, _event=None):
+        """Unpin every promoted JSON column (Δt stays as it is)."""
+        if not self.json_columns:
+            self.set_note("There are no pinned JSON columns to reset.")
+            return
+
+        self.json_columns = []
+        self._sync_column_state()
+        self.log_grid.set_columns_config(self.show_delta, self.json_columns)
+        self.render_columns_menu()
+        self.schedule_workspace_save()
+        self.set_note("All pinned JSON columns were removed.")
+
+    def toggle_delta_column(self, _event=None):
+        self.set_show_delta(not self.show_delta)
+
+    def delta_switch_changed(self, event):
+        if self._columns_guard:
+            return
+
+        self.set_show_delta(bool(getattr(event, "value", False)))
+
+    def set_show_delta(self, enabled):
+        """Show or hide the merged-view Δt column (a Global Library setting)."""
+        enabled = bool(enabled)
+
+        if enabled == self.show_delta:
+            self.render_columns_menu()
+            return
+
+        self.show_delta = enabled
+        self.settings_state.show_delta = enabled
+        self.log_grid.set_columns_config(self.show_delta, self.json_columns)
+
+        if getattr(self, "toolbar", None) is not None:
+            self.toolbar.sync_columns()
+
+        background_tasks.create(
+            run.io_bound(self.settings.set_show_delta, enabled),
+            name="save show delta setting",
+        )
+        self.set_note(
+            "Elapsed time (Δt) column shown."
+            if enabled
+            else "Elapsed time (Δt) column hidden."
+        )
+
+    def density_changed(self, event):
+        if self._columns_guard:
+            return
+
+        self.set_density(getattr(event, "value", DEFAULT_DENSITY))
+
+    def set_density(self, mode):
+        """Switch between the fixed Compact / Normal / Wrap Preview presets."""
+        if mode not in DENSITIES:
+            return
+
+        self.settings_state.density = mode
+        self.log_grid.set_density(mode)
+
+        if getattr(self, "grid_wrapper", None) is not None:
+            if mode == "preview":
+                self.grid_wrapper.classes(add="lv-grid-preview")
+            else:
+                self.grid_wrapper.classes(remove="lv-grid-preview")
+
+        if getattr(self, "toolbar", None) is not None:
+            self.toolbar.sync_columns()
+
+        background_tasks.create(
+            run.io_bound(self.settings.set_density, mode),
+            name="save density setting",
+        )
+        labels = {
+            "compact": "Compact (24 px)",
+            "normal": "Normal (30 px)",
+            "preview": "Wrap Preview (62 px, three lines)",
+        }
+        self.set_note(f"Density: {labels.get(mode, mode)}.")
 
     # ---- the empty-state welcome screen ------------------------------------
 
@@ -1104,6 +1595,11 @@ class MainPage:
             except Exception:
                 pass
 
+        try:  # a note typed in the last moment is small: keep it too
+            self.bookmarks_store.save(list(self.bookmarks), self.workspace_id)
+        except Exception:
+            pass
+
         if self.queue is not None:
             self.hub.unregister(self.queue)
             self.queue = None
@@ -1157,6 +1653,11 @@ class MainPage:
         self.file_colors = dict(state.file_colors)
         self.lenses = [dict(lens) for lens in state.lenses]
         self.column_state = [dict(column) for column in state.column_state]
+        self.json_columns = self.json_columns_from_state()
+        self.log_grid.set_columns_config(self.show_delta, self.json_columns)
+
+        if getattr(self, "toolbar", None) is not None:
+            self.toolbar.sync_columns()
 
         self.filter_input.set_value(state.filter_text)
         self.from_input.set_value(state.from_time)
@@ -1415,6 +1916,12 @@ class MainPage:
         self.missing_sources = []
         self.restore_workspace_state()
 
+        # a named Workspace has its own bookmark file
+        self.bookmarks = []
+        self._rebuild_bookmark_keys()
+        self.bookmark_panel.render()
+        background_tasks.create(self.load_bookmarks(), name="load bookmarks")
+
         if getattr(self, "stale_banner", None) is not None:
             self.render_stale_banner()
 
@@ -1568,6 +2075,7 @@ class MainPage:
             return
 
         state, db_path = loaded
+        await self.flush_bookmark_save()
         await self.flush_workspace_save()
         opened = await run.io_bound(
             self.session.switch_log_store, db_path, state
@@ -1594,6 +2102,7 @@ class MainPage:
     async def switch_to_default_workspace(self):
         """Leave a named Workspace and use the normal ``logview.db`` again."""
         state = WorkspaceState()
+        await self.flush_bookmark_save()
         await self.flush_workspace_save()
         switched = await run.io_bound(
             self.session.switch_log_store,
@@ -2359,6 +2868,15 @@ class MainPage:
     async def _on_grid_cell_clicked(self, event):
         """A left click on a grid row: show it in the Detail inspector."""
         args = event.args if isinstance(event.args, dict) else {}
+        column = args.get("column")
+        col_id = args.get("colId")
+
+        if not col_id and isinstance(column, dict):
+            col_id = column.get("colId")
+
+        if col_id == "bookmarked":
+            return  # the ★ cell toggles the bookmark in the browser side
+
         data = args.get("data")
 
         if not isinstance(data, dict):
@@ -2896,6 +3414,9 @@ class MainPage:
         self.file_colors = {}
         self.lenses = []
         self.column_state = []
+        self.json_columns = []
+        self.log_grid.set_columns_config(self.show_delta, [])
+        self.render_columns_menu()
         self.selected_row_id = None
         self.detail_pane.clear()
         self.reset_filter_bar()
