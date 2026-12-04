@@ -246,6 +246,16 @@ def grid_rows(rows, file_colors=None):
             if whole is not None:
                 item["tip"] = whole
 
+        # S5 extras: the merged-view Δt, the bookmark star and promoted JSON
+        # columns travel with the row (plain data, already validated above).
+        for key in ("delta_ms", "delta_text", "bookmarked"):
+            if key in row:
+                item[key] = row[key]
+
+        for key, value in row.items():
+            if isinstance(key, str) and key.startswith("json_"):
+                item[key] = value
+
         result.append(item)
 
     return result

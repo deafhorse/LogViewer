@@ -3401,3 +3401,177 @@ async def _clock_offset_scenario(app_dir, folder):
 
 def test_clock_offset_page(tmp_path):
     asyncio.run(_clock_offset_scenario(tmp_path / "app", tmp_path))
+
+
+# ---- S5: bookmarks, Δt, fixed density and promoted JSON columns -------------
+
+
+async def _s5_bookmarks_columns_scenario(app_dir):
+    from logview.services.bookmarks import BookmarkStore
+    from logview.services.settings import SettingsStore
+    from logview.services.workspace import WorkspaceStore
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        page = lg.page
+        sent = []
+        lg._js = sent.append
+
+        session.db.insert(
+            [
+                (
+                    "2026-12-02 10:00:00.000",
+                    "INFO",
+                    "a.log",
+                    "first",
+                    1,
+                    json.dumps({"request_id": "r1"}),
+                ),
+                (
+                    "2026-12-02 10:00:01.000",
+                    "ERROR",
+                    "a.log",
+                    "second",
+                    2,
+                    json.dumps({"request_id": "r2", "user": "ana"}),
+                ),
+                (
+                    "2026-12-02 10:00:02.000",
+                    "INFO",
+                    "a.log",
+                    "target row",
+                    3,
+                    json.dumps({"request_id": "r3", "user": "bob"}),
+                ),
+                (
+                    "2026-12-02 10:00:03.500",
+                    "WARNING",
+                    "a.log",
+                    "gap row",
+                    4,
+                    json.dumps({"request_id": "r4"}),
+                ),
+                ("2026-12-02 10:00:05.000", "INFO", "a.log", "fifth", 5, None),
+                ("2026-12-02 10:00:06.000", "ERROR", "a.log", "sixth", 6, None),
+            ]
+        )
+        hub.put(Event("refresh"))
+        assert await wait_for(
+            lambda: label_text(user, "rows-label") == "6 rows"
+        ), label_text(user, "rows-label")
+
+        # Δt is computed with no extra index: one block carries its deltas
+        rows = (await lg.fetch_block(lg.key, 0, 50))["rows"]
+        assert any(row["delta_ms"] is not None for row in rows)
+        assert any(row["delta_text"].endswith("s") for row in rows)
+        target = next(row for row in rows if row["message"] == "target row")
+
+        # select the row and star it with B; F9 is the alias, then B again
+        assert await page.select_row(target["id"]) is not None
+        assert page.run_shortcut("B") is True
+        assert await wait_for(lambda: len(page.bookmarks) == 1)
+        assert page.run_shortcut("F9") is True
+        assert await wait_for(lambda: len(page.bookmarks) == 0)
+        assert page.run_shortcut("B") is True
+        assert await wait_for(lambda: len(page.bookmarks) == 1)
+
+        bookmark = page.bookmarks[0]
+        assert bookmark.line == target["line"] == 3
+        assert bookmark.timestamp_hint == target["time"]
+
+        # the star column of the fetched block shows the O(1) flag
+        rows = (await lg.fetch_block(lg.key, 0, 50))["rows"]
+        tagged = next(row for row in rows if row["id"] == target["id"])
+        assert tagged["bookmarked"] is True
+
+        # a click on the ★ cell (the browser event) toggles it too
+        await lg.on_star(SimpleNamespace(args={"id": target["id"]}))
+        assert await wait_for(lambda: len(page.bookmarks) == 0)
+        await lg.on_star(SimpleNamespace(args={"id": target["id"]}))
+        assert await wait_for(lambda: len(page.bookmarks) == 1)
+
+        # the sidebar panel appears with the chronological entry and a note box
+        user.find(marker="rail-bookmarks").click()
+        assert await wait_for(lambda: page.sidebar.active == "bookmarks")
+        await user.should_see(marker="bookmarks-panel")
+        await user.should_see(marker="bm-list")
+        await user.should_see(marker="bm-jump-0")
+
+        # an inline note is stored with the Workspace's bookmark file
+        user.find(marker="bm-note-0").type("check this")
+        assert await wait_for(lambda: page.bookmarks[0].note == "check this")
+        assert await wait_for(
+            lambda: BookmarkStore(app_dir).load(page.workspace_id)[0].note
+            == "check this"
+        )
+
+        # click-to-jump moves the grid
+        sent.clear()
+        user.find(marker="bm-jump-0").click()
+        assert await wait_for(
+            lambda: any(call.startswith("jump(") for call in sent)
+        ), sent
+
+        # the toolbar Δt switch updates the columns in place
+        sent.clear()
+        next(iter(user.find(marker="toggle-delta").elements)).set_value(True)
+        assert await wait_for(lambda: page.show_delta is True)
+        assert await wait_for(
+            lambda: any("delta_text" in call for call in sent)
+        ), sent
+        assert any(
+            column.get("field") == "delta_text"
+            for column in page.log_grid.column_defs()
+        )
+
+        # the fixed density selector: Wrap Preview is 62 px and a CSS class,
+        # never AG Grid autoHeight
+        next(iter(user.find(marker="density-select").elements)).set_value(
+            "preview"
+        )
+        assert await wait_for(lambda: page.settings_state.density == "preview")
+        assert page.log_grid.density == "preview"
+        assert await wait_for(
+            lambda: any("setDensity(" in call and "62" in call for call in sent)
+        ), sent
+        assert await wait_for(
+            lambda: SettingsStore(app_dir).load().density == "preview"
+        )
+        assert "autoHeight" not in json.dumps(page.log_grid.nicegui_column_defs())
+
+        # pin a JSON field from the Detail inspector as a grid column
+        assert await page.select_row(target["id"]) is not None
+        assert await wait_for(
+            lambda: bool(
+                list(user.find(marker="detail-pin-col-request_id").elements)
+            )
+        )
+        user.find(marker="detail-pin-col-request_id").click()
+        assert await wait_for(lambda: "request_id" in page.json_columns)
+        assert await wait_for(
+            lambda: any("json_request_id" in call for call in sent)
+        ), sent
+
+        rows = (await lg.fetch_block(lg.key, 0, 50))["rows"]
+        assert any(row.get("json_request_id") == "r3" for row in rows)
+
+        # the pin is saved in the existing Workspace column_state
+        assert await wait_for(
+            lambda: any(
+                column.get("colId") == "json_request_id"
+                for column in WorkspaceStore(app_dir).load().column_state
+            )
+        )
+
+        # Reset columns removes the promoted columns again
+        user.find(marker="columns-reset").click()
+        assert await wait_for(lambda: page.json_columns == [])
+        assert not any(
+            column.get("field", "").startswith("json_")
+            for column in page.log_grid.column_defs()
+        )
+
+
+def test_s5_bookmarks_delta_density_and_json_columns(tmp_path):
+    asyncio.run(_s5_bookmarks_columns_scenario(tmp_path / "app"))

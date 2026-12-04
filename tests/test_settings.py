@@ -12,6 +12,8 @@ import pytest
 
 from logview.services import settings as settings_mod
 from logview.services.settings import (
+    DEFAULT_DENSITY,
+    DENSITIES,
     DRAWER_MAX_HEIGHT,
     DRAWER_MIN_HEIGHT,
     DRAWER_TABS,
@@ -52,8 +54,10 @@ def test_missing_file_is_defaults_without_a_notice(store):
         state.drawer_height,
         state.drawer_tab,
         state.recent_files,
+        state.density,
+        state.show_delta,
         state.notice,
-    ) == ([], True, "desc", "", "system", 280, 260, "detail", [], "")
+    ) == ([], True, "desc", "", "system", 280, 260, "detail", [], "normal", False, "")
     assert not store.path.exists()  # reading never creates the file
 
 
@@ -68,6 +72,8 @@ def test_round_trip_all_fields(store):
     store.set_drawer_height(300)
     store.set_drawer_tab("sql")
     store.add_recent_file("C:/logs/two/a.log")
+    store.set_density("preview")
+    store.set_show_delta(True)
 
     state = SettingsStore(store.path.parent).load()  # a fresh object reads the disk
     assert state.recent_folders == ["C:/logs/two", "C:/logs/one"]
@@ -79,6 +85,8 @@ def test_round_trip_all_fields(store):
     assert state.drawer_height == 300
     assert state.drawer_tab == "sql"
     assert state.recent_files == ["C:/logs/two/a.log"]
+    assert state.density == "preview"
+    assert state.show_delta is True
     assert state.notice == ""
 
     data = json.loads(store.path.read_text(encoding="utf-8"))
@@ -94,6 +102,8 @@ def test_round_trip_all_fields(store):
         "sidebar_width",
         "drawer_height",
         "drawer_tab",
+        "density",
+        "show_delta",
     }
     assert "notice" not in data  # the notice is never stored
 
@@ -197,6 +207,25 @@ def test_drawer_tab_only_accepts_the_four_tabs(store):
     assert store.set_drawer_tab("Detail").drawer_tab == "sql"
 
 
+def test_density_and_show_delta_are_validated_and_kept(store):
+    assert store.load().density == DEFAULT_DENSITY == "normal"
+    assert store.load().show_delta is False
+
+    assert store.set_density("huge").density == "normal"
+    assert not store.path.exists()
+
+    for density in DENSITIES:
+        assert store.set_density(density).density == density
+        assert store.load().density == density
+
+    assert store.set_show_delta(True).show_delta is True
+    assert store.load().show_delta is True
+    assert store.set_show_delta(False).show_delta is False
+    assert store.set_show_delta(0).show_delta is False
+    assert store.set_show_delta("yes").show_delta is True
+    assert store.set_density(None).density == "preview"
+
+
 def test_a_v1_file_without_the_new_keys_loads_with_defaults(store):
     store.path.parent.mkdir(parents=True)
     store.path.write_text(
@@ -220,6 +249,8 @@ def test_a_v1_file_without_the_new_keys_loads_with_defaults(store):
     assert state.drawer_height == 260
     assert state.drawer_tab == "detail"
     assert state.recent_files == []
+    assert state.density == "normal"
+    assert state.show_delta is False
 
     store.set_theme("light")
     data = json.loads(store.path.read_text(encoding="utf-8"))

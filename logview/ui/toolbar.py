@@ -293,7 +293,106 @@ class TopToolbar:
                     .mark("order")
                 )
 
+                # S5: the compact column menu (Δt, fixed density, JSON pins)
+                with ui.button("Cols").props(
+                    "dense flat no-caps size=sm icon-right=arrow_drop_down"
+                ).mark("columns-menu") as button:
+                    button.tooltip("Grid columns, elapsed time and density")
+                    with ui.menu() as menu:
+                        self.columns_menu = menu
+                        self.delta_switch = (
+                            ui.switch(
+                                "Δt (Elapsed time)",
+                                value=bool(getattr(page, "show_delta", False)),
+                                on_change=page.delta_switch_changed,
+                            )
+                            .props("dense")
+                            .mark("toggle-delta")
+                        )
+                        ui.label("Density").classes(
+                            "text-xs lv-muted px-2"
+                        )
+                        self.density_select = (
+                            ui.toggle(
+                                {
+                                    "compact": "Compact",
+                                    "normal": "Normal",
+                                    "preview": "Wrap Preview",
+                                },
+                                value=page.settings_state.density,
+                                on_change=page.density_changed,
+                            )
+                            .props("dense no-caps")
+                            .mark("density-select")
+                        )
+                        ui.separator()
+                        ui.label("Pinned JSON columns").classes(
+                            "text-xs lv-muted uppercase tracking-wide px-2"
+                        )
+                        self.columns_body = ui.column().classes("w-full gap-0")
+                        ui.button(
+                            "Reset columns",
+                            on_click=page.reset_json_columns,
+                        ).props("dense flat no-caps size=sm").mark(
+                            "columns-reset"
+                        )
+                    self.render_columns()
+
+
     # ---- small view helpers -------------------------------------------------
+
+    @staticmethod
+    def _safe_key(key):
+        return "".join(
+            char if char.isalnum() else "_" for char in str(key)
+        )[:48] or "field"
+
+    def render_columns(self):
+        """List the promoted JSON columns with an unpin button each."""
+        body = getattr(self, "columns_body", None)
+
+        if body is None or body.is_deleted:
+            return
+
+        body.clear()
+        columns = list(getattr(self.page, "json_columns", []) or [])
+
+        with body:
+            if not columns:
+                ui.label("No pinned JSON columns.").classes(
+                    "text-xs lv-muted px-2"
+                )
+                return
+
+            for key in columns:
+                with ui.row().classes(
+                    "w-full items-center no-wrap gap-1 px-2"
+                ):
+                    ui.label(key).classes("text-xs grow truncate")
+                    ui.button(
+                        "×",
+                        on_click=lambda value=key: self.page.toggle_json_column(
+                            value
+                        ),
+                    ).props("flat dense no-caps size=sm").mark(
+                        f"unpin-json-{self._safe_key(key)}"
+                    ).tooltip(f"Unpin {key}")
+
+    def sync_columns(self):
+        """Show the page's Δt / density / JSON state in the menu."""
+        page = self.page
+        page._columns_guard = True
+
+        try:
+            if getattr(self, "delta_switch", None) is not None:
+                self.delta_switch.set_value(bool(page.show_delta))
+
+            if getattr(self, "density_select", None) is not None:
+                self.density_select.set_value(page.settings_state.density)
+        finally:
+            page._columns_guard = False
+
+        self.render_columns()
 
     def sync_workspace_button(self):
         """Show the active Workspace's name on the Workspace button."""

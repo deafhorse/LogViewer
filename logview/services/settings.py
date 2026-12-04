@@ -15,7 +15,9 @@ recently and a few simple screen preferences.  Layout::
      "theme": "system",                  # or "light" / "dark"
      "sidebar_width": 280,               # 180..520 pixels
      "drawer_height": 260,               # 140..600 pixels
-     "drawer_tab": "detail"}             # detail / chart / patterns / sql
+     "drawer_tab": "detail",             # detail / chart / patterns / sql
+     "density": "normal",                # compact / normal / preview
+     "show_delta": false}                # merged-view Δt column
 
 Rules (the same ones as ``saved_filters.py``)
 ---------------------------------------------
@@ -75,6 +77,11 @@ SORT_ORDERS = ("desc", "asc")
 THEMES = ("system", "light", "dark")
 """The colour modes of the shell (system follows the desktop setting)."""
 
+DENSITIES = ("compact", "normal", "preview")
+"""The three fixed grid row heights (24 / 30 / 62 px)."""
+
+DEFAULT_DENSITY = "normal"
+
 SIDEBAR_MIN_WIDTH = 180
 SIDEBAR_MAX_WIDTH = 520
 DEFAULT_SIDEBAR_WIDTH = 280
@@ -103,6 +110,8 @@ _KNOWN_KEYS = (
     "drawer_height",
     "drawer_tab",
     "recent_files",
+    "density",
+    "show_delta",
 )
 
 
@@ -119,6 +128,8 @@ class SettingsState:
     drawer_height: int = DEFAULT_DRAWER_HEIGHT
     drawer_tab: str = DEFAULT_DRAWER_TAB
     recent_files: list = field(default_factory=list)  # [str], newest first
+    density: str = DEFAULT_DENSITY  # compact / normal / preview
+    show_delta: bool = False  # merged-view Δt column
     notice: str = ""  # plain-language warning; never stored in the file
 
 
@@ -201,6 +212,8 @@ def _copy(state):
         drawer_height=state.drawer_height,
         drawer_tab=state.drawer_tab,
         recent_files=list(state.recent_files),
+        density=state.density,
+        show_delta=state.show_delta,
         notice=state.notice,
     )
 
@@ -307,6 +320,16 @@ class SettingsStore:
         if drawer_tab not in DRAWER_TABS:
             drawer_tab = DEFAULT_DRAWER_TAB
 
+        density = data.get("density")
+
+        if density not in DENSITIES:
+            density = DEFAULT_DENSITY
+
+        show_delta = data.get("show_delta")
+
+        if not isinstance(show_delta, bool):
+            show_delta = False
+
         extras = {k: v for k, v in data.items() if k not in _KNOWN_KEYS}
 
         return _Read(
@@ -330,6 +353,8 @@ class SettingsStore:
                 ),
                 drawer_tab=drawer_tab,
                 recent_files=clean_recent(data.get("recent_files"), MAX_RECENT_FILES),
+                density=density,
+                show_delta=show_delta,
             ),
             "ok",
             extras,
@@ -450,6 +475,31 @@ class SettingsStore:
 
         return self._change(change)
 
+    def set_density(self, density):
+        """Store ``"compact"``, ``"normal"`` or ``"preview"``."""
+        if density not in DENSITIES:
+            return self.load()
+
+        def change(state):
+            if state.density == density:
+                return False
+
+            state.density = density
+
+        return self._change(change)
+
+    def set_show_delta(self, enabled):
+        """Store whether the merged-view Δt column is shown."""
+        enabled = bool(enabled)
+
+        def change(state):
+            if state.show_delta == enabled:
+                return False
+
+            state.show_delta = enabled
+
+        return self._change(change)
+
     def set_sidebar_visible(self, visible):
         """Store whether the sidebar is open.  Returns the state."""
         visible = bool(visible)
@@ -522,6 +572,8 @@ class SettingsStore:
         data["drawer_height"] = state.drawer_height
         data["drawer_tab"] = state.drawer_tab
         data["recent_files"] = list(state.recent_files)
+        data["density"] = state.density
+        data["show_delta"] = state.show_delta
         temp = None
 
         try:
