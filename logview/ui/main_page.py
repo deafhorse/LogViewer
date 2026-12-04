@@ -59,6 +59,7 @@ from logview.ui.log_grid import LogGrid
 from logview.ui.palette import CommandPalette
 from logview.ui.saved_panel import SavedFiltersPanel
 from logview.ui.sidebar import RAIL_WIDTH, Sidebar
+from logview.ui.sql_panel import SqlPanel
 from logview.ui.theme import ThemeController
 from logview.ui.toolbar import TopToolbar
 from logview.ui.welcome import WelcomeScreen
@@ -146,6 +147,7 @@ class MainPage:
         self.log_grid = LogGrid(session, COLUMNS)
         self.cell_menu = CellMenu(self)
         self.export_dialog = ExportDialog(self)
+        self.sql_panel = None  # built with the inspector drawer
         self.log_grid.context_handler = self.open_cell_menu
         # the click-built part of the filter (chips, time range, right click)
         self.level_chips = filter_logic.ChipSet()
@@ -308,6 +310,12 @@ class MainPage:
                         # zone 4: resizable inspector drawer (hidden at start)
                         self.bottom_drawer = BottomDrawer(self)
                         self.bottom_drawer.build()
+                        # the SQL console fills its tab (the placeholder goes)
+                        self.sql_panel = SqlPanel(self)
+                        self.bottom_drawer.panel("sql").clear()
+
+                        with self.bottom_drawer.panel("sql"):
+                            self.sql_panel.build()
 
             self.build_status_bar()
 
@@ -1716,6 +1724,87 @@ class MainPage:
 
         self.log_grid.jump_to(result.index, result.target)
         self.set_note(f"Jumped to {result.target}.")
+
+    async def jump_to_row_id(self, row_id):
+        """Move the grid to one known log entry (the SQL console's jump).
+
+        Returns True when the grid was moved.  A row that no longer exists,
+        has no time, or is hidden by the active filter gives a plain note and
+        no jump.  The position and the visibility check are read with the
+        grid's own filter and order, so "position N" means the same row the
+        grid would show there.
+        """
+        try:
+            row_id = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            self.set_note("That log entry id is not valid.", error=True)
+            return False
+
+        grid = self.log_grid
+        key = grid.key
+        row = await run.io_bound(self.session.row_by_id, row_id)
+
+        if row is None:
+            self.set_note(
+                f"Log entry {row_id:,} is not in the loaded rows any more.",
+                error=True,
+            )
+            return False
+
+        stamp = row.get("time")
+
+        if not isinstance(stamp, str) or not stamp:
+            self.set_note(
+                f"Log entry {row_id:,} has no time to jump to.", error=True
+            )
+            return False
+
+        result = await run.io_bound(
+            self.session.position_of_row,
+            grid.filter,
+            grid.order,
+            stamp,
+            row_id,
+            grid.context,
+        )
+
+        if key != grid.key:
+            return False  # the filter or order changed meanwhile
+
+        if not result.ok:
+            self.set_note(result.error, error=True)
+            return False
+
+        # position_of_row counts the rows before a row even when the active
+        # filter hides it; read the row at that position to be sure.
+        page = await run.io_bound(
+            self.session.search,
+            grid.filter,
+            result.index,
+            1,
+            grid.order,
+            grid.context,
+        )
+
+        if key != grid.key:
+            return False
+
+        if not page.ok:
+            self.set_note(page.error, error=True)
+            return False
+
+        if not page.rows or page.rows[0].get("id") != row_id:
+            self.set_note(
+                f"Log entry {row_id:,} is hidden by the active filter. "
+                "Change or clear the filter to see it in the grid.",
+                error=True,
+            )
+            return False
+
+        grid.jump_to(result.index, stamp)
+        grid.flash_row(row_id)
+        self.set_note(f"Jumped to log entry {row_id:,}.")
+        return True
 
     async def dialog_start_folder(self):
         """Where a native picker or the in-app dialog starts: the folder of
