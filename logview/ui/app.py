@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Starting the app: one LogSession, one web server on this PC only.
 
-``python -m logview [--port 8080] [--browser] [--no-browser]``.  By default the
+``python -m logview [--port 8080] [--browser] [--no-browser] [--data-dir DIR]``.  By default the
 app opens in its own desktop window (NiceGUI native mode, pywebview).
 ``--browser`` opens it in a browser tab instead, as before.  The server listens
 on 127.0.0.1 only, so nothing outside this computer can reach it.  NiceGUI has
@@ -158,11 +158,40 @@ def window_mode_available():
     return webview2_runtime_installed()
 
 
+def _data_dir_from_argv(argv=None):
+    """The ``--data-dir`` value before argparse runs (for the log redirect).
+
+    A windowed .exe has no stdout/stderr, and argparse would crash while
+    reporting a bad argument if the streams were not sent to a file first.
+    """
+    items = list(sys.argv[1:] if argv is None else argv)
+
+    for index, item in enumerate(items):
+        if item == "--data-dir" and index + 1 < len(items):
+            return items[index + 1]
+
+        if item.startswith("--data-dir="):
+            return item.split("=", 1)[1]
+
+    return None
+
+
 def parse_args(argv=None):
-    """Command line: ``--port`` (1-65535), ``--browser`` and ``--no-browser``."""
+    """Command line: ``--port`` (1-65535), ``--browser``, ``--no-browser``,
+    ``--data-dir`` (application data folder; ``LOGVIEW_DATA_DIR`` does the
+    same from the environment)."""
     parser = argparse.ArgumentParser(
         prog="python -m logview",
         description="Log viewer: a desktop window (or a browser tab with --browser).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help=(
+            "folder for the database, workspace and settings "
+            "(default: the LOGVIEW_DATA_DIR variable, else "
+            "~/.local/share/logp)"
+        ),
     )
     parser.add_argument(
         "--port",
@@ -194,10 +223,18 @@ def parse_args(argv=None):
 def main(argv=None):
     """Run the app.  Returns the exit code (0 fine, 1 could not start)."""
     # First of all: a windowed .exe has no console, and argparse, NiceGUI and
-    # our own messages all write to stdout/stderr.
-    redirect_streams_without_console(paths.default_app_dir() / APP_LOG_NAME)
+    # our own messages all write to stdout/stderr.  The data folder is read
+    # from the arguments without argparse so even a bad argument is logged.
+    early_data_dir = _data_dir_from_argv(argv)
+    early_dir = Path(early_data_dir).expanduser() if early_data_dir else None
+    redirect_streams_without_console(
+        (early_dir if early_dir is not None else paths.default_app_dir())
+        / APP_LOG_NAME
+    )
 
     args = parse_args(argv)
+    app_dir = Path(args.data_dir).expanduser() if args.data_dir else None
+
     use_window = not args.browser
 
     if use_window and not window_mode_available():
@@ -216,7 +253,7 @@ def main(argv=None):
     hub = EventHub()
 
     try:
-        session = LogSession.for_app(**hub.callbacks())
+        session = LogSession.for_app(app_dir=app_dir, **hub.callbacks())
     except AlreadyRunningError as exc:
         report_startup_error(str(exc))
         return 1

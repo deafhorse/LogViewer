@@ -22,8 +22,8 @@ RAIL_ITEMS = (
 )
 
 VIEW_PANELS = {
-    "sources": ("open-files", "saved-filters"),
-    "filters": ("saved-filters",),
+    "sources": ("open-files", "lenses", "saved-filters"),
+    "filters": ("lenses", "saved-filters"),
     "bookmarks": ("bookmarks",),
     "highlights": ("highlights",),
 }
@@ -83,6 +83,11 @@ class Sidebar:
                     self.missing_row = (
                         ui.column().classes("w-full gap-1").mark("missing-files")
                     )
+
+                self.lenses_panel = self.add_panel("lenses", "Pinned Lenses")
+
+                with self.lenses_panel:
+                    self.page.lenses_panel.build(self.lenses_panel)
 
                 self.saved_filters_panel = self.add_panel(
                     "saved-filters", "Saved Filters"

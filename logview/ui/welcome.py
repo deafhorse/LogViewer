@@ -12,6 +12,9 @@ from pathlib import Path
 
 from nicegui import ui
 
+from logview.services.workspaces import format_bytes
+from logview.ui import filter_logic
+
 
 class WelcomeScreen:
     """One welcome view per page (built once, hidden while rows are open)."""
@@ -20,6 +23,7 @@ class WelcomeScreen:
         self.page = page
         self.container = None
         self.recents_box = None
+        self.workspaces_box = None
         self.path_input = None
 
     def build(self):
@@ -83,11 +87,17 @@ class WelcomeScreen:
                 .classes("w-full max-w-3xl gap-2")
                 .mark("welcome-recents")
             )
+
+            self.workspaces_box = (
+                ui.column()
+                .classes("w-full max-w-3xl gap-1")
+                .mark("welcome-workspaces")
+            )
             self.render()
 
             ui.label(
-                "Named Workspaces — coming next (S2)"
-            ).classes("text-sm lv-muted")
+                "Named Workspaces keep their own files, filters and Log Store."
+            ).classes("text-xs lv-muted")
 
             ui.label(
                 "Ctrl+K Command Palette · / Filter · Ctrl+B Sidebar · "
@@ -122,6 +132,74 @@ class WelcomeScreen:
                     "welcome-recent-folder",
                     self.open_recent_folder,
                 )
+
+        self.render_workspaces()
+
+    def render_workspaces(self):
+        """Draw the Saved Workspaces cards (Open / Rename / Delete)."""
+        if self.workspaces_box is None or self.workspaces_box.is_deleted:
+            return
+
+        self.workspaces_box.clear()
+        summaries = list(getattr(self.page, "named_list", []) or [])
+
+        with self.workspaces_box:
+            ui.label("Saved Workspaces").classes("text-sm font-medium")
+
+            if not summaries:
+                ui.label(
+                    "No saved Workspaces yet - open some logs, then use "
+                    "Workspace > Save Workspace As..."
+                ).classes("text-xs lv-muted")
+                return
+
+            for summary in summaries:
+                safe = filter_logic.marker_name(summary.id)
+
+                with ui.card().classes(
+                    "w-full gap-1 p-2 lv-panel"
+                ).mark(f"workspace-card-{safe}"):
+                    with ui.row().classes(
+                        "w-full items-center no-wrap gap-2"
+                    ):
+                        with ui.column().classes("grow gap-0"):
+                            ui.label(summary.name).classes("text-sm font-medium")
+                            files = (
+                                f"{summary.source_count:,} file"
+                                if summary.source_count == 1
+                                else f"{summary.source_count:,} files"
+                            )
+                            ui.label(
+                                f"{files} · {format_bytes(summary.db_bytes)}"
+                            ).classes("text-xs lv-muted")
+
+                        (
+                            ui.button(
+                                "Open",
+                                on_click=lambda _event, value=summary.id:
+                                self.page.open_named_workspace(value),
+                            )
+                            .props("dense no-caps size=sm")
+                            .mark(f"workspace-open-{safe}")
+                        )
+                        (
+                            ui.button(
+                                "Rename",
+                                on_click=lambda _event, value=summary.id:
+                                self.page.rename_named_workspace(value),
+                            )
+                            .props("flat dense no-caps size=sm")
+                            .mark(f"workspace-rename-{safe}")
+                        )
+                        (
+                            ui.button(
+                                "Delete",
+                                on_click=lambda _event, value=summary.id:
+                                self.page.delete_named_workspace(value),
+                            )
+                            .props("flat dense no-caps size=sm color=negative")
+                            .mark(f"workspace-delete-{safe}")
+                        )
 
     def _card(self, title, paths, marker, on_click):
         with ui.card().classes(

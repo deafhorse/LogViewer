@@ -64,6 +64,8 @@ def test_limit_entries():
 
 
 def test_grid_rows_keeps_only_grid_fields():
+    from logview.core import colors
+
     row = {
         "id": 7,
         "time": "t",
@@ -73,7 +75,10 @@ def test_grid_rows_keeps_only_grid_fields():
         "message": "m",
     }
     assert logic.grid_rows([row]) == [
-        {"id": 7, "time": "t", "level": "INFO", "file": "a.log", "message": "m"}
+        {
+            "id": 7, "time": "t", "level": "INFO", "file": "a.log",
+            "message": "m", "file_color": colors.file_color("/full/a.log"),
+        }
     ]
 
 
@@ -304,17 +309,48 @@ def test_message_summary_caps_long_text():
 
 
 def test_grid_rows_with_a_line_number_cuts_multi_line_messages():
+    from logview.core import colors
+
     base = {"id": 1, "time": "t", "level": "ERROR", "file": "a.log", "source": "/a.log"}
     plain = dict(base, message="one", line=4, extra=None)
     joined = dict(base, id=2, message="head\nmore\nmore", line=9, extra='{"a":1}')
+    color = colors.file_color("/a.log")
 
     assert logic.grid_rows([plain, joined]) == [
-        {"id": 1, "time": "t", "level": "ERROR", "file": "a.log", "message": "one", "line": 4},
+        {
+            "id": 1, "time": "t", "level": "ERROR", "file": "a.log",
+            "message": "one", "file_color": color, "line": 4,
+        },
         {
             "id": 2, "time": "t", "level": "ERROR", "file": "a.log",
-            "message": "head (+2 lines)", "line": 9, "tip": "head\nmore\nmore",
+            "message": "head (+2 lines)", "file_color": color, "line": 9,
+            "tip": "head\nmore\nmore",
         },
     ]
+
+
+def test_grid_rows_compute_a_validated_file_color_from_overrides():
+    from logview.core import colors
+
+    row = {
+        "id": 1,
+        "time": "t",
+        "level": "INFO",
+        "file": "a.log",
+        "source": "C:/logs/a.log",
+        "message": "m",
+    }
+
+    assert logic.grid_rows([row], {"C:/logs/a.log": "#7C3AED"})[0]["file_color"] == (
+        "#7C3AED"
+    )
+    # an invalid override never reaches the style
+    assert logic.grid_rows([row], {"C:/logs/a.log": "red;)"})[0]["file_color"] in (
+        colors.FILE_COLOR_PALETTE
+    )
+    # a row without a source keeps no colour key (old callers unchanged)
+    plain = {key: value for key, value in row.items() if key != "source"}
+    assert "file_color" not in logic.grid_rows([plain])[0]
 
 
 def test_grid_rows_without_a_line_key_keep_the_whole_message():

@@ -25,7 +25,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from logview.core import levels, paths
+from logview.core import colors, levels, paths
 from logview.core.filter import (
     FIELDS,
     AppFilterEngine,
@@ -437,7 +437,29 @@ class LogSession:
         self._workspace_lock = threading.Lock()
         self._workspace_stamp = 0  # newest state that was handed to save_workspace
         self.workspace = WorkspaceStore(self.app_dir) if records else None
-        self.workspace_state = WorkspaceState()
+
+        # The active Workspace is read before the database is opened: a named
+        # Workspace (``workspace_id``) keeps its rows in its own ``<id>.db``,
+        # so a restart resumes the right Log Store.
+        self.workspace_state = (
+            self.workspace.load() if self.workspace is not None else WorkspaceState()
+        )
+
+        if (
+            records
+            and name == paths.LOGVIEW_DB_NAME
+            and not fresh_db
+            and self.workspace_state.workspace_id
+        ):
+            named_db = (
+                paths.workspaces_dir(self.app_dir)
+                / f"{self.workspace_state.workspace_id}.db"
+            )
+
+            if named_db.is_file():
+                db_path = named_db
+
+        self.db_path = db_path
 
         try:
             if fresh_db:
@@ -485,9 +507,6 @@ class LogSession:
                 records=records,
                 **callbacks,
             )
-
-            if self.workspace is not None:
-                self.workspace_state = self.workspace.load()
 
             self._restore_known_sources()
         except BaseException:
@@ -830,6 +849,143 @@ class LogSession:
 
             return self.workspace_state
 
+    def set_workspace_extras(
+        self, *, file_colors=None, lenses=None, name=None, workspace_id=None
+    ):
+        """Update the per-file colours / lenses / name of the active state.
+
+        The grid reads the colours from this state, so a colour change shows
+        on the next block even before the background save has finished.
+        """
+        with self._workspace_lock:
+            if file_colors is not None:
+                self.workspace_state.file_colors = dict(file_colors)
+
+            if lenses is not None:
+                self.workspace_state.lenses = [dict(lens) for lens in lenses]
+
+            if name is not None:
+                self.workspace_state.name = str(name)
+
+            if workspace_id is not None:
+                self.workspace_state.workspace_id = str(workspace_id)
+
+    def backup_log_store(self, dest_path):
+        """Write a consistent copy of the active Log Store to ``dest_path``.
+
+        SQLite's backup API reads the database (including rows still in the
+        WAL file) under the writer lock, so the app keeps loading and the copy
+        is never half-written.  Raises only the usual file errors; the caller
+        (``NamedWorkspaceStore``) turns them into a plain message.
+        """
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        with self.db.lock:
+            target = sqlite3.connect(str(dest))
+
+            try:
+                self.db.db.backup(target)
+                target.commit()
+            finally:
+                target.close()
+
+    def switch_log_store(self, db_path, state=None):
+        """Make another Log Store the active one (a saved Named Workspace).
+
+        Running loads and the full-text index build are stopped first, the old
+        database connections are closed, and a fresh ``Database`` (fast mode,
+        records columns, its own read / count / facet connections) is opened.
+        The loader's source list, parser map, tail positions and "seen" set
+        are rebuilt from the Workspace state, and the context caches are
+        cleared.  The new state is written to ``workspace.json`` so a restart
+        resumes the same Named Workspace and its own database.
+
+        Returns True on success, False when the new database could not be
+        opened (the old one then stays active).  Safe to call through
+        ``run.io_bound``; never called concurrently by the page.
+        """
+        new_path = Path(db_path)
+
+        # Stop the loader at its next chunk and let the tail/index threads go.
+        self.ingest.cancel_load()
+        self.ingest.wait_idle()
+        self.ingest.cancel_event.set()
+        self.ingest.wait_idle()
+
+        try:
+            new_db = Database(new_path, fast=True, records=True)
+        except (sqlite3.Error, OSError):
+            # The old database was not touched: make the loader usable again.
+            self.ingest.cancel_event = threading.Event()
+            self.ingest._load_cancel = threading.Event()
+            return False
+
+        old_db = self.db
+        self.db = new_db
+        self.ingest.db = new_db
+        self.db_path = new_path
+        self.ingest.cancel_event = threading.Event()
+        self.ingest._load_cancel = threading.Event()
+
+        try:
+            old_db.close()
+        except (sqlite3.Error, OSError):
+            pass
+
+        self._invalidate_context_caches()
+
+        with self._workspace_lock:
+            if state is not None:
+                self.workspace_state = state
+
+            self._workspace_stamp = time.monotonic_ns()
+
+            if self.workspace is not None:
+                self.workspace_state = self.workspace.save(self.workspace_state)
+
+            sources = list(self.workspace_state.sources)
+
+        paths_list = [entry.path for entry in sources]
+
+        with self.ingest._state:
+            self.ingest.sources[:] = paths_list
+            self.ingest.parsers.clear()
+            self.ingest.positions.clear()
+            self.ingest.line_counts.clear()
+            self.ingest._pending.clear()
+            self.ingest._loaded_lines.clear()
+            self.ingest._cut.clear()
+
+            for entry in sources:
+                self.ingest.parsers[entry.path] = entry.parser
+
+                if entry.size is not None:
+                    self.ingest.positions[entry.path] = entry.size
+
+            self.ingest._seen = set(paths_list)
+
+        if self.db.records:
+            try:
+                _, found = self.db.read_query(
+                    "SELECT source, MAX(line) FROM logs "
+                    "WHERE line IS NOT NULL GROUP BY source"
+                )
+            except sqlite3.Error:
+                found = []
+
+            with self.ingest._state:
+                self.ingest.line_counts.update(
+                    {
+                        str(source): int(number or 0)
+                        for source, number in found
+                        if source is not None
+                    }
+                )
+
+        self._notify_refresh()
+        return True
+
     def clear(self):
         """Start a new Workspace: empty the Log Store and the Workspace file.
 
@@ -952,14 +1108,23 @@ class LogSession:
         return answer
 
     def _row_item(self, row):
+        source = row["source"]
+        overrides = getattr(self.workspace_state, "file_colors", None)
         item = {
             "id": row["id"],
             "time": row["timestamp"],
             "level": row["level"],
-            "file": _file_name(row["source"]),
-            "source": row["source"],
+            "file": _file_name(source),
+            "source": source,
             "message": row["message"],
         }
+
+        # The colour tag belongs to the app's grid; a plain session keeps the
+        # exact row shape of logp.py (the reference the dual-run tests compare).
+        if self.db.records and isinstance(source, str) and source:
+            item["file_color"] = colors.file_color(
+                source, overrides if isinstance(overrides, dict) else None
+            )
 
         if self.db.records:
             item["line"] = row["line"]

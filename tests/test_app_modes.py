@@ -30,10 +30,15 @@ def fake_start(monkeypatch):
     """Replace everything that would start a server; record what ui.run gets."""
     runs = []
     port_checks = []
+    app_dirs = []
     session = FakeSession()
 
+    def for_app(app_dir=None, **kwargs):
+        app_dirs.append(app_dir)
+        return session
+
     monkeypatch.setattr(app_mod.ui, "run", lambda **kwargs: runs.append(kwargs))
-    monkeypatch.setattr(app_mod.LogSession, "for_app", lambda **kwargs: session)
+    monkeypatch.setattr(app_mod.LogSession, "for_app", for_app)
     monkeypatch.setattr(app_mod, "register_pages", lambda *args: None)
     monkeypatch.setattr(
         app_mod, "app", SimpleNamespace(on_shutdown=lambda handler: None)
@@ -45,7 +50,9 @@ def fake_start(monkeypatch):
 
     monkeypatch.setattr(logic, "port_is_free", port_is_free)
 
-    return SimpleNamespace(runs=runs, port_checks=port_checks, session=session)
+    return SimpleNamespace(
+        runs=runs, port_checks=port_checks, app_dirs=app_dirs, session=session
+    )
 
 
 # ---- parse_args ------------------------------------------------------------
@@ -57,6 +64,20 @@ def test_parse_args_defaults_to_window_mode_and_no_port():
     assert args.browser is False
     assert args.port is None
     assert args.no_browser is False
+    assert args.data_dir is None
+
+
+def test_parse_args_accepts_a_data_dir():
+    args = app_mod.parse_args(["--data-dir", "D:/logview data"])
+
+    assert args.data_dir == "D:/logview data"
+
+
+def test_data_dir_is_found_before_argparse_for_the_log_redirect():
+    assert app_mod._data_dir_from_argv(["--data-dir", "D:/logs"]) == "D:/logs"
+    assert app_mod._data_dir_from_argv(["--data-dir=D:/logs"]) == "D:/logs"
+    assert app_mod._data_dir_from_argv(["--browser"]) is None
+    assert app_mod._data_dir_from_argv([]) is None
 
 
 def test_parse_args_browser_flag():
@@ -89,6 +110,23 @@ def test_window_mode_calls_ui_run_with_native_window(monkeypatch, fake_start):
     assert kwargs["reload"] is False
     assert fake_start.port_checks == []  # NiceGUI picks the port itself
     assert fake_start.session.closed is True
+
+
+def test_data_dir_is_passed_to_the_session(monkeypatch, fake_start, tmp_path):
+    monkeypatch.setattr(app_mod, "window_mode_available", lambda: True)
+    data_dir = tmp_path / "portable-data"
+
+    assert app_mod.main(["--data-dir", str(data_dir)]) == 0
+
+    assert fake_start.app_dirs == [data_dir]
+
+
+def test_without_data_dir_the_session_gets_none(monkeypatch, fake_start):
+    monkeypatch.setattr(app_mod, "window_mode_available", lambda: True)
+
+    assert app_mod.main([]) == 0
+
+    assert fake_start.app_dirs == [None]
 
 
 def test_window_mode_with_an_explicit_port_checks_it(monkeypatch, fake_start):

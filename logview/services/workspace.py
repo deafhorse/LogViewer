@@ -55,7 +55,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from logview.core import paths
+from logview.core import colors, paths
 from logview.services.ingest import DEFAULT_PARSER
 
 SCHEMA_VERSION = 1
@@ -72,6 +72,16 @@ MAX_PATH = 32767
 MAX_EXTRAS = 100
 MAX_CHIP_ITEMS = 1000
 MAX_SAVED = 1000
+MAX_NAME = 80
+"""Longest Workspace or lens name the screen stores."""
+MAX_LENSES = 8
+"""Pinned Investigation Lenses per Workspace."""
+MAX_COLUMNS = 64
+"""Column layout entries kept per Workspace."""
+MAX_COLUMN_WIDTH = 2000
+"""Largest stored grid column width in pixels."""
+MAX_WORKSPACE_ID = 64
+"""Longest named-Workspace id (a safe file name part)."""
 
 CONTEXT_CHOICES = (0, 2, 5, 10)
 """The context sizes the screen offers."""
@@ -84,6 +94,8 @@ CHIP_MODES = ("hide", "only")
 
 _KNOWN_KEYS = (
     "version",
+    "name",
+    "workspace_id",
     "sources",
     "filter_text",
     "from_time",
@@ -95,6 +107,9 @@ _KNOWN_KEYS = (
     "saved_mode",
     "context",
     "order",
+    "lenses",
+    "file_colors",
+    "column_state",
 )
 
 _LOCKS = {}
@@ -145,6 +160,12 @@ class WorkspaceState:
     context: int = 0
     order: str = "desc"
     notice: str = ""  # shown to the user; never written to the file
+    # S2 additions, kept after ``notice`` so an old positional call still works
+    name: str = ""  # "" = the default unnamed active Workspace
+    workspace_id: str = ""  # "" = logview.db; else a named Workspace id
+    lenses: list = field(default_factory=list)  # pinned filters (max MAX_LENSES)
+    file_colors: dict = field(default_factory=dict)  # source -> "#rrggbb"
+    column_state: list = field(default_factory=list)  # column layout dicts
 
 
 def snapshot_source(path, parser=DEFAULT_PARSER):
@@ -433,12 +454,121 @@ def _clean_extras(value):
     return extras
 
 
+def _clean_name(value):
+    """A Workspace / lens name: one line, at most ``MAX_NAME`` characters."""
+    return " ".join(_text(value, MAX_NAME).split())
+
+
+def _clean_workspace_id(value):
+    """A named-Workspace id that is safe as a file name part, or ""."""
+    text = _text(value, MAX_WORKSPACE_ID).strip()
+
+    if not text or not re.fullmatch(r"[0-9A-Za-z_-]+", text):
+        return ""
+
+    return text
+
+
+def _clean_lenses(value):
+    """``[{id, name, filter_text}]`` with unique ids, at most ``MAX_LENSES``."""
+    lenses = []
+    seen = set()
+
+    for entry in value if isinstance(value, list) else []:
+        if not isinstance(entry, dict):
+            continue
+
+        filter_text = _text(entry.get("filter_text"))
+
+        if not filter_text.strip():
+            continue
+
+        lens_id = _clean_workspace_id(entry.get("id"))
+
+        if not lens_id or lens_id in seen:
+            number = len(lenses) + 1
+
+            while f"lens-{number}" in seen:
+                number += 1
+
+            lens_id = f"lens-{number}"
+
+        name = _clean_name(entry.get("name")) or _clean_name(filter_text)
+
+        if lens_id in seen:
+            continue
+
+        seen.add(lens_id)
+        lenses.append({"id": lens_id, "name": name, "filter_text": filter_text})
+
+        if len(lenses) >= MAX_LENSES:
+            break
+
+    return lenses
+
+
+def _clean_file_colors(value):
+    """``{source path: "#rrggbb"}`` within ``MAX_SOURCES`` entries."""
+    cleaned = {}
+
+    for source, color in value.items() if isinstance(value, dict) else ():
+        source = _text(source, MAX_PATH).strip()
+
+        if not source or source in cleaned or not colors.is_valid_hex_color(color):
+            continue
+
+        cleaned[source] = color.lower()
+
+        if len(cleaned) >= MAX_SOURCES:
+            break
+
+    return cleaned
+
+
+def _clean_column_state(value):
+    """Grid column layout dicts (``colId`` / ``width`` / ``hide`` / ``pinned``)."""
+    columns = []
+    seen = set()
+
+    for entry in value if isinstance(value, list) else []:
+        if not isinstance(entry, dict):
+            continue
+
+        col_id = _text(entry.get("colId"), MAX_NAME).strip()
+
+        if not col_id or col_id in seen:
+            continue
+
+        width = _positive_int(entry.get("width")) or 0
+        pinned = entry.get("pinned")
+
+        if pinned not in ("left", "right"):
+            pinned = ""
+
+        seen.add(col_id)
+        columns.append(
+            {
+                "colId": col_id,
+                "width": min(width, MAX_COLUMN_WIDTH),
+                "hide": entry.get("hide") is True,
+                "pinned": pinned,
+            }
+        )
+
+        if len(columns) >= MAX_COLUMNS:
+            break
+
+    return columns
+
+
 def _clean_state(state):
     """A copy of ``state`` with every value usable and inside the limits."""
     if not isinstance(state, WorkspaceState):
         state = WorkspaceState()
 
     return WorkspaceState(
+        name=_clean_name(state.name),
+        workspace_id=_clean_workspace_id(state.workspace_id),
         sources=_clean_sources(state.sources),
         filter_text=_text(state.filter_text),
         from_time=_text(state.from_time, MAX_TIME),
@@ -450,6 +580,9 @@ def _clean_state(state):
         saved_mode=state.saved_mode if state.saved_mode in ("all", "any") else "all",
         context=_clean_context(state.context),
         order=state.order if state.order in ORDERS else "desc",
+        lenses=_clean_lenses(state.lenses),
+        file_colors=_clean_file_colors(state.file_colors),
+        column_state=_clean_column_state(state.column_state),
     )
 
 
@@ -528,6 +661,8 @@ class WorkspaceStore:
             return _Read(WorkspaceState(notice=self._damaged_notice()), "damaged")
 
         state = WorkspaceState(
+            name=_clean_name(data.get("name")),
+            workspace_id=_clean_workspace_id(data.get("workspace_id")),
             sources=_clean_sources(data.get("sources", [])),
             filter_text=_text(data.get("filter_text")),
             from_time=_text(data.get("from_time"), MAX_TIME),
@@ -541,6 +676,9 @@ class WorkspaceStore:
             ),
             context=_clean_context(data.get("context")),
             order=data.get("order") if data.get("order") in ORDERS else "desc",
+            lenses=_clean_lenses(data.get("lenses")),
+            file_colors=_clean_file_colors(data.get("file_colors")),
+            column_state=_clean_column_state(data.get("column_state")),
         )
         try:
             extras = {
@@ -602,6 +740,8 @@ class WorkspaceStore:
         folder = self.path.parent
         data = dict(extras or {})
         data["version"] = SCHEMA_VERSION
+        data["name"] = state.name
+        data["workspace_id"] = state.workspace_id
         data["sources"] = [
             {
                 "path": source.path,
@@ -627,6 +767,16 @@ class WorkspaceStore:
         data["saved_mode"] = state.saved_mode
         data["context"] = state.context
         data["order"] = state.order
+        data["lenses"] = [
+            {
+                "id": lens["id"],
+                "name": lens["name"],
+                "filter_text": lens["filter_text"],
+            }
+            for lens in state.lenses
+        ]
+        data["file_colors"] = dict(state.file_colors)
+        data["column_state"] = [dict(column) for column in state.column_state]
         temp = None
 
         try:
