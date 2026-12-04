@@ -39,7 +39,7 @@ from logview.services.workspace import (
     STATUS_MISSING,
     WorkspaceState,
 )
-from logview.ui import chips, filter_logic, logic, native_dialog
+from logview.ui import chips, filter_logic, logic, native_dialog, window_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
 from logview.ui.export_dialog import ExportDialog
@@ -1263,7 +1263,11 @@ class MainPage:
     async def open_files_clicked(self, _event=None):
         """Native "Open Files..." - selected files load into this workspace."""
         start = await self.dialog_start_folder()
-        result = await run.io_bound(native_dialog.pick_files, start)
+
+        if window_dialog.is_available():
+            result = await window_dialog.pick_files(start)
+        else:
+            result = await run.io_bound(native_dialog.pick_files, start)
 
         if result.cancelled:
             return
@@ -1282,7 +1286,11 @@ class MainPage:
         """Native "Open Folder..." - the folder goes through the same checks
         as a typed path (drive refusal, the 2,000-file question, the cap)."""
         start = await self.dialog_start_folder()
-        result = await run.io_bound(native_dialog.pick_folder, start)
+
+        if window_dialog.is_available():
+            result = await window_dialog.pick_folder(start)
+        else:
+            result = await run.io_bound(native_dialog.pick_folder, start)
 
         if result.cancelled:
             return

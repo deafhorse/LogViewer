@@ -24,8 +24,22 @@ Plan (one commit per step):
   A windowed .exe has no console: start-up errors ("already running", "port in use", data
   folder) must show a Windows message box. Proof: build, start `dist\LogView\LogView.exe`,
   open a synthetic log, export, close, restart -> Workspace resumes.
-- Side task (no code): LogViewPlus licence check by a DeepSeek agent (read-only); decompiling
-  only after the user OKs it, ideas only, never code/strings/assets into this repo.
+  **6.1 DONE (2026-12-04):** reviewed by an independent agent; fixes: window dialog refuses
+  filter labels pywebview would reject (would hang NiceGUI), 600 s timeout -> in-app fallback,
+  Save As adds the default extension, call-site tests. Known limit: after a timeout NiceGUI's
+  native worker thread stays parked (no timeout in its `_request`). WebView2 missing = app ends
+  (not detected yet) -> handled in 6.2.
+- **6.1b Full NiceGUI (user 2026-12-04 "why not go full NiceGUI").** Retire the tkinter /
+  kdialog / zenity providers (they pop up behind the browser). Window mode: NiceGUI window
+  dialog (6.1). `--browser` mode: the in-app NiceGUI folder browser directly. `native_dialog.py`
+  keeps only `DialogResult` + shared helpers; architecture test: tkinter forbidden everywhere.
+  ADR-0004 amended (supersedes ADR-0002). Runs in parallel with 6.2 (separate worktrees).
+- Side task LogViewPlus: two licence checks (DeepSeek, read-only) agree `License.pdf` is a
+  joke document, not Clearcove's real EULA; DevExpress/Rebex never. **Not decompiled.** Only if
+  the user shows the installer's EULA allows it. Ideas from the shipped API doc (own words):
+  group similar messages with counts; IP-aware columns + subnet filter; time from file name /
+  file date when lines have none; pin/hide/reorder columns saved in the Workspace; one-click
+  summary of visible rows. -> candidates for Phase 5, not decided.
 
 **START HERE (2026-12-04, end of the overnight full-auto run): Spec #1 (`4b → 3.6 → 3.7 → 3.8b`)
 is COMPLETE and pushed to `deafhorse/LogViewer` on `main` (SHA-256 repo).** Working tree clean;

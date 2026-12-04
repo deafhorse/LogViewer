@@ -129,7 +129,8 @@ def test_listens_on_localhost_only():
 
 def test_parse_args():
     args = parse_args([])
-    assert args.port == 8080 and args.no_browser is False
+    # None: window mode picks a free port; browser mode uses 8080 in main()
+    assert args.port is None and args.no_browser is False
     args = parse_args(["--port", "9000", "--no-browser"])
     assert args.port == 9000 and args.no_browser is True
 

@@ -20,7 +20,7 @@ from pathlib import Path
 from nicegui import run, ui
 
 from logview.services import export as export_service
-from logview.ui import native_dialog
+from logview.ui import native_dialog, window_dialog
 
 FILE_TYPES = {
     "csv": (("CSV files", "*.csv"), ("All files", "*")),
@@ -142,13 +142,18 @@ class ExportDialog:
             filetypes = FILE_TYPES[format]
             name = default_name(format)
             start = await self.page.dialog_start_folder()
-            picked = await run.io_bound(
-                native_dialog.pick_save_path,
-                start,
-                name,
-                filetypes,
-                "Export Logs",
-            )
+            if window_dialog.is_available():
+                picked = await window_dialog.pick_save_path(
+                    start, name, filetypes, "Export Logs"
+                )
+            else:
+                picked = await run.io_bound(
+                    native_dialog.pick_save_path,
+                    start,
+                    name,
+                    filetypes,
+                    "Export Logs",
+                )
 
             if picked.cancelled:
                 self._close()  # the user changed their mind: no note, no file
