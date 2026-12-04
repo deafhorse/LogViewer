@@ -2307,3 +2307,101 @@ async def _splitter_debounce_scenario(app_dir):
 
 def test_splitter_resize_saves_are_debounced(tmp_path):
     asyncio.run(_splitter_debounce_scenario(tmp_path / "app"))
+
+
+# ---- S6: the interactive ECharts timeline ---------------------------------
+
+
+async def _timeline_panel_scenario(app_dir):
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        calls = []
+        lg._js = calls.append
+
+        session.db.insert(
+            [
+                (
+                    f"2026-12-02 10:00:0{i}.000",
+                    ("INFO", "ERROR", "WARNING")[i % 3],
+                    "a.log",
+                    f"message {i}",
+                )
+                for i in range(6)
+            ]
+        )
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "6 rows")
+
+        # opening the Timeline tab reads the timeline and shows the summary
+        user.find(marker="status-tab-chart").click()
+        assert await wait_for(lambda: page.bottom_drawer.visible is True)
+        assert page.bottom_drawer.tabs.value == "chart"
+        assert await wait_for(
+            lambda: "timed rows" in label_text(user, "chart-summary")
+        ), label_text(user, "chart-summary")
+        assert "1 s buckets" in label_text(user, "chart-summary")
+        assert visible(user, "chart-panel") is True
+
+        chart_element = next(iter(user.find(marker="timeline-chart").elements))
+        buckets = chart_element.options["xAxis"]["data"]
+        assert buckets == [f"2026-12-02 10:00:0{i}" for i in range(6)]
+        assert [series["name"] for series in chart_element.options["series"]] == [
+            "INFO",
+            "WARNING",
+            "ERROR",
+        ]
+
+        # a bar click jumps the grid to that bucket and pins it
+        calls.clear()
+        with user.client:
+            await page.chart_panel.handle_bar_click("2026-12-02 10:00:02")
+
+        assert any(call.startswith("jump(") for call in calls), calls
+        assert await wait_for(
+            lambda: "Jumped to 2026-12-02 10:00:02.999"
+            in label_text(user, "count")
+        ), label_text(user, "count")
+        assert (next(iter(user.find(marker="jump").elements)).value) == (
+            "2026-12-02 10:00:02"
+        )
+
+        # a brush range fills From / To and applies the filter
+        with user.client:
+            await page.chart_panel.handle_range_select(
+                "2026-12-02 10:00:01", "2026-12-02 10:00:03"
+            )
+
+        assert await wait_for(lambda: lg.filter != "")
+        assert 'time>="2026-12-02 10:00:01.000"' in lg.filter
+        assert 'time<="2026-12-02 10:00:03.999"' in lg.filter
+        assert next(iter(user.find(marker="from").elements)).value == (
+            "2026-12-02 10:00:01"
+        )
+        assert next(iter(user.find(marker="to").elements)).value == (
+            "2026-12-02 10:00:03"
+        )
+        assert await wait_for(
+            lambda: label_text(user, "rows-label") == "3 matching rows"
+        ), label_text(user, "rows-label")
+
+        # Reset time range clears both boxes and shows everything again
+        user.find(marker="chart-reset-zoom").click()
+        assert await wait_for(lambda: lg.filter == "")
+        assert (next(iter(user.find(marker="from").elements)).value or "") == ""
+        assert (next(iter(user.find(marker="to").elements)).value or "") == ""
+        assert await wait_for(lambda: label_text(user, "rows-label") == "6 rows")
+
+        # a theme switch redraws the chart with the dark text colour
+        page.theme.set_mode("dark")
+        assert await wait_for(
+            lambda: chart_element.options["yAxis"]["splitLine"]["lineStyle"][
+                "color"
+            ]
+            == "#2d3945"
+        ), chart_element.options["yAxis"]["splitLine"]["lineStyle"]["color"]
+
+
+def test_timeline_panel_click_brush_and_theme(tmp_path):
+    asyncio.run(_timeline_panel_scenario(tmp_path / "app"))

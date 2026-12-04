@@ -52,6 +52,7 @@ from logview.services.workspace import (
 from logview.ui import chips, filter_logic, logic, window_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
+from logview.ui.chart_panel import ChartPanel
 from logview.ui.commands import Command, CommandRegistry
 from logview.ui.export_dialog import ExportDialog
 from logview.ui.folder_browser import FolderBrowser
@@ -146,6 +147,7 @@ class MainPage:
         self.log_grid = LogGrid(session, COLUMNS)
         self.cell_menu = CellMenu(self)
         self.export_dialog = ExportDialog(self)
+        self.chart_panel = ChartPanel(self)
         self.log_grid.context_handler = self.open_cell_menu
         # the click-built part of the filter (chips, time range, right click)
         self.level_chips = filter_logic.ChipSet()
@@ -308,6 +310,9 @@ class MainPage:
                         # zone 4: resizable inspector drawer (hidden at start)
                         self.bottom_drawer = BottomDrawer(self)
                         self.bottom_drawer.build()
+                        self.chart_panel.build(
+                            self.bottom_drawer.panel("chart")
+                        )
 
             self.build_status_bar()
 
@@ -686,6 +691,7 @@ class MainPage:
             self._drawer_guard = False
 
         self.sync_drawer_button()
+        self.chart_panel.schedule_refresh()
 
     def drawer_resized(self, event):
         """The drawer splitter was released: remember the height."""
@@ -745,6 +751,9 @@ class MainPage:
             run.io_bound(self.settings.set_drawer_tab, name),
             name="save drawer tab",
         )
+
+        if name == "chart":
+            self.chart_panel.schedule_refresh()
 
     def sync_drawer_button(self):
         if self.drawer_button is not None and not self.drawer_button.is_deleted:
@@ -1181,6 +1190,7 @@ class MainPage:
                     run.io_bound(self.session.db.checkpoint),
                     name="checkpoint",
                 )
+                self.chart_panel.schedule_refresh()
             elif kind in ("sources_cleared", "dropped"):
                 # everything may have changed (or events were lost): start
                 # again from the top and re-read the count
@@ -1193,12 +1203,15 @@ class MainPage:
                     background_tasks.create(self.apply_filter(), name="apply filter")
 
                 self.schedule_workspace_save()
+                self.chart_panel.schedule_refresh()
             elif kind in ("refresh", "source_added"):
                 self._count_dirty = True
                 self._facets_dirty = True
 
                 if kind == "source_added":
                     self.schedule_workspace_save()
+
+                self.chart_panel.schedule_refresh()
 
         self.sync_cancel_button()
         self.sync_index_status()
@@ -1445,6 +1458,8 @@ class MainPage:
             self._count_dirty = True
             self.update_rows_label()
 
+        self.chart_panel.schedule_refresh()
+
         return True
 
     def saved_hint(self):
@@ -1688,6 +1703,21 @@ class MainPage:
     async def jump_clicked(self, _event=None):
         """Scroll to the row at a typed time (in the current filter/order)."""
         text = (self.jump_input.value or "").strip()
+
+        if not text:
+            self.set_note("Type a time to jump to, e.g. 10:30 or 2026-12-02 10:30:15.", error=True)
+            return
+
+        await self.jump_to_time_text(text)
+
+    async def jump_to_time_text(self, text):
+        """Scroll to the row at ``text`` in the current filter and order.
+
+        The same path as the Jump box; the Timeline calls it with a bucket
+        label (a date, a minute or a second), and the grid is pinned to that
+        time while rows arrive.
+        """
+        text = (text or "").strip()
 
         if not text:
             self.set_note("Type a time to jump to, e.g. 10:30 or 2026-12-02 10:30:15.", error=True)

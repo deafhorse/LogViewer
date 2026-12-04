@@ -189,6 +189,11 @@ class ThemeController:
         self.sync_button()
         self.apply_grid_theme()
 
+        chart = getattr(self.page, "chart_panel", None)
+
+        if chart is not None:
+            chart.schedule_refresh()
+
         if persist and changed:
             self.page.settings_state.theme = mode
             background_tasks.create(
