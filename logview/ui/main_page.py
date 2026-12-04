@@ -31,6 +31,7 @@ from pathlib import Path
 
 from nicegui import Client, background_tasks, run, ui
 
+from logview.core import colors, paths
 from logview.services import browse
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES, ORDERS
@@ -45,10 +46,12 @@ from logview.services.settings import (
     remember_path,
 )
 from logview.services.workspace import (
+    MAX_NAME,
     STATUS_CHANGED,
     STATUS_MISSING,
     WorkspaceState,
 )
+from logview.services.workspaces import NamedWorkspaceStore
 from logview.ui import chips, filter_logic, logic, window_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
@@ -56,6 +59,7 @@ from logview.ui.chart_panel import ChartPanel
 from logview.ui.commands import Command, CommandRegistry
 from logview.ui.export_dialog import ExportDialog
 from logview.ui.folder_browser import FolderBrowser
+from logview.ui.lenses import PinnedLensesPanel
 from logview.ui.log_grid import LogGrid
 from logview.ui.palette import CommandPalette
 from logview.ui.saved_panel import SavedFiltersPanel
@@ -104,7 +108,13 @@ COLUMNS = [
         "width": logic.LEVEL_COLUMN_WIDTH,
         ":cellStyle": logic.level_style_js(),
     },
-    {"headerName": "File", "field": "file", "width": 200},
+    {
+        "headerName": "File",
+        "field": "file",
+        "width": 200,
+        # a subtle 4 px colour tag; the value is a validated #rrggbb
+        ":cellStyle": logic.file_style_js(),
+    },
     {
         "headerName": "Line",
         "field": "line",
@@ -145,6 +155,19 @@ class MainPage:
         # by every tab and kept outside the workspace (Clear all leaves it)
         self.settings = SettingsStore(session.app_dir)
         self.settings_state = None  # read in build(), before the first view
+        # Named Workspaces (saved snapshots with their own Log Store)
+        self.named_workspaces = NamedWorkspaceStore(session.app_dir)
+        self.named_list = []  # [NamedWorkspaceSummary], newest first
+        state = getattr(session, "workspace_state", None)
+        self.workspace_name = getattr(state, "name", "") or ""
+        self.workspace_id = getattr(state, "workspace_id", "") or ""
+        self.file_colors = dict(getattr(state, "file_colors", {}) or {})
+        self.lenses = [dict(lens) for lens in getattr(state, "lenses", []) or []]
+        self.column_state = [
+            dict(column) for column in getattr(state, "column_state", []) or []
+        ]
+        self.lenses_panel = PinnedLensesPanel(self)
+        self._lens_after = 0.0  # throttles the live lens match counts
         self.log_grid = LogGrid(session, COLUMNS)
         self.cell_menu = CellMenu(self)
         self.export_dialog = ExportDialog(self)
@@ -376,6 +399,8 @@ class MainPage:
         self._facets_dirty = True  # chips for whatever is already loaded
         # read filters.json and show the resumed Workspace (off the page build)
         ui.timer(0.05, self.resume_workspace, once=True)
+        # the Saved Workspaces cards / menu (a small local index file)
+        ui.timer(0.05, self.reload_named_workspaces, once=True)
 
         if self.loading:  # a second tab opened while a load is running
             progress = self.session.ingest.progress()
@@ -407,6 +432,12 @@ class MainPage:
         add(Command("workspace.new", "New Workspace", "Workspace",
                     self.clear_all, "",
                     ("clear", "reset", "new")))
+        add(Command("workspace.save_as", "Save Workspace As...", "Workspace",
+                    self.save_workspace_as, "",
+                    ("save", "workspace", "named", "snapshot")))
+        add(Command("filter.pin_lens", "Pin Current Filter as Lens", "Filter",
+                    self.pin_current_lens, "",
+                    ("pin", "lens", "saved", "filter")))
         add(Command("workspace.reload_changed", "Reload Changed Files",
                     "Workspace", self.reload_changed_clicked, "",
                     ("reload", "refresh", "changed", "disk")))
@@ -861,6 +892,12 @@ class MainPage:
         if state is None:
             return
 
+        self.workspace_name = state.name
+        self.workspace_id = state.workspace_id
+        self.file_colors = dict(state.file_colors)
+        self.lenses = [dict(lens) for lens in state.lenses]
+        self.column_state = [dict(column) for column in state.column_state]
+
         self.filter_input.set_value(state.filter_text)
         self.from_input.set_value(state.from_time)
         self.to_input.set_value(state.to_time)
@@ -906,6 +943,10 @@ class MainPage:
         self.context_select.set_value(context)
 
         self.toolbar.sync_time_badge()
+        self.toolbar.sync_workspace_button()
+
+        if self.lenses_panel is not None:
+            self.lenses_panel.render()
 
         if self.welcome is not None:
             self.welcome.render()
@@ -1045,6 +1086,8 @@ class MainPage:
             order = self.log_grid.order
 
         return WorkspaceState(
+            name=self.workspace_name,
+            workspace_id=self.workspace_id,
             sources=self.session.workspace_sources(),
             filter_text=self.filter_input.value or "",
             from_time=self.from_input.value or "",
@@ -1056,6 +1099,9 @@ class MainPage:
             saved_mode=self.saved_mode if self.saved_mode in ("all", "any") else "all",
             context=self.context_value(),
             order=order,
+            lenses=[dict(lens) for lens in self.lenses],
+            file_colors=dict(self.file_colors),
+            column_state=[dict(column) for column in self.column_state],
         )
 
     def schedule_workspace_save(self, _event=None):
@@ -1095,6 +1141,338 @@ class MainPage:
                 await task
             except Exception:
                 pass
+
+    # ---- Named Workspaces (saved snapshots with their own Log Store) -------
+
+    def apply_workspace_state(self, state):
+        """Use a state that is already active in the session (after a switch)."""
+        self.workspace_name = state.name
+        self.workspace_id = state.workspace_id
+        self.file_colors = dict(state.file_colors)
+        self.lenses = [dict(lens) for lens in state.lenses]
+        self.column_state = [dict(column) for column in state.column_state]
+        self.source_statuses = []
+        self.missing_sources = []
+        self.restore_workspace_state()
+
+        if getattr(self, "stale_banner", None) is not None:
+            self.render_stale_banner()
+
+    async def reload_named_workspaces(self):
+        """Read the index.json list (off the event loop) and redraw the cards."""
+        try:
+            self.named_list = await run.io_bound(
+                self.named_workspaces.list_workspaces
+            )
+        except Exception:
+            self.named_list = []
+
+        self.render_workspace_menu()
+
+        if self.welcome is not None:
+            self.welcome.render()
+
+    def render_workspace_menu(self):
+        """Redraw the saved-Workspace entries of the Workspace menu."""
+        body = getattr(getattr(self, "toolbar", None), "workspace_menu_body", None)
+
+        if body is None or body.is_deleted:
+            return
+
+        body.clear()
+
+        with body:
+            ui.label("Saved Workspaces").classes(
+                "text-xs lv-muted uppercase tracking-wide px-2"
+            )
+
+            if not self.named_list:
+                ui.label("none yet - use Save Workspace As...").classes(
+                    "text-xs lv-muted px-2"
+                )
+
+            for summary in self.named_list:
+                safe = filter_logic.marker_name(summary.id)
+                ui.menu_item(
+                    summary.name,
+                    on_click=lambda _event, value=summary.id:
+                    self.open_named_workspace(value),
+                ).mark(f"workspace-switch-{safe}").tooltip(
+                    f"{summary.source_count:,} file(s) · "
+                    f"{summary.updated_at.replace('T', ' ')}"
+                )
+
+    async def ask_workspace_name(self, title, default="", marker="workspace-name"):
+        """A small name dialog; returns the text, or None when cancelled."""
+        with ui.dialog() as dialog, ui.card():
+            ui.label(title).classes("text-sm font-medium")
+            field = (
+                ui.input(label="Workspace name", value=(default or "")[:MAX_NAME])
+                .props("dense outlined autofocus")
+                .classes("w-72")
+                # the generic aliases match the other name dialogs' helpers
+                .mark(f"{marker}-input name-input")
+            )
+
+            with ui.row().classes("w-full justify-end gap-1"):
+                (
+                    ui.button(
+                        "Save", on_click=lambda: dialog.submit(field.value or "")
+                    )
+                    .props("dense color=primary no-caps")
+                    .mark(f"{marker}-save name-ok")
+                )
+                (
+                    ui.button("Cancel", on_click=lambda: dialog.submit(None))
+                    .props("flat dense no-caps")
+                    .mark(f"{marker}-cancel name-cancel")
+                )
+
+        dialog.open()
+
+        try:
+            answer = await dialog
+        finally:
+            dialog.delete()
+
+        return answer.strip() if isinstance(answer, str) else answer
+
+    async def save_workspace_as(self, _event=None):
+        """Ask for a name and save the current Workspace (and Log Store)."""
+        if self.loading:
+            ui.notify(
+                "Loading is still running - wait until it is done, then save "
+                "the Workspace.",
+                type="warning",
+            )
+            return
+
+        name = await self.ask_workspace_name(
+            "Save Workspace As...", self.workspace_name or ""
+        )
+
+        if name is None:
+            return
+
+        if not name:
+            ui.notify("Type a name for the Workspace.", type="warning")
+            return
+
+        await self.flush_workspace_save()
+        state = self.workspace_state_from_ui()
+        summary = await run.io_bound(
+            self.named_workspaces.save_workspace,
+            name,
+            state,
+            self.session.db_path,
+        )
+
+        if summary is None:
+            ui.notify(
+                f'The Workspace could not be saved as "{name}". Use a name of '
+                "1 to 80 characters and check that the data folder is writable.",
+                type="negative",
+                multi_line=True,
+                close_button=True,
+            )
+            return
+
+        self.named_list = await run.io_bound(self.named_workspaces.list_workspaces)
+        self.render_workspace_menu()
+
+        if self.welcome is not None:
+            self.welcome.render()
+
+        ui.notify(f'Workspace saved: "{summary.name}".', type="positive")
+
+    async def open_named_workspace(self, workspace_id):
+        """Switch to a saved Workspace: its own Log Store and filter bar."""
+        if self.loading:
+            ui.notify(
+                "Loading is still running - wait until it is done, then open "
+                "the Workspace.",
+                type="warning",
+            )
+            return
+
+        loaded = await run.io_bound(
+            self.named_workspaces.load_workspace, workspace_id
+        )
+
+        if loaded is None:
+            ui.notify(
+                "That saved Workspace is missing its state or Log Store file.",
+                type="negative",
+            )
+            await self.reload_named_workspaces()
+            return
+
+        state, db_path = loaded
+        await self.flush_workspace_save()
+        opened = await run.io_bound(
+            self.session.switch_log_store, db_path, state
+        )
+
+        if not opened:
+            ui.notify(
+                "That Workspace's Log Store could not be opened. The current "
+                "workspace is unchanged.",
+                type="negative",
+                multi_line=True,
+            )
+            return
+
+        self.apply_workspace_state(state)
+        self.restart_view()
+        await self.apply_filter()
+        self.update_welcome(force=True)
+        self.schedule_workspace_save()
+        await self.reload_named_workspaces()
+
+        ui.notify(f'Opened Workspace "{state.name}".', type="positive")
+
+    async def switch_to_default_workspace(self):
+        """Leave a named Workspace and use the normal ``logview.db`` again."""
+        state = WorkspaceState()
+        await self.flush_workspace_save()
+        switched = await run.io_bound(
+            self.session.switch_log_store,
+            paths.logview_db_file(self.session.app_dir),
+            state,
+        )
+
+        if switched:
+            self.apply_workspace_state(state)
+
+        return switched
+
+    async def rename_named_workspace(self, workspace_id):
+        """Rename a saved Workspace (its id and Log Store stay)."""
+        current = next(
+            (item for item in self.named_list if item.id == workspace_id), None
+        )
+        name = await self.ask_workspace_name(
+            "Rename Workspace",
+            current.name if current is not None else "",
+            marker="workspace-rename",
+        )
+
+        if name is None:
+            return
+
+        if not name:
+            ui.notify("Type a name for the Workspace.", type="warning")
+            return
+
+        summary = await run.io_bound(
+            self.named_workspaces.rename_workspace, workspace_id, name
+        )
+
+        if summary is None:
+            ui.notify(
+                "The Workspace could not be renamed. Use a name of 1 to 80 "
+                "characters.",
+                type="negative",
+            )
+            return
+
+        if self.workspace_id == workspace_id:
+            self.workspace_name = summary.name
+            self.session.set_workspace_extras(name=summary.name)
+            self.toolbar.sync_workspace_button()
+            self.schedule_workspace_save()
+
+        await self.reload_named_workspaces()
+        ui.notify(f'Renamed to "{summary.name}".', type="positive")
+
+    async def delete_named_workspace(self, workspace_id):
+        """Delete a saved Workspace after a confirmation."""
+        target = next(
+            (item for item in self.named_list if item.id == workspace_id), None
+        )
+        name = target.name if target is not None else workspace_id
+
+        with ui.dialog() as dialog, ui.card():
+            ui.label(
+                f'Delete the saved Workspace "{name}" and its Log Store? '
+                "This cannot be undone."
+            ).classes("text-sm").style("max-width: 24rem;")
+
+            with ui.row().classes("w-full justify-end gap-1"):
+                (
+                    ui.button(
+                        "Delete", on_click=lambda: dialog.submit(True)
+                    )
+                    .props("dense color=negative no-caps")
+                    .mark("workspace-delete-confirm")
+                )
+                (
+                    ui.button("Cancel", on_click=lambda: dialog.submit(False))
+                    .props("flat dense no-caps")
+                    .mark("workspace-delete-cancel")
+                )
+
+        dialog.open()
+
+        try:
+            confirmed = await dialog
+        finally:
+            dialog.delete()
+
+        if not confirmed:
+            return
+
+        if self.workspace_id == workspace_id:
+            if not await self.switch_to_default_workspace():
+                ui.notify(
+                    "The Workspace is open and could not be left, so it was "
+                    "not deleted. Close the app and try again.",
+                    type="negative",
+                    multi_line=True,
+                )
+                return
+
+        deleted = await run.io_bound(
+            self.named_workspaces.delete_workspace, workspace_id
+        )
+
+        if deleted:
+            ui.notify(f'Deleted Workspace "{name}".', type="positive")
+        else:
+            ui.notify(
+                f'The Workspace "{name}" could not be deleted. Close the app '
+                "and try again.",
+                type="negative",
+                multi_line=True,
+            )
+
+        await self.reload_named_workspaces()
+
+    # ---- per-file colours and lenses ---------------------------------------
+
+    def cycle_file_color(self, source):
+        """Click on a file's colour dot: next palette colour, saved at once."""
+        current = colors.file_color(source, self.file_colors)
+        self.file_colors[source] = colors.next_file_color(current)
+        self.session.set_workspace_extras(file_colors=self.file_colors)
+        self.render_chips()
+        # cached grid blocks still hold the old colour: re-read them
+        self.log_grid.reset(interrupt=False)
+
+        if self.total is not None:
+            self.log_grid.set_total(self.total)
+
+        self.schedule_workspace_save()
+
+    def lenses_changed(self):
+        """The lens list changed: save it and redraw its block."""
+        self.session.set_workspace_extras(lenses=self.lenses)
+        self.lenses_panel.render()
+        self.render_workspace_menu()
+        self.schedule_workspace_save()
+
+    async def pin_current_lens(self, _event=None):
+        await self.lenses_panel.pin_current()
 
     # ---- status helpers ---------------------------------------------------
 
@@ -1311,6 +1689,14 @@ class MainPage:
                 if result.ok:
                     self.total = result.total
                     self.log_grid.set_total(self.total)
+
+                    # live lens badges follow the data, at most every 5 s and
+                    # one count at a time (never on the paging path)
+                    now = time.monotonic()
+
+                    if now >= self._lens_after:
+                        self._lens_after = now + 5.0
+                        self.lenses_panel.schedule_counts()
 
                 self.update_rows_label()
         except Exception as exc:  # never show a traceback to the user
@@ -1659,7 +2045,12 @@ class MainPage:
             self.level_row, self.facet_levels, self.level_chips, self.toggle_level
         )
         chips.render_file_chips(
-            self.file_row, self.facet_files, self.file_chips, self.toggle_file
+            self.file_row,
+            self.facet_files,
+            self.file_chips,
+            self.toggle_file,
+            file_colors=self.file_colors,
+            on_color=self.cycle_file_color,
         )
         chips.render_missing_files(
             self.missing_row,
@@ -2068,11 +2459,29 @@ class MainPage:
             )
             return
 
+        # A named Workspace keeps its rows in its own <id>.db: leave it first,
+        # or clearing would erase the saved snapshot instead of the default
+        # Log Store.
+        if self.workspace_id:
+            if not await self.switch_to_default_workspace():
+                self.set_status(
+                    "The named Workspace could not be left, so nothing was "
+                    "cleared. Try again."
+                )
+                return
+
         await self.flush_workspace_save()
         await run.io_bound(self.session.clear)
         self.load_errors = []
         self.load_notices = []
+        self.workspace_name = ""
+        self.workspace_id = ""
+        self.file_colors = {}
+        self.lenses = []
+        self.column_state = []
         self.reset_filter_bar()
+        self.lenses_panel.render()
+        self.toolbar.sync_workspace_button()
         await self.apply_filter()
         self.restart_view()
         self.set_status("Cleared. 0 files open. A new Workspace is ready.")

@@ -9,6 +9,8 @@ import socket
 import sys
 from pathlib import Path
 
+from logview.core import colors
+
 CONFIRM_FILE_COUNT = 2000
 """A folder with more files than this needs a confirmation from the user."""
 
@@ -198,11 +200,18 @@ def message_summary(message):
     return f"{cap_text(pieces[0])} (+{more} {noun})", cap_text(message)
 
 
-def grid_rows(rows):
+def grid_rows(rows, file_colors=None):
     """Rows for the grid: only what the columns and the row id need (the
     message is capped, see ``MAX_MESSAGE_CHARS``).  A row that has a ``line``
     (records mode) also gets it, and a message of several lines is cut to its
-    first line (``message_summary``); its whole text goes along as ``tip``."""
+    first line (``message_summary``); its whole text goes along as ``tip``.
+
+    A row with a source gets its deterministic ``file_color`` (a strict
+    ``#rrggbb`` only, so it is safe to put into a style).  The session already
+    computes it from the Workspace overrides; when ``file_colors`` is given
+    here, it is computed from those too, so a caller without a session gets
+    the same colours.  A row without a source has no colour key.
+    """
     result = []
 
     for row in rows:
@@ -213,6 +222,19 @@ def grid_rows(rows):
             "file": row["file"],
             "message": cap_text(row["message"]),
         }
+
+        color = row.get("file_color")
+
+        if not colors.is_valid_hex_color(color):
+            source = row.get("source")
+            color = (
+                colors.file_color(source, file_colors)
+                if isinstance(source, str) and source
+                else None
+            )
+
+        if color is not None:
+            item["file_color"] = color
 
         if row.get("is_match") is False:  # a context row (grey in the grid)
             item["dim"] = True
@@ -349,6 +371,18 @@ dark backgrounds).  Other levels keep the normal text colour."""
 
 LEVEL_COLUMN_WIDTH = 120
 """Wide enough for the longest level word (CRITICAL, WARNING, VERBOSE, SECURITY)."""
+
+
+def file_style_js():
+    """JavaScript (arrow function text) for the File cell's colour tag.
+
+    The colour comes from the row (already validated as ``#rrggbb`` on the
+    server), so nothing from a log file is used as code or CSS.
+    """
+    return (
+        "p => (p.data && /^#[0-9a-fA-F]{6}$/.test(p.data.file_color || '')) "
+        "? { borderLeft: '4px solid ' + p.data.file_color } : {}"
+    )
 
 
 def level_style_js():

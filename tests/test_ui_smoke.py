@@ -31,7 +31,7 @@ from nicegui.testing.user import User  # noqa: E402
 
 from logview.services.events import Event, EventHub  # noqa: E402
 from logview.services.session import LogSession  # noqa: E402
-from logview.ui import logic, native_dialog  # noqa: E402
+from logview.ui import filter_logic, logic, native_dialog  # noqa: E402
 from logview.ui import window_dialog as wd  # noqa: E402
 from logview.ui.main_page import register_pages  # noqa: E402
 
@@ -1832,10 +1832,12 @@ async def _damaged_workspace_scenario(app_dir):
         await user.open("/")
         await user.should_see("workspace could not be read")
         # the first auto-save backs the damaged file up and starts a fresh one
+        # (the backup is written just before the atomic replace, so both are
+        # waited for together; checking them one after the other is racy)
         assert await wait_for(
             lambda: bool(list(app_dir.glob("workspace.json.damaged-*")))
+            and workspace_file(app_dir).read_text(encoding="utf-8") != "{not json"
         )
-        assert workspace_file(app_dir).read_text(encoding="utf-8") != "{not json"
 
 
 def test_damaged_workspace_file_gives_a_plain_notice(tmp_path):
@@ -2515,3 +2517,160 @@ async def _sql_console_scenario(app_dir):
 
 def test_sql_console_recipe_and_click_through(tmp_path):
     asyncio.run(_sql_console_scenario(tmp_path / "app"))
+
+
+# ---- S2: pinned lenses and saved Named Workspaces -------------------------
+
+
+async def _s2_lenses_and_named_workspaces_scenario(app_dir):
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+
+        # a real synthetic log gives rows to save
+        user.find(marker="path").clear()
+        user.find(marker="path").type(str(DATA / "asterisk.log"))
+        user.find(marker="open").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "11 rows")
+
+        # a filter in the box, then pinned as a lens
+        user.find(marker="filter").clear()
+        user.find(marker="filter").type("level=ERROR").trigger("keydown.enter")
+        assert await wait_for(
+            lambda: label_text(user, "rows-label").endswith("matching rows")
+        )
+        user.find(marker="pin-lens").click()
+        await user.should_see(marker="lens-name-input")
+        user.find(marker="lens-name-input").clear()
+        user.find(marker="lens-name-input").type("Errors")
+        user.find(marker="lens-name-save").click()
+
+        assert await wait_for(lambda: page.lenses and page.lenses[0]["name"] == "Errors")
+        safe = filter_logic.marker_name(page.lenses[0]["id"])
+        assert await wait_for(lambda: present(user, f"lens-item-{safe}"))
+
+        # the live match count replaces the "..." badge
+        assert await wait_for(
+            lambda: label_text(user, f"lens-count-{safe}") not in ("", "...")
+        )
+        assert label_text(user, f"lens-count-{safe}").replace(",", "").isdigit()
+
+        # a lens applies its filter text with one click
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "11 rows")
+        user.find(marker=f"lens-item-{safe}").click()
+        assert await wait_for(
+            lambda: (next(iter(user.find(marker="filter").elements)).value or "")
+            == "level=ERROR"
+        )
+        assert await wait_for(
+            lambda: label_text(user, "rows-label").endswith("matching rows")
+        )
+
+        # unpin removes the row and the Workspace saves the shorter list
+        user.find(marker=f"lens-unpin-{safe}").click()
+        assert await wait_for(lambda: page.lenses == [])
+        assert not present(user, f"lens-item-{safe}")
+
+        # Save Workspace As... snapshots rows + filter under a name
+        user.find(marker="workspace-save-as").click()
+        await user.should_see(marker="workspace-name-input")
+        user.find(marker="workspace-name-input").clear()
+        user.find(marker="workspace-name-input").type("S2 Investigation")
+        user.find(marker="workspace-name-save").click()
+        assert await wait_for(lambda: len(page.named_list) == 1)
+        assert page.named_list[0].name == "S2 Investigation"
+        saved_id = page.named_list[0].id
+        safe_ws = filter_logic.marker_name(saved_id)
+
+        # New Workspace: empty grid, welcome card for the saved one
+        user.find(marker="clear").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+        assert await wait_for(lambda: visible(user, "welcome-screen") is True)
+        assert present(user, f"workspace-card-{safe_ws}")
+        assert (
+            chip_of(user, f"workspace-card-{safe_ws}") is not None
+        )
+
+        # Open restores the saved rows and the saved filter
+        user.find(marker=f"workspace-open-{safe_ws}").click()
+        assert await wait_for(
+            lambda: (next(iter(user.find(marker="filter").elements)).value or "")
+            == "level=ERROR"
+        )
+        assert await wait_for(
+            lambda: label_text(user, "rows-label").endswith("matching rows")
+        )
+        rows = await shown_rows(user)
+
+        assert rows and all(row["level"] == "ERROR" for row in rows)
+        assert page.workspace_name == "S2 Investigation"
+        assert page.workspace_id == saved_id
+        assert await wait_for(lambda: visible(user, "welcome-screen") is False)
+
+        # New Workspace from a named one leaves that saved snapshot intact
+        user.find(marker="clear").click()
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+        assert await wait_for(lambda: page.workspace_id == "")
+
+        import sqlite3
+
+        connection = sqlite3.connect(str(app_dir / "workspaces" / f"{saved_id}.db"))
+
+        try:
+            assert connection.execute("SELECT COUNT(*) FROM logs").fetchone()[0] == 11
+        finally:
+            connection.close()
+
+
+def test_s2_pinned_lenses_and_named_workspaces(tmp_path):
+    asyncio.run(_s2_lenses_and_named_workspaces_scenario(tmp_path / "app"))
+
+
+async def _s2_file_color_dot_scenario(app_dir):
+    from logview.core import colors
+    from logview.services.workspace import WorkspaceStore
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+        source = "C:/logs/colour.log"
+        session.db.insert(
+            [
+                ("2026-12-02 10:00:00.000", "INFO", source, "hello"),
+                ("2026-12-02 10:00:01.000", "ERROR", source, "boom"),
+            ]
+        )
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: present(user, "file-chip-colour_log"))
+        assert present(user, "file-color-colour_log")
+
+        rows = await shown_rows(user)
+        first = rows[0]["file_color"]
+
+        assert colors.is_valid_hex_color(first)
+        assert first == colors.file_color(source)
+
+        # the File column carries the 4 px tag style
+        from logview.ui.main_page import COLUMNS
+
+        file_column = next(
+            column for column in COLUMNS if column["headerName"] == "File"
+        )
+
+        assert "borderLeft" in file_column[":cellStyle"]
+
+        # clicking the dot cycles the palette colour and saves it
+        user.find(marker="file-color-colour_log").click()
+        expected = colors.next_file_color(first)
+
+        assert await wait_for(lambda: page.file_colors.get(source) == expected)
+        assert await wait_for(
+            lambda: WorkspaceStore(app_dir).load().file_colors.get(source) == expected
+        )
+        rows = await shown_rows(user)
+        assert rows[0]["file_color"] == expected
+
+
+def test_s2_per_file_colour_dot_cycles_and_saves(tmp_path):
+    asyncio.run(_s2_file_color_dot_scenario(tmp_path / "app"))

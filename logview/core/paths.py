@@ -8,14 +8,32 @@ Layout is identical to logp.py: ~/.local/share/logp with logp.db,
 clean.shutdown and a parsers folder.
 """
 
+import os
 from pathlib import Path
 
 COMPRESSED = (".gz", ".bz2", ".xz", ".zip")
 
+DATA_DIR_ENV = "LOGVIEW_DATA_DIR"
+"""Environment variable that overrides the application data folder."""
+
 
 def default_app_dir():
-    """Application data folder (not created)."""
+    """Application data folder (not created).
+
+    ``LOGVIEW_DATA_DIR`` overrides the location for tests and portable
+    installs; an empty value means the normal location.
+    """
+    value = os.environ.get(DATA_DIR_ENV, "").strip()
+
+    if value:
+        return Path(value).expanduser()
+
     return Path.home() / ".local" / "share" / "logp"
+
+
+def workspaces_dir(app_dir=None):
+    """Folder of the saved Named Workspaces inside ``app_dir``."""
+    return Path(app_dir if app_dir is not None else default_app_dir()) / "workspaces"
 
 
 def db_file(app_dir=None):

@@ -9,6 +9,7 @@ place that knows the filled / outlined look of a chip.
 
 from nicegui import ui
 
+from logview.core import colors
 from logview.ui import filter_logic
 
 
@@ -67,8 +68,12 @@ def render_level_chips(row, groups, chips, on_toggle):
     row.set_visibility(bool(shown))
 
 
-def render_file_chips(row, groups, chips, on_toggle):
-    """Draw the file chips for the "Open Files" panel of the sidebar."""
+def render_file_chips(row, groups, chips, on_toggle, file_colors=None, on_color=None):
+    """Draw the file chips for the "Open Files" panel of the sidebar.
+
+    Each chip gets a small deterministic colour dot; clicking the dot cycles
+    that file's colour (``on_color(source)``) without changing the filter.
+    """
     row.clear()
     shown = filter_logic.chip_entries(groups, chips)
     labels = filter_logic.file_labels([source for _, source, _ in shown])
@@ -79,15 +84,36 @@ def render_file_chips(row, groups, chips, on_toggle):
 
         for key, source, count in shown:
             label = labels.get(source, source)
-            make_chip(
-                f"{label}  {count:,}",
-                off=not chips.is_on(key),
-                color="primary",
-                marker=f"file-chip-{filter_logic.marker_name(label)}",
-                click=lambda value=key: on_toggle(value),
-                tip=source,
-                usable=not filter_logic.has_wildcard(key),
-            )
+            marker = filter_logic.marker_name(label)
+            color = colors.file_color(source, file_colors)
+
+            with ui.row().classes("items-center no-wrap gap-0"):
+                dot = (
+                    ui.element("div")
+                    .classes("cursor-pointer rounded-full shrink-0")
+                    .style(
+                        "width: 10px; height: 10px; margin-right: 4px; "
+                        f"background: {color}; border: 1px solid "
+                        "rgba(0, 0, 0, 0.25);"
+                    )
+                    .mark(f"file-color-{marker}")
+                )
+                dot.tooltip(
+                    f"Colour tag of this file ({color}). Click to cycle the colour."
+                )
+
+                if on_color is not None:
+                    dot.on("click", lambda _event, s=source: on_color(s))
+
+                make_chip(
+                    f"{label}  {count:,}",
+                    off=not chips.is_on(key),
+                    color="primary",
+                    marker=f"file-chip-{marker}",
+                    click=lambda value=key: on_toggle(value),
+                    tip=source,
+                    usable=not filter_logic.has_wildcard(key),
+                )
 
         more = len({k for k, _, _ in groups} - {entry[0] for entry in shown})
 

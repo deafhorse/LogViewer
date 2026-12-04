@@ -47,14 +47,27 @@ class TopToolbar:
                 with ui.button("Workspace").props(
                     "dense flat no-caps size=sm icon-right=arrow_drop_down"
                 ).mark("workspace-menu") as button:
+                    self.workspace_button = button
                     button.tooltip("Workspace actions")
-                    with ui.menu():
+                    with ui.menu() as self.workspace_menu:
                         ui.menu_item(
                             "New Workspace", on_click=page.clear_all
                         ).mark("clear").tooltip(
                             "Clear the open files and the filter bar and start "
                             "a fresh Workspace (saved filters are kept)"
                         )
+                        ui.menu_item(
+                            "Save Workspace As...",
+                            on_click=page.save_workspace_as,
+                        ).mark("workspace-save-as").tooltip(
+                            "Save the open files and the filter bar as a named "
+                            "Workspace with its own Log Store"
+                        )
+                        ui.separator()
+                        self.workspace_menu_body = ui.column().classes(
+                            "w-full gap-0"
+                        )
+                    page.render_workspace_menu()
 
                 with ui.button("Open").props(
                     "dense flat no-caps size=sm icon-right=arrow_drop_down"
@@ -273,6 +286,16 @@ class TopToolbar:
                 )
 
     # ---- small view helpers -------------------------------------------------
+
+    def sync_workspace_button(self):
+        """Show the active Workspace's name on the Workspace button."""
+        if self.workspace_button is None or self.workspace_button.is_deleted:
+            return
+
+        name = (getattr(self.page, "workspace_name", "") or "").strip()
+        self.workspace_button.set_text(
+            f"Workspace: {name}" if name else "Workspace"
+        )
 
     def sync_time_badge(self):
         """Show the active From / To range on the Time button."""
