@@ -2405,3 +2405,179 @@ async def _timeline_panel_scenario(app_dir):
 
 def test_timeline_panel_click_brush_and_theme(tmp_path):
     asyncio.run(_timeline_panel_scenario(tmp_path / "app"))
+
+
+# ---- S7: the Patterns panel ("Noise Killer" and "What's New?") -------------
+
+
+async def _patterns_panel_scenario(app_dir):
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+        lg = next(iter(user.find(marker="grid").elements)).log_grid
+        calls = []
+        lg._js = calls.append
+
+        rows = []
+
+        for i in range(12):
+            rows.append(
+                (
+                    f"2026-12-02 10:00:{i:02d}.000",
+                    "ERROR",
+                    "a.log",
+                    f"Connection to 192.0.2.10:5060 failed after {i + 3} tries",
+                )
+            )
+
+        for i in range(8):
+            rows.append(
+                (
+                    f"2026-12-02 10:01:{i:02d}.000",
+                    "INFO",
+                    "a.log",
+                    f"User {1000 + i} logged in",
+                )
+            )
+
+        for i in range(3):
+            rows.append(
+                (f"2026-12-02 10:02:{i:02d}.000", "INFO", "a.log", "OK")
+            )
+
+        session.db.insert(rows)
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "23 rows")
+
+        # opening the Patterns tab scans the rows and groups their templates
+        user.find(marker="status-tab-patterns").click()
+        assert await wait_for(lambda: page.bottom_drawer.visible is True)
+        assert page.bottom_drawer.tabs.value == "patterns"
+        assert await wait_for(
+            lambda: "23 rows" in label_text(user, "patterns-summary")
+            and "3 patterns" in label_text(user, "patterns-summary")
+        ), label_text(user, "patterns-summary")
+        assert visible(user, "patterns-panel") is True
+        assert visible(user, "patterns-list") is True
+        await user.should_see(marker="pattern-row-0")
+        assert label_text(user, "pattern-template-0") == (
+            "Connection to <IP>:<PORT> failed after <NUM> tries"
+        )
+        assert label_text(user, "pattern-template-1") == "User <NUM> logged in"
+
+        # "OK" is too generic to mute: its button is disabled with the reason
+        generic = chip_of(user, "pattern-mute-2")
+        assert generic.props.get("disable") is True or "disable" in generic.props
+
+        # Sample jumps the grid to a real row of the first pattern
+        calls.clear()
+        user.find(marker="pattern-sample-0").click()
+        assert await wait_for(
+            lambda: any(call.startswith("jump(") for call in calls)
+        ), calls
+        assert any(call.startswith("flash(") for call in calls), calls
+
+        # Mute appends the NOT clause and hides exactly those rows
+        user.find(marker="pattern-mute-0").click()
+        assert await wait_for(
+            lambda: lg.filter
+            == 'message!="Connection to *:* failed after * tries"'
+        ), lg.filter
+        assert page.extras == [
+            'message!="Connection to *:* failed after * tries"'
+        ]
+        assert await wait_for(
+            lambda: label_text(user, "rows-label") == "11 matching rows"
+        )
+        shown = await shown_rows(user)
+        assert len(shown) == 11
+        assert all("Connection to" not in row["message"] for row in shown)
+        assert await wait_for(
+            lambda: "11 rows" in label_text(user, "patterns-summary")
+        ), label_text(user, "patterns-summary")
+
+        # clear the mute and the data, then build a clean before / after set
+        user.find(marker="clear-filters").click()
+        assert await wait_for(lambda: lg.filter == "")
+        await run.io_bound(session.db.clear)
+        hub.put(Event("sources_cleared"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "No rows.")
+
+        window_rows = []
+
+        for i in range(5):
+            window_rows.append(
+                (
+                    f"2026-12-02 09:00:{i:02d}.000",
+                    "INFO",
+                    "a.log",
+                    "heartbeat from 192.0.2.5 ok",
+                )
+            )
+
+        for i in range(5):
+            window_rows.append(
+                (
+                    f"2026-12-02 09:01:{i:02d}.000",
+                    "INFO",
+                    "a.log",
+                    "old task finished",
+                )
+            )
+
+        for i in range(15):
+            window_rows.append(
+                (
+                    f"2026-12-02 10:30:{i:02d}.000",
+                    "INFO",
+                    "a.log",
+                    "heartbeat from 192.0.2.5 ok",
+                )
+            )
+
+        for i in range(6):
+            window_rows.append(
+                (
+                    f"2026-12-02 10:31:{i:02d}.000",
+                    "INFO",
+                    "a.log",
+                    f"brand new event with marker {i + 7}",
+                )
+            )
+
+        session.db.insert(window_rows)
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "31 rows")
+
+        # What's New? compares before / after the split time
+        chip_of(user, "patterns-mode").set_value("diff")
+        assert await wait_for(lambda: visible(user, "patterns-diff-panel") is True)
+        assert visible(user, "patterns-list") is False
+
+        user.find(marker="patterns-split-time").type("2026-12-02 10:30")
+        user.find(marker="patterns-compare").click()
+        assert await wait_for(
+            lambda: "1 new" in label_text(user, "patterns-diff-summary")
+            and "1 spiking" in label_text(user, "patterns-diff-summary")
+            and "1 disappeared" in label_text(user, "patterns-diff-summary")
+        ), label_text(user, "patterns-diff-summary")
+
+        await user.should_see("New in Incident")
+        await user.should_see("Spiking (3×+)")
+        await user.should_see("Disappeared")
+        await user.should_see("brand new event with marker <NUM>")
+        await user.should_see("heartbeat from <IP> ok")
+        await user.should_see("old task finished")
+
+        # the diff's Mute button works on the live filter too
+        user.find(marker="pattern-diff-mute-new-0").click()
+        assert await wait_for(
+            lambda: lg.filter == 'message!="brand new event with marker *"'
+        ), lg.filter
+        assert await wait_for(
+            lambda: label_text(user, "rows-label") == "25 matching rows"
+        )
+
+
+def test_patterns_panel_mute_and_whats_new(tmp_path):
+    asyncio.run(_patterns_panel_scenario(tmp_path / "app"))
