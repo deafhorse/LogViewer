@@ -33,6 +33,7 @@ from nicegui import Client, background_tasks, run, ui
 
 from logview.core import colors, paths
 from logview.services import browse
+from logview.services.events import Event
 from logview.services.ingest import DEFAULT_PARSER
 from logview.services.session import CONTEXT_CHOICES, ORDERS
 from logview.services.settings import (
@@ -52,7 +53,7 @@ from logview.services.workspace import (
     WorkspaceState,
 )
 from logview.services.workspaces import NamedWorkspaceStore
-from logview.ui import chips, filter_logic, logic, window_dialog
+from logview.ui import chips, dnd, filter_logic, logic, window_dialog
 from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
 from logview.ui.chart_panel import ChartPanel
@@ -137,10 +138,13 @@ COLUMNS = [
 class MainPage:
     """The screen of one browser tab."""
 
-    def __init__(self, session, hub):
+    def __init__(self, session, hub, initial_paths=None):
         self.session = session
         self.hub = hub
         self.queue = None
+        # files/folders typed after the program name; the first page that
+        # opens takes them (a second tab starts empty, as before)
+        self._initial_paths = list(initial_paths or [])
         self.load_errors = []
         self.load_notices = []  # e.g. "app.log: 3 lines could not be read ..."
         self.status_text = "Ready. Open a log file or a folder."
@@ -248,6 +252,12 @@ class MainPage:
     def build(self, client):
         self.queue = self.hub.register()
         client.on_delete(self.close)
+
+        if self._initial_paths:
+            # a cold start with file arguments: the first tick opens them
+            # through open_path(), exactly like a typed path
+            self.queue.put(Event("open_paths", paths=tuple(self._initial_paths)))
+            self._initial_paths = []
 
         # Read the Global Library before the first view: settings.json is a
         # small capped local file, so this one read is safe on the page build
@@ -855,6 +865,10 @@ class MainPage:
                 )
 
         self.stale_banner.set_visibility(False)
+
+        # Window mode: accept files/folders dropped from the desktop.  In a
+        # browser tab there is no native window, so this is a no-op.
+        dnd.attach_native_drop(self.hub)
 
     def close(self):
         """The tab went away: keep the latest filter bar, give back the mailbox."""
@@ -1573,6 +1587,11 @@ class MainPage:
                 self._cancel_note = logic.cancelled_text(
                     event.source, event.count, event.total, event.skipped
                 )
+            elif kind == "open_paths":
+                # a second instance or a desktop drop: same checks as typing
+                await self.open_handed_paths(event.paths)
+            elif kind == "open_workspace":
+                await self.open_workspace_by_name(event.text)
             elif kind == "loaded":
                 self._cancelling = False
 
@@ -2443,6 +2462,48 @@ class MainPage:
 
         await self.open_folder_path(path)
 
+    async def open_handed_paths(self, paths):
+        """Open paths sent by a second instance or dropped on the window.
+
+        Each one goes through :meth:`open_path`, so the usual checks still
+        apply: a missing path is reported, a whole drive is refused, a folder
+        with more than 2,000 files asks first, and recent files are recorded.
+        """
+        for raw in paths or ():
+            path = str(raw).strip()
+
+            if not path:
+                continue
+
+            self.path_input.set_value(path)
+            await self.open_path()
+
+    async def open_workspace_by_name(self, name):
+        """Activate the saved Workspace called ``name`` (hand-off request)."""
+        name = (name or "").strip()
+
+        if not name:
+            return
+
+        await self.reload_named_workspaces()
+        match = next(
+            (
+                summary
+                for summary in self.named_list
+                if summary.name.casefold() == name.casefold()
+            ),
+            None,
+        )
+
+        if match is None:
+            ui.notify(
+                f'Workspace "{name}" was not found; the current one is unchanged.',
+                type="warning",
+            )
+            return
+
+        await self.open_named_workspace(match.id)
+
     async def open_folder_path(self, path):
         """Load a folder after the same safety checks everywhere (typed path,
         in-app browser, native folder picker)."""
@@ -2619,9 +2680,19 @@ class MainPage:
         self.update_welcome()
 
 
-def register_pages(session, hub):
-    """Create the page ``/``.  Every browser tab gets its own ``MainPage``."""
+def register_pages(session, hub, initial_paths=None):
+    """Create the page ``/``.  Every browser tab gets its own ``MainPage``.
+
+    ``initial_paths`` (``logview file.log folder``) go to the first page that
+    opens only; later tabs start empty like before.
+    """
+    pending = list(initial_paths or [])
+
+    def take_initial_paths():
+        taken = list(pending)
+        pending.clear()
+        return taken
 
     @ui.page("/")
     def index(client: Client):
-        MainPage(session, hub).build(client)
+        MainPage(session, hub, initial_paths=take_initial_paths()).build(client)

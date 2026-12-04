@@ -60,6 +60,8 @@ KINDS = (
     "progress",
     "cancelled",
     "notice",
+    "open_paths",
+    "open_workspace",
 )
 
 _DISPOSABLE = ("status", "refresh", "progress")
@@ -82,6 +84,8 @@ class Event:
              was cut short ("" if none)
     count    cancelled: rows of the cut file that were written
     skipped  cancelled: files that were never started
+    paths    open_paths: files and folders to open through the normal checks
+    text     (also) open_workspace: the name of the Workspace to activate
     """
 
     kind: str
@@ -94,6 +98,17 @@ class Event:
     files_total: int = 0
     count: int = 0
     skipped: int = 0
+    paths: tuple = ()
+
+    def __post_init__(self):
+        # ``Event("open_paths", paths)`` is the short spelling used by the
+        # hand-off code; accept it as well as ``paths=`` and keep the event
+        # immutable.
+        if self.kind == "open_paths" and not self.paths and isinstance(
+            self.text, (list, tuple)
+        ):
+            object.__setattr__(self, "paths", tuple(self.text))
+            object.__setattr__(self, "text", "")
 
 
 class EventQueue:
