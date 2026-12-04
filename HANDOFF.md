@@ -2,7 +2,22 @@
 
 ## 0. Current state (update after every finished task)
 
-**START HERE (2026-12-04): Phase 6 (pulled forward) DONE - 6.1 `b0dc7e1`, 6.1b `4df1bcf`,
+**START HERE (2026-12-04): Spec #2 — LogView "Log Analysis Studio" APPROVED (Committee consensus: Gemini 4 Neon + DeepSeek V4 Pro, 2 rounds; user go-ahead).**
+Executing in **Tracks / Lanes** (isolated worktrees under `LogViewer Project`):
+- **Defaults approved:** `theme="system"` (with toolbar toggle); per-Workspace **Log Store** (`workspaces/<id>.db`) for Named Workspaces; Hybrid Highlights (reusable presets in **Global Library** `highlights.json` + Workspace ad-hoc rules); Hybrid top bar labels (~5 main controls labeled, icons+tooltips elsewhere, `Ctrl+K` palette); Safe-Share PII redaction with per-export random salt default + optional custom salt; Debian 13 defaults to `--browser` (`--window` opt-in); Windows defaults to desktop window (`native=True`).
+- **Foundation Track (sequential):**
+  - **S1:** Studio Shell v2 (collapse 5-row toolbar to <= 2 slim rows <= 84px, Empty-State Welcome Screen, Activity Rail + `ui.splitter` Sidebar/Inspector, Status Bar, Dark/Light/System tokens in `settings.json`, `CommandRegistry` + `Ctrl+K` Command Palette + keyboard router).
+  - **S2:** Named Workspaces (per-Workspace `.db` + switcher + Welcome cards), deterministic per-file color tags & toggles, <= 8 Pinned Lenses (`facet_db` async counts), column layout persistence, `--data-dir` / `LOGVIEW_DATA_DIR`.
+- **6 Parallel Worktree Lanes (after S1/S2):**
+  - **Lane A:** `S3` Smart Detail Inspector + Safe-Share PII Redaction -> `S5` Bookmarks `(source, line)`, Merged Δt (`limit+1`), Fixed Density/Wrap (`24/30/62 px`), Dynamic JSON Columns.
+  - **Lane B:** `S4` XSS-Proof DOM-Node Highlights + Inline `Ctrl+F` Find (without filtering).
+  - **Lane C:** `S6` Interactive Click-Through ECharts Timeline -> `S7` Patterns ("Noise Killer" wildcard Mute w/ quality guard + "What's New?").
+  - **Lane D:** `S8` Read-Only SQL Console (`mode=ro`, `SQLITE_LIMIT_ATTACHED=0`, `PRAGMA query_only=ON`, authorizer, CTE `current_view` w/ bound params, `progress_handler`, `ui.codemirror`, Starter Recipes, `id` click-through).
+  - **Lane E:** `S9` Live Tail UI (resume position seeding bug fix + `FOLLOWING`/`PAUSED_FOLLOW` + per-file pulse dot) -> `S10` Per-File Non-Destructive Clock-Skew Offsets (`raw_timestamp TEXT` + hybrid FTS5 sync).
+  - **Lane F:** `S11` Cross-Platform Desktop Polish (CLI file args, authenticated loopback FastAPI single-instance handoff, rotating `logview-app.log`, spike-gated pywebview drag-and-drop, Windows icon/portable zip/HKCU Open-With `.ps1`, Debian `pyproject.toml`/`--browser` default/`install_debian.sh`/`.desktop`).
+- **Deferred to Spec #3:** Split diff view, multi-widget dashboards, hierarchical filter trees, Visual Parser Wizard, persistent `template_hash` index, Inno Setup `.iss` / `.deb`, retiring `logp.py`. Remote/network connectors & cloud telemetry stay permanently out of scope.
+
+**Previous milestone (2026-12-04): Phase 6 (pulled forward) DONE - 6.1 `b0dc7e1`, 6.1b `4df1bcf`,
 6.2 `1948de9`.** `python -m logview` opens a desktop window; `--browser` = tab mode.
 Build the .exe: `.venv\Scripts\python tools\build_exe.py` -> `dist\LogView\LogView.exe`
 (one folder, ~70 MB, never committed). **Waiting for the user:** look at the window + .exe
