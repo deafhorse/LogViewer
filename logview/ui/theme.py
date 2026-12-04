@@ -194,6 +194,11 @@ class ThemeController:
         if chart is not None:
             chart.schedule_refresh()
 
+        sql_panel = getattr(self.page, "sql_panel", None)
+
+        if sql_panel is not None:
+            sql_panel.apply_theme(mode)
+
         if persist and changed:
             self.page.settings_state.theme = mode
             background_tasks.create(

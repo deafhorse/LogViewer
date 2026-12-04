@@ -2405,3 +2405,113 @@ async def _timeline_panel_scenario(app_dir):
 
 def test_timeline_panel_click_brush_and_theme(tmp_path):
     asyncio.run(_timeline_panel_scenario(tmp_path / "app"))
+
+
+# ---- the SQL console (Lane D, S8) --------------------------------------
+
+
+async def _sql_console_scenario(app_dir):
+    from logview.core.sql_console import STARTER_RECIPES
+
+    async with simulated_app(app_dir) as (user, hub, session):
+        await user.open("/")
+        page = toolbar_page(user)
+
+        session.db.insert(
+            [
+                ("2026-12-02 10:00:00.000", "INFO", "synthetic-ui.log", "started", 1, None),
+                ("2026-12-02 10:00:01.000", "ERROR", "synthetic-ui.log", "timeout", 2, None),
+                ("2026-12-02 10:00:02.000", "WARNING", "synthetic-ui.log", "slow", 3, None),
+                ("2026-12-02 10:00:03.000", "ERROR", "synthetic-ui.log", "boom", 4, None),
+            ]
+        )
+        hub.put(Event("refresh"))
+        assert await wait_for(lambda: label_text(user, "rows-label") == "4 rows")
+
+        # ---- the panel is mounted in the SQL drawer tab -------------------
+        user.find(marker="status-tab-sql").click()
+        assert await wait_for(lambda: page.bottom_drawer.tabs.value == "sql")
+        assert present(user, "sql-panel")
+        assert present(user, "sql-editor")
+        assert present(user, "sql-run")
+        assert present(user, "sql-cap")
+        assert present(user, "sql-export")
+        assert visible(user, "sql-stop") is False
+        assert present(user, "sql-recipe-errors-by-file")
+
+        # ---- the editor follows the page light / dark mode ----------------
+        page.theme.set_mode("dark")
+        assert page.sql_panel.editor.theme == "basicDark"
+        page.theme.set_mode("system")
+        assert page.sql_panel.editor.theme == "basicLight"
+
+        for recipe in STARTER_RECIPES:
+            assert present(user, f"sql-recipe-{recipe.id}")
+
+        # ---- a recipe click loads and runs it -----------------------------
+        user.find(marker="sql-recipe-recent-errors").click()
+        assert await wait_for(lambda: page.sql_panel.last_result is not None)
+
+        result = page.sql_panel.last_result
+        assert result.error is None
+        assert result.columns[0] == "id"
+        assert sorted(row[2] for row in result.rows) == ["ERROR", "ERROR"]
+        assert "rows" in label_text(user, "sql-status")
+        assert "ms" in label_text(user, "sql-status")
+        assert visible(user, "sql-results") is True
+
+        # ---- the row cap select changes the limit -------------------------
+        assert page.sql_panel.row_cap() == 1000
+        page.sql_panel.cap_select.set_value(5000)
+        assert page.sql_panel.row_cap() == 5000
+
+        # ---- clicking a result row jumps and flashes the main grid --------
+        calls = []
+        page.log_grid._js = calls.append
+        row_id = result.rows[0][0]
+
+        with user.client:
+            jumped = await page.sql_panel.handle_row_click({"id": row_id})
+
+        assert jumped is True
+        assert any(call.startswith("jump(") for call in calls)
+        assert any(call.startswith("flash(") for call in calls)
+        assert f"Jumped to log entry {row_id}" in label_text(user, "sql-status")
+        assert f"Jumped to log entry {row_id}" in label_text(user, "count")
+
+        # ---- a result exports as a CSV download ---------------------------
+        with user.client:
+            page.sql_panel.export_csv()
+
+        assert "Exported" in label_text(user, "sql-status")
+
+        # ---- a row hidden by the active filter gets a clear note ----------
+        info_id = session.search("level=INFO").rows[0]["id"]
+        previous_filter, previous_key = page.log_grid.filter, page.log_grid.key
+        page.log_grid.filter = "level=ERROR"
+        page.log_grid.key += 1
+
+        try:
+            with user.client:
+                hidden = await page.jump_to_row_id(info_id)
+        finally:
+            page.log_grid.filter = previous_filter
+            page.log_grid.key = previous_key
+
+        assert hidden is False
+        assert "hidden by the active filter" in label_text(user, "count")
+
+        # ---- a refused statement gives a plain status, no crash -----------
+        previous = page.sql_panel.last_result
+        page.sql_panel.editor.set_value("PRAGMA journal_mode=DELETE")
+        user.find(marker="sql-run").click()
+        assert await wait_for(
+            lambda: page.sql_panel.last_result is not previous
+            and page.sql_panel.last_result.error
+        )
+        assert "read-only" in label_text(user, "sql-status")
+        assert session.db.query("PRAGMA journal_mode")[1][0][0] == "wal"
+
+
+def test_sql_console_recipe_and_click_through(tmp_path):
+    asyncio.run(_sql_console_scenario(tmp_path / "app"))
