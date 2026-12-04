@@ -57,6 +57,7 @@ from logview.ui.bottom_drawer import BottomDrawer
 from logview.ui.cell_menu import CellMenu, cell_choices
 from logview.ui.chart_panel import ChartPanel
 from logview.ui.commands import Command, CommandRegistry
+from logview.ui.detail_pane import DetailPane
 from logview.ui.export_dialog import ExportDialog
 from logview.ui.folder_browser import FolderBrowser
 from logview.ui.lenses import PinnedLensesPanel
@@ -170,9 +171,12 @@ class MainPage:
         self.lenses_panel = PinnedLensesPanel(self)
         self._lens_after = 0.0  # throttles the live lens match counts
         self.log_grid = LogGrid(session, COLUMNS)
+        self.log_grid.page = self  # the detail pane is reached from a row click
         self.cell_menu = CellMenu(self)
         self.export_dialog = ExportDialog(self)
         self.chart_panel = ChartPanel(self)
+        self.detail_pane = DetailPane(self)
+        self.selected_row_id = None
         self.sql_panel = None  # built with the inspector drawer
         self.patterns_panel = PatternsPanel(self)
         self.log_grid.context_handler = self.open_cell_menu
@@ -320,6 +324,9 @@ class MainPage:
 
                             with self.grid_wrapper:
                                 self.log_grid.build()
+                                self.log_grid.element.on(
+                                    "cellClicked", self._on_grid_cell_clicked
+                                )
                                 self.log_grid.element.style(
                                     replace=(
                                         "flex: 1 1 0; min-height: 0; "
@@ -339,6 +346,11 @@ class MainPage:
                         self.bottom_drawer.build()
                         self.chart_panel.build(
                             self.bottom_drawer.panel("chart")
+                        )
+                        # the Smart Detail Inspector fills its tab
+                        self.bottom_drawer.panel("detail").clear()
+                        self.detail_pane.build(
+                            self.bottom_drawer.panel("detail")
                         )
                         # the SQL console fills its tab (the placeholder goes)
                         self.sql_panel = SqlPanel(self)
@@ -2078,6 +2090,36 @@ class MainPage:
     async def open_cell_menu(self, row_id, column, selection=""):
         await self.cell_menu.open(row_id, column, selection)
 
+    async def _on_grid_cell_clicked(self, event):
+        """A left click on a grid row: show it in the Detail inspector."""
+        args = event.args if isinstance(event.args, dict) else {}
+        data = args.get("data")
+
+        if not isinstance(data, dict):
+            return
+
+        try:
+            row_id = int(data.get("id"))
+        except (TypeError, ValueError, OverflowError):
+            return
+
+        self.selected_row_id = row_id
+        self.detail_pane.remember_row(data)
+        self.show_drawer_tab("detail")
+        await self.detail_pane.show_row_id(row_id)
+
+    async def select_row(self, row_id):
+        """Show one row in the Detail inspector (also used by smoke tests)."""
+        try:
+            row_id = int(row_id)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        self.selected_row_id = row_id
+        self.show_drawer_tab("detail")
+
+        return await self.detail_pane.show_row_id(row_id)
+
     def cell_choices(self, row, column, selection=""):
         return cell_choices(row, column, selection)
 
@@ -2546,6 +2588,8 @@ class MainPage:
         self.file_colors = {}
         self.lenses = []
         self.column_state = []
+        self.selected_row_id = None
+        self.detail_pane.clear()
         self.reset_filter_bar()
         self.lenses_panel.render()
         self.toolbar.sync_workspace_button()
