@@ -89,8 +89,38 @@ def _is_pulsing(pulsing, source):
     return bool(pulsing)
 
 
+def _offset_label(labels, source):
+    """Interpret the optional ``offset_labels`` argument (a callable or a
+    ``{source: text}`` dict); "" when the file has no offset."""
+    if not labels:
+        return ""
+
+    if callable(labels):
+        try:
+            return str(labels(source) or "")
+        except Exception:
+            return ""
+
+    if isinstance(labels, dict):
+        return str(labels.get(source) or "")
+
+    if isinstance(labels, str):
+        return labels
+
+    return ""
+
+
 def render_file_chips(
-    row, groups, chips, on_toggle, file_colors=None, on_color=None, pulsing=False
+    row,
+    groups,
+    chips,
+    on_toggle,
+    file_colors=None,
+    on_color=None,
+    pulsing=False,
+    offset_labels=None,
+    on_offset_click=None,
+    offset_label=None,
 ):
     """Draw the file chips for the "Open Files" panel of the sidebar.
 
@@ -98,10 +128,15 @@ def render_file_chips(
     that file's colour (``on_color(source)``) without changing the filter.
     ``pulsing`` (a callable, a collection of sources or a bool) adds a subtle
     green dot when that file received tail rows in the last 30 seconds.
+    ``offset_labels`` (a callable or ``{source: "+1h"}``, with ``offset_label``
+    as a single-text alias) shows the clock offset badge of a file;
+    ``on_offset_click(source)`` opens the offset dialog (a small clock icon
+    when no offset is active).
     """
     row.clear()
     shown = filter_logic.chip_entries(groups, chips)
     labels = filter_logic.file_labels([source for _, source, _ in shown])
+    labels_by_source = offset_labels if offset_labels is not None else offset_label
 
     with row:
         if not shown:
@@ -151,6 +186,35 @@ def render_file_chips(
                     tip=source,
                     usable=not filter_logic.has_wildcard(key),
                 )
+
+                offset = _offset_label(labels_by_source, source)
+
+                if offset:
+                    badge = (
+                        ui.badge(offset)
+                        .props("dense clickable color=blue-grey-8")
+                        .mark(f"file-offset-{marker}")
+                    )
+                    badge.tooltip(
+                        "This file's clock offset is applied. Click to change it."
+                    )
+
+                    if on_offset_click is not None:
+                        badge.on(
+                            "click",
+                            lambda _event, s=source: on_offset_click(s),
+                        )
+                elif on_offset_click is not None:
+                    clock = (
+                        ui.icon("schedule")
+                        .classes("cursor-pointer text-sm lv-muted")
+                        .mark(f"file-offset-{marker}")
+                    )
+                    clock.tooltip("Set a clock offset for this file")
+
+                    clock.on(
+                        "click", lambda _event, s=source: on_offset_click(s)
+                    )
 
         more = len({k for k, _, _ in groups} - {entry[0] for entry in shown})
 

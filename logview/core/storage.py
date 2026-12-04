@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from logview.core.filter import fts as fts_mod
 from logview.core.filter.textmatch import register_functions
+from logview.core.time_offset import shift_canonical_timestamp
 
 log = logging.getLogger(__name__)
 
@@ -118,10 +119,30 @@ INSERT_RECORDS_SQL = """
 """
 """Records mode: also the line number and the extra JSON fields."""
 
-RECORD_COLUMNS = (("line", "INTEGER"), ("extra", "TEXT"))
+INSERT_RECORDS_RAW_SQL = """
+    INSERT INTO logs
+        (timestamp, level, source, message, line, extra, raw_timestamp)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+"""
+"""Records mode with a clock offset: the stored ``timestamp`` is shifted and
+``raw_timestamp`` keeps the file's own time.  A 6-value row is padded with
+NULL, so callers that know nothing about offsets keep using
+``INSERT_RECORDS_SQL``."""
+
+RECORD_COLUMNS = (
+    ("line", "INTEGER"),
+    ("extra", "TEXT"),
+    ("raw_timestamp", "TEXT"),
+)
+"""Records-mode columns added to an existing database by ``ALTER TABLE``."""
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
 _INT64 = 2 ** 63
+
+
+class _OffsetCancelled(Exception):
+    """Internal: ``set_source_offset`` was stopped; its transaction rolls
+    back, so readers never see a half-shifted source."""
 
 
 def sanitize_text(text):
@@ -212,6 +233,31 @@ def sanitize_row(row, records=False):
     )
 
 
+def sanitize_raw_row(row):
+    """Like ``sanitize_row(..., records=True)`` but with the seventh value
+    ``raw_timestamp`` (the file's own time, kept while an offset is active).
+    Used only on the 7-column insert path; a bad row still becomes a plain
+    text row, with no raw time."""
+    try:
+        raw = row[6]
+    except (TypeError, IndexError, KeyError):
+        raw = None
+
+    return sanitize_row(row, True) + (
+        None if raw is None else sanitize_value(raw),
+    )
+
+
+def _shift_ts_sql(ts, offset_ms):
+    """SQLite function ``logview_shift_ts(ts, offset_ms)``: the same pure
+    shift as ``time_offset.shift_canonical_timestamp``; a problem leaves the
+    timestamp exactly as it was (it is called inside one big UPDATE)."""
+    try:
+        return shift_canonical_timestamp(ts, offset_ms or 0)
+    except Exception:
+        return ts
+
+
 class Database:
     """SQLite storage.
 
@@ -265,6 +311,11 @@ class Database:
 
         self.db.row_factory = sqlite3.Row
         register_functions(self.db)
+        # Deterministic so SQLite may call it once per distinct input while a
+        # big source is shifted; it is pure wall-clock arithmetic.
+        self.db.create_function(
+            "logview_shift_ts", 2, _shift_ts_sql, deterministic=True
+        )
 
         if self.fast:
             # 16 KB pages on a fresh DB (safe no-op on an existing DB)
@@ -381,11 +432,39 @@ class Database:
 
             self.db.commit()
 
+    @staticmethod
+    def _has_raw_rows(rows):
+        """True when any row carries the seventh value ``raw_timestamp``."""
+        for row in rows:
+            try:
+                if len(row) == 7:
+                    return True
+            except TypeError:
+                continue
+
+        return False
+
+    @staticmethod
+    def _pad_raw_row(row):
+        """A 6-value records row gets its NULL ``raw_timestamp``; anything
+        else is left for the repair path to handle."""
+        try:
+            if len(row) == 6:
+                return tuple(row) + (None,)
+        except TypeError:
+            pass
+
+        return row
+
     def insert(self, rows):
         """Store rows.  One row that SQLite cannot store never loses the
         others: the batch is tried in one go (the fast path); if that fails,
         it is rolled back and stored row by row, and a row that still cannot
         be stored is kept as a sanitized plain-text row (see ``sanitize_row``).
+
+        In records mode a 7-tuple ``(timestamp, level, source, message, line,
+        extra, raw_timestamp)`` is accepted next to the usual 6-tuple (a
+        6-tuple stores NULL there, meaning "same as ``timestamp``").
 
         Returns the number of rows that had to be repaired this way (0 for a
         normal batch)."""
@@ -398,9 +477,16 @@ class Database:
             if not rows:
                 return 0
 
+        sql = self._insert_sql
+        raw = self.records and self._has_raw_rows(rows)
+
+        if raw:
+            rows = [self._pad_raw_row(row) for row in rows]
+            sql = INSERT_RECORDS_RAW_SQL
+
         with self.lock:
             try:
-                self.db.executemany(self._insert_sql, rows)
+                self.db.executemany(sql, rows)
                 self.db.commit()
                 self.version += 1
                 return 0
@@ -410,19 +496,23 @@ class Database:
                 except sqlite3.Error:
                     pass
 
-            return self._insert_one_by_one(rows)
+            return self._insert_one_by_one(rows, sql, raw)
 
-    def _insert_one_by_one(self, rows):
+    def _insert_one_by_one(self, rows, sql=None, raw=False):
         repaired = 0
+        sql = self._insert_sql if sql is None else sql
 
         try:
             for row in rows:
                 try:
-                    self.db.execute(self._insert_sql, row)
+                    self.db.execute(sql, row)
                 except Exception:
                     repaired += 1
                     self.db.execute(
-                        self._insert_sql, sanitize_row(row, self.records)
+                        sql,
+                        sanitize_raw_row(row) if raw else sanitize_row(
+                            row, self.records
+                        ),
                     )
 
             self.db.commit()
@@ -527,6 +617,162 @@ class Database:
 
             self.db.commit()
             self.version += 1
+
+    # ---- per-file clock offset (S10) ------------------------------------
+
+    def set_source_offset(
+        self,
+        source,
+        offset_ms,
+        cancel_event=None,
+        on_progress=None,
+        fts_threshold=100_000,
+    ):
+        """Shift (or revert) every stored row of one source by ``offset_ms``.
+
+        The file's own time is kept in ``raw_timestamp`` while a shift is
+        active, so applying another offset always starts from the original
+        time and an offset of 0 restores it exactly.  The whole source is
+        changed in one WAL transaction: a cancel or an error rolls everything
+        back and readers never see a half-shifted file.
+
+        With a built full-text index (``logs_fts``, external content, no
+        update triggers) a small source (``<= fts_threshold`` rows) keeps the
+        index in step chunk by chunk.  A larger source drops the index once
+        and returns ``needs_fts_rebuild=True`` so the caller can start a
+        background build; searches stay correct meanwhile (rows above
+        ``fts_upto`` are always candidates).
+
+        Returns ``{"updated": count, "needs_fts_rebuild": bool,
+        "cancelled": bool}``.  ``on_progress(done, total)`` is called after
+        each chunk.
+        """
+        source = "" if source is None else str(source)
+
+        try:
+            offset_ms = int(offset_ms or 0)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(
+                "The clock offset must be a whole number of milliseconds."
+            ) from None
+
+        try:
+            fts_threshold = max(0, int(fts_threshold))
+        except (TypeError, ValueError, OverflowError):
+            fts_threshold = 100_000
+
+        result = {
+            "updated": 0,
+            "needs_fts_rebuild": False,
+            "cancelled": False,
+        }
+        chunk = FTS_CHUNK
+
+        with self.lock:
+            try:
+                total = self.db.execute(
+                    "SELECT COUNT(*) FROM logs WHERE source = ?", (source,)
+                ).fetchone()[0] or 0
+            except sqlite3.Error:
+                total = 0
+
+            if total <= 0:
+                return result
+
+            fts_active = bool(
+                self._fts_created and self.fts_capable and self.fts_upto > 0
+            )
+            fts_large = fts_active and total > fts_threshold
+            old_upto = self.fts_upto
+            old_job = self._fts_job
+            table = fts_mod.TABLE
+
+            if fts_large:
+                self._fts_drop_entries()
+
+            done = 0
+            last_id = 0
+
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _OffsetCancelled()
+
+                    found = self.db.execute(
+                        "SELECT id FROM logs WHERE id > ? AND source = ? "
+                        "ORDER BY id LIMIT ?",
+                        (last_id, source, chunk),
+                    ).fetchall()
+
+                    if not found:
+                        break
+
+                    low = found[0][0]
+                    high = found[-1][0]
+                    last_id = high
+
+                    if fts_active and not fts_large:
+                        # Delete the chunk's indexed rows first: an external
+                        # content index needs their old text for that.
+                        self.db.execute(
+                            f"INSERT INTO {table}({table}, rowid, {FTS_COLUMNS}) "
+                            f"SELECT 'delete', id, {FTS_COLUMNS} FROM logs "
+                            "WHERE id >= ? AND id <= ? AND source = ? AND id <= ?",
+                            (low, high, source, old_upto),
+                        )
+
+                    if offset_ms:
+                        self.db.execute(
+                            "UPDATE logs SET "
+                            "raw_timestamp = COALESCE(raw_timestamp, timestamp), "
+                            "timestamp = logview_shift_ts("
+                            "COALESCE(raw_timestamp, timestamp), ?) "
+                            "WHERE id >= ? AND id <= ? AND source = ?",
+                            (offset_ms, low, high, source),
+                        )
+                    else:
+                        self.db.execute(
+                            "UPDATE logs SET "
+                            "timestamp = COALESCE(raw_timestamp, timestamp), "
+                            "raw_timestamp = NULL "
+                            "WHERE id >= ? AND id <= ? AND source = ?",
+                            (low, high, source),
+                        )
+
+                    if fts_active and not fts_large:
+                        self.db.execute(
+                            f"INSERT INTO {table}(rowid, {FTS_COLUMNS}) "
+                            f"SELECT id, {FTS_COLUMNS} FROM logs "
+                            "WHERE id >= ? AND id <= ? AND source = ? AND id <= ?",
+                            (low, high, source, old_upto),
+                        )
+
+                    done += len(found)
+
+                    if on_progress is not None:
+                        try:
+                            on_progress(done, total)
+                        except Exception:
+                            pass  # progress is a convenience only
+
+                self.db.commit()
+                self.version += 1
+                result["updated"] = done
+                result["needs_fts_rebuild"] = bool(fts_large and self.fts_capable)
+            except _OffsetCancelled:
+                self.db.rollback()
+                self.fts_upto = old_upto
+                self._fts_job = old_job
+                result["updated"] = 0
+                result["needs_fts_rebuild"] = False
+                result["cancelled"] = True
+            except BaseException:
+                self.db.rollback()
+                self.fts_upto = old_upto
+                self._fts_job = old_job
+                raise
+
+        return result
 
     # ---- full-text index (step 3.8) ------------------------------------
     #

@@ -461,7 +461,8 @@ def test_old_database_gets_the_new_columns(tmp_path):
 
         try:
             columns = [r[1] for r in database.query("PRAGMA table_info(logs)")[1]]
-            assert columns[-2:] == ["line", "extra"]
+            # S10 adds raw_timestamp after the existing records columns.
+            assert columns[-3:] == ["line", "extra", "raw_timestamp"]
             assert database.query("SELECT message, line, extra FROM logs")[1][0][:] == ("old", None, None)
         finally:
             database.close()
