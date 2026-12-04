@@ -2,6 +2,31 @@
 
 ## 0. Current state (update after every finished task)
 
+**IN PROGRESS (2026-12-04, user request): Phase 6 pulled forward - desktop window + Windows .exe.**
+User decisions 2026-12-04: (1) standalone app, a one-folder .exe with extra DLLs next to it is
+fine; (2) "full NiceGUI": use NiceGUI's own native mode (pywebview window) and its own
+`app.native.main_window.create_file_dialog` for Open/Save, instead of tkinter popups behind the
+browser; (3) new packages approved: `pywebview` (6.2.1, Edge WebView2 backend, works on Python
+3.15) and `pyinstaller` (6.22.3). This amends ADR-0001 (browser tab mode) and ADR-0002 (tkinter
+dialogs on Windows) -> record as ADR-0004.
+Plan (one commit per step):
+- **6.1 Desktop window.** `logview/ui/app.py`: default = NiceGUI native window (`native=True`,
+  ~1400x900, title "logview"), still bound to 127.0.0.1; `--browser` = old browser-tab mode
+  (Debian / fallback); if pywebview cannot start, fall back to browser mode with a plain
+  message. `__main__.py`: `multiprocessing.freeze_support()` (needed for the .exe). New
+  `logview/ui/window_dialog.py`: async Open Files / Open Folder / Save As via
+  `app.native.main_window.create_file_dialog`, returning the existing `DialogResult`; call
+  sites in `main_page.py` / `export_dialog.py` use it in window mode, otherwise the existing
+  `native_dialog` providers (+ in-app fallback) unchanged. Tests with a fake main window;
+  ADR-0004; `requirements.txt` pins. Proof: tests + app opens as its own window.
+- **6.2 Windows .exe.** `tools/build_exe.py` (PyInstaller via NiceGUI's packaging rules,
+  one-folder, windowed, name `LogView`), output in `dist/` (gitignored, never committed).
+  A windowed .exe has no console: start-up errors ("already running", "port in use", data
+  folder) must show a Windows message box. Proof: build, start `dist\LogView\LogView.exe`,
+  open a synthetic log, export, close, restart -> Workspace resumes.
+- Side task (no code): LogViewPlus licence check by a DeepSeek agent (read-only); decompiling
+  only after the user OKs it, ideas only, never code/strings/assets into this repo.
+
 **START HERE (2026-12-04, end of the overnight full-auto run): Spec #1 (`4b → 3.6 → 3.7 → 3.8b`)
 is COMPLETE and pushed to `deafhorse/LogViewer` on `main` (SHA-256 repo).** Working tree clean;
 **2,669 tests pass, 11 skipped** (~83 s). Ready for your quick visual check in a real browser
@@ -502,6 +527,8 @@ UI polish pass (layout, spacing, toolbar, feedback while working) - step 4b, aft
 
 **Open decisions for the user:**
 - DECIDED 2026-12-03 (ADR-0001): Stay on Python + SQLite/FTS5 + NiceGUI (standalone Phase 6 packaging via PyInstaller); browser tab mode.
+  AMENDED 2026-12-04 (user): desktop window by default (NiceGUI native mode / pywebview),
+  `--browser` keeps the tab mode; Windows .exe pulled forward (see section 0, steps 6.1/6.2).
 - DECIDED 2026-12-03 (ADR-0002): Native OS file/folder/save dialogs via isolated `logview/ui/native_dialog.py` (`tkinter.filedialog` on Windows, `kdialog`/`zenity` on Debian) with automatic in-app `FolderBrowser` fallback.
 - DECIDED 2026-12-03 (ADR-0003): Keep the **Log Store** (`logview.db`, separate from `logp.db`) across restarts with auto-saved **Workspace** (`workspace.json`), stale-file banner, and explicit **New Workspace** clear (replaces earlier "wipe DB on every start").
 - DEFAULT (2026-12-03): Debian check = a second venv on Python 3.13 on Windows (catches
