@@ -27,5 +27,5 @@ The user asked for a standalone app that feels like a desktop program, with the 
 - The window dialog runs on the event loop (the window call is already asynchronous). No blocking picker runs in a worker thread any more.
 - Browser-mode users (and Debian without a window stack) use the in-app NiceGUI folder browser; no OS popup can appear behind the browser tab.
 - In tests there is no window, so `is_available()` is False by default. The window path is tested with a patched `window_dialog` (`tests/test_ui_smoke.py`: `FakeWindowPicker`, `install_window_picker`).
-- A missing WebView2 runtime or GTK/Qt setup is NOT detected today; the import check cannot see it. If the window cannot start, NiceGUI ends the app. A start-up check with a plain message box is planned for step 6.2.
-- Windowed `.exe` builds have no console, so start-up errors need a message box (Phase 6.2).
+- On Windows the Edge WebView2 Runtime is checked in the registry before the window opens; if it is missing, the app opens in the browser instead (step 6.2). A broken GTK/Qt setup on Linux is still NOT detected: if the window cannot start there, NiceGUI ends the app (use `--browser`).
+- Windowed `.exe` builds have no console, so start-up errors are shown in a Windows message box (`report_startup_error`, step 6.2).

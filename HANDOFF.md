@@ -2,7 +2,19 @@
 
 ## 0. Current state (update after every finished task)
 
-**IN PROGRESS (2026-12-04, user request): Phase 6 pulled forward - desktop window + Windows .exe.**
+**START HERE (2026-12-04): Phase 6 (pulled forward) DONE - 6.1 `b0dc7e1`, 6.1b `4df1bcf`,
+6.2 `1948de9`.** `python -m logview` opens a desktop window; `--browser` = tab mode.
+Build the .exe: `.venv\Scripts\python tools\build_exe.py` -> `dist\LogView\LogView.exe`
+(one folder, ~70 MB, never committed). **Waiting for the user:** look at the window + .exe
+(Open Files / Open Folder / Save As dialogs, message boxes, resume) - not verifiable by agents.
+Open points: (a) in the built .exe `sys.stdout/stderr` were not None (PyInstaller 6.22.3), so
+`logview-app.log` is never written - the redirect stays as a safety net, unconfirmed;
+(b) the .exe smoke test ran against the user's real data folder (`%USERPROFILE%\.local\share\logp`)
+- a `--data-dir` / env override for tests would be cleaner (small task); (c) NiceGUI native
+`_request` has no timeout (see 6.1). **Next after the user's check: Phase 5** (+ LogViewPlus
+ideas below, undecided).
+
+**Phase 6 log (2026-12-04, user request): desktop window + Windows .exe.**
 User decisions 2026-12-04: (1) standalone app, a one-folder .exe with extra DLLs next to it is
 fine; (2) "full NiceGUI": use NiceGUI's own native mode (pywebview window) and its own
 `app.native.main_window.create_file_dialog` for Open/Save, instead of tkinter popups behind the
