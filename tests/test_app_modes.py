@@ -167,3 +167,207 @@ def test_window_mode_available_is_true_with_pywebview():
     pytest.importorskip("webview")
 
     assert app_mod.window_mode_available() is True
+
+
+# ---- start-up messages and the windowed .exe (ADR-0004, step 6.2) ---------
+
+WOW_WEBVIEW2 = (
+    "HKLM",
+    r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+)
+HKCU_WEBVIEW2 = (
+    "HKCU",
+    r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+)
+
+
+@pytest.fixture
+def fake_registry(monkeypatch):
+    """Replace the registry read: values maps (hive, key) to a version string."""
+
+    def install(values):
+        reads = []
+
+        def read(hive, subkey, name):
+            reads.append((hive, subkey, name))
+            return values.get((hive, subkey))
+
+        monkeypatch.setattr(app_mod, "_registry_value", read)
+        return reads
+
+    return install
+
+
+# ---- the stream redirect (no console in the .exe) ---------------------------
+
+
+def test_redirect_gives_streams_a_log_file_when_there_is_no_console(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    log_file = tmp_path / "data" / "logview-app.log"
+
+    assert app_mod.redirect_streams_without_console(log_file) is True
+
+    print("first line", file=sys.stdout)
+    print("second line", file=sys.stderr)
+    sys.stderr.close()
+    assert log_file.read_text(encoding="utf-8").splitlines() == [
+        "first line",
+        "second line",
+    ]
+
+
+def test_redirect_does_nothing_when_the_streams_exist(tmp_path):
+    log_file = tmp_path / "logview-app.log"
+
+    assert app_mod.redirect_streams_without_console(log_file) is False
+    assert not log_file.exists()
+
+
+def test_redirect_sends_output_nowhere_when_the_log_cannot_be_written(
+    monkeypatch, tmp_path
+):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("a file, so no folder can be made here", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+
+    assert app_mod.redirect_streams_without_console(blocker / "x.log") is True
+
+    print("still no crash", file=sys.stderr)  # must not raise
+    sys.stderr.close()
+
+
+# ---- report_startup_error ---------------------------------------------------
+
+
+def test_report_startup_error_prints_when_there_is_a_console(monkeypatch, capsys):
+    boxes = []
+    monkeypatch.setattr(app_mod, "_CONSOLE_AT_START", True)
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    monkeypatch.setattr(app_mod, "_show_message_box", boxes.append)
+
+    app_mod.report_startup_error("Port 9000 is already in use.")
+
+    assert capsys.readouterr().err == "Port 9000 is already in use.\n"
+    assert boxes == []
+
+
+def test_report_startup_error_shows_a_box_when_frozen(monkeypatch, capsys):
+    boxes = []
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    monkeypatch.setattr(app_mod, "_show_message_box", boxes.append)
+
+    app_mod.report_startup_error("logview is already running.")
+
+    assert boxes == ["logview is already running."]
+    assert capsys.readouterr().err == ""
+
+
+def test_report_startup_error_shows_a_box_without_a_console(monkeypatch, capsys):
+    boxes = []
+    monkeypatch.setattr(app_mod, "_CONSOLE_AT_START", False)
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    monkeypatch.setattr(app_mod, "_show_message_box", boxes.append)
+
+    app_mod.report_startup_error("No console here.")
+
+    assert boxes == ["No console here."]
+
+
+def test_report_startup_error_prints_when_the_box_cannot_open(monkeypatch, capsys):
+    def no_user32(message):
+        raise AttributeError("ctypes has no windll here")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    monkeypatch.setattr(app_mod, "_show_message_box", no_user32)
+
+    app_mod.report_startup_error("Keep this text.")
+
+    assert "Keep this text." in capsys.readouterr().err
+
+
+# ---- the WebView2 Runtime check ---------------------------------------------
+
+
+def test_webview2_version_is_read_from_the_wow6432_key(monkeypatch, fake_registry):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    reads = fake_registry({WOW_WEBVIEW2: "158.0.4370.45"})
+
+    assert app_mod.webview2_runtime_version() == "158.0.4370.45"
+    assert app_mod.webview2_runtime_installed() is True
+    assert reads[0] == (WOW_WEBVIEW2[0], WOW_WEBVIEW2[1], "pv")
+
+
+def test_webview2_missing_means_not_installed(monkeypatch, fake_registry):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    fake_registry({})
+
+    assert app_mod.webview2_runtime_version() is None
+    assert app_mod.webview2_runtime_installed() is False
+
+
+def test_webview2_zero_version_does_not_count(monkeypatch, fake_registry):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    fake_registry({WOW_WEBVIEW2: "0.0.0.0"})
+
+    assert app_mod.webview2_runtime_installed() is False
+
+
+def test_webview2_empty_value_does_not_count(monkeypatch, fake_registry):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    fake_registry({WOW_WEBVIEW2: "   "})
+
+    assert app_mod.webview2_runtime_installed() is False
+
+
+def test_webview2_later_registry_key_is_used_when_the_first_is_zero(
+    monkeypatch, fake_registry
+):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    fake_registry({WOW_WEBVIEW2: "0.0.0.0", HKCU_WEBVIEW2: "121.0.2277.83"})
+
+    assert app_mod.webview2_runtime_version() == "121.0.2277.83"
+
+
+def test_webview2_is_not_checked_outside_windows(monkeypatch, fake_registry):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: False)
+    reads = fake_registry({})
+
+    assert app_mod.webview2_runtime_installed() is True
+    assert reads == []
+
+
+def test_window_mode_is_off_when_webview2_is_missing(monkeypatch, fake_registry):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    fake_registry({})
+
+    assert app_mod.window_mode_available() is False
+
+
+def test_window_mode_is_on_when_webview2_is_present(monkeypatch, fake_registry):
+    pytest.importorskip("webview")
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    fake_registry({WOW_WEBVIEW2: "158.0.4370.45"})
+
+    assert app_mod.window_mode_available() is True
+
+
+def test_missing_webview2_falls_back_to_browser_mode_with_a_message(
+    monkeypatch, fake_start, fake_registry, capsys
+):
+    monkeypatch.setattr(app_mod, "_on_windows", lambda: True)
+    fake_registry({})
+
+    assert app_mod.main([]) == 0
+
+    kwargs = fake_start.runs[0]
+    assert "native" not in kwargs
+    assert kwargs["port"] == 8080
+    err = capsys.readouterr().err
+    assert "WebView2 Runtime is missing" in err
+    assert "Opening logview in your browser instead" in err
